@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="240" viewBox="0 0 1100 240"
+     role="img" aria-labelledby="name tagline levels">
+  <title id="name">erythro</title>
+  <g transform="translate(16 44) scale(0.296875)">
+    <path fill="#FF2652" d="M174 64H456L392 160H224L104 448H54Z M256 208H396L332 304H216Z M196 352H440L376 448H156Z"/>
+    <path fill="#CC1037" d="M224 160L456 64L392 160Z M174 64L224 160L104 448H80L174 200Z M216 304L396 208L332 304Z M156 448L440 352L376 448Z"/>
+    <path fill="#9E0D2C" d="M174 64L224 160L194 184L80 448L174 200Z"/>
+  </g>
+
+  <g transform="translate(204 35) scale(0.95)" fill="#161B22" fill-rule="evenodd">
+    <path
+          d="M59.5 55.5H16C17.7 63.4 23.3 67.8 32 67.8C37.8 67.8 42.4 65.6 45.7 61.3L57.5 68.4
+             C52.3 76.6 43.4 81.5 31.5 81.5C12.5 81.5 0 68.3 0 50C0 32.2 12.8 18.5 30.5 18.5
+             C48 18.5 60 31.9 60 50C60 51.9 59.8 53.7 59.5 55.5Z
+             M15.8 44H44.5C43.4 36.4 38.1 31.8 30.3 31.8C22.8 31.8 17.5 36.5 15.8 44Z"/>
+    <path transform="translate(67)"
+          d="M0 20H15.5V30.5C18.8 22.4 25.7 18.6 35.5 19V35.7C23.4 34.5 16.4 40.5 16.4 52.9V80H0Z"/>
+    <path transform="translate(107)"
+          d="M0 20H17.8L32.5 59.8L45.9 20H63.5L40 81.3C34 97.1 25.7 103.8 4 103.8L10 89.4
+             C17.5 89.4 21.5 86.7 24.5 79.3Z"/>
+    <path transform="translate(174)"
+          d="M10.5 9L26.9 2V20H43V34.4H26.9V57C26.9 64.3 30.2 66.3 37.5 66.3H45L39 80.7
+             C37.5 81 35.2 81.2 32.5 81.2C18 81.2 10.5 74.3 10.5 59.9V34.4H-1.2L4.8 20H10.5Z"/>
+    <path transform="translate(225)"
+          d="M0 0H16.4V27.7C20.4 21.7 26.8 18.5 34.9 18.5C48.8 18.5 57.5 28.1 57.5 43.9V80H41.1V46.5
+             C41.1 38.2 36.5 33.5 29.6 33.5C21.5 33.5 16.4 38.8 16.4 48.3V80H0Z"/>
+    <path transform="translate(292)"
+          d="M0 20H15.5V30.5C18.8 22.4 25.7 18.6 35.5 19V35.7C23.4 34.5 16.4 40.5 16.4 52.9V80H0Z"/>
+    <path transform="translate(330)"
+          d="M31.9 81.5C14.2 81.5 0 67.7 0 50S14.2 18.5 31.9 18.5S63.8 32.3 63.8 50S49.6 81.5 31.9 81.5Z
+             M31.9 66.3C41 66.3 47.6 59.2 47.6 50S41 33.7 31.9 33.7S16.2 40.8 16.2 50S22.8 66.3 31.9 66.3Z"/>
+  </g>
+
+  <text id="tagline" x="204" y="164" fill="#32383F"
+        font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="500">Rust checks. Code intelligence. No compiler fork.</text>
+  <text id="levels" x="204" y="198" fill="#57606A"
+        font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14"><tspan fill="#24292F" font-weight="600">L1</tspan> rust-analyzer<tspan dx="9" fill="#CC1037">•</tspan><tspan dx="9" fill="#24292F" font-weight="600">L2</tspan> speculative cargo<tspan dx="9" fill="#CC1037">•</tspan><tspan dx="9" fill="#24292F" font-weight="600">L3</tspan> affected nextest<tspan dx="9" fill="#CC1037">•</tspan><tspan dx="9" fill="#24292F" font-weight="600">L4</tspan> miri/mutants<tspan dx="9" fill="#CC1037">•</tspan><tspan dx="9">MCP &amp; CLI</tspan></text>
+</svg>

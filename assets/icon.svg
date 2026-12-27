@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#7c3aed"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">E</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="erythro">
+  <path fill="#FF2652" d="M174 64H456L392 160H224L104 448H54Z M256 208H396L332 304H216Z M196 352H440L376 448H156Z"/>
+  <path fill="#CC1037" d="M224 160L456 64L392 160Z M174 64L224 160L104 448H80L174 200Z M216 304L396 208L332 304Z M156 448L440 352L376 448Z"/>
+  <path fill="#9E0D2C" d="M174 64L224 160L194 184L80 448L174 200Z"/>
 </svg>

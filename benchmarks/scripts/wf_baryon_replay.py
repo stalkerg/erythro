@@ -31,7 +31,7 @@ PROBE = "erythro_replay_stale_green_probe"
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument(
-        "--repo", type=Path, default=Path("/home/stalkerg/projects/baryon"), help="trusted Cargo workspace"
+        "--repo", type=Path, required=True, help="trusted Cargo workspace"
     )
     parser.add_argument(
         "--erythro-bin",

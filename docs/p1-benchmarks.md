@@ -2,7 +2,7 @@
 
 **Measured on:** 2026-12-27  
 **Binary:** `target/release/erythro` (Rust `1.100.1`, `rust-analyzer 1.100.1`, `cargo-nextest 0.9.154`, `rust-lld`)  
-**Harnesses:** [wf_replay_harness.py](../benchmarks/scripts/wf_replay_harness.py) (`WF-1`…`WF-6` on `erythro-bench-ws`), [wf_baryon_replay.py](../benchmarks/scripts/wf_baryon_replay.py) (`MW-1`…`MW-4` on `/home/stalkerg/projects/baryon`, 12 crates, GPUI + `libsql` + `build.rs`)
+**Harnesses:** [wf_replay_harness.py](../benchmarks/scripts/wf_replay_harness.py) (`WF-1`…`WF-6` on `erythro-bench-ws`), [wf_baryon_replay.py](../benchmarks/scripts/wf_baryon_replay.py) (`MW-1`…`MW-4` on `baryon`, 12 crates, GPUI + `libsql` + `build.rs`)
 
 ---
 
