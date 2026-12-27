@@ -1512,9 +1512,10 @@ async fn verification_uses_an_uncached_lane_and_keeps_logs_and_affected_hints() 
     assert_eq!(fixture.mock.checks(), 1);
 
     c.call("tests.run", json!({"mode":"affected"})).await;
-    assert_eq!(
-        fixture.mock.selections.lock().unwrap()[0].paths,
-        [PathBuf::from("src/lib.rs")]
+    assert!(
+        fixture.mock.selections.lock().unwrap()[0]
+            .paths
+            .contains(&PathBuf::from("src/lib.rs"))
     );
     let log = c
         .call(

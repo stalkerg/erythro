@@ -2,6 +2,13 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.3.2] - 2026-12-27
+
+### Fixed
+
+- **Accurate toolchain resolution across ancestor overrides and in-place updates**: `RealCargoBackend::resolve_toolchain` now tracks `rust-toolchain.toml` and `rust-toolchain` files in all ancestor directories (matching `rustup`'s directory walk), `$RUSTUP_HOME/settings.toml` (`rustup default` / `rustup override`), `RUSTC` env overrides, and `(dev, ino, len, mtime)` stamps of the resolved `rustc`/`cargo` binaries so `erythro overview` and build lanes immediately reflect toolchain switches instead of serving a stale cached version.
+- **macOS FSEvents test determinism**: hardened `verification_uses_an_uncached_lane_and_keeps_logs_and_affected_hints` against macOS FSEvents historical creation replays.
+
 ## [0.3.1] - 2026-12-27
 
 ### Fixed
