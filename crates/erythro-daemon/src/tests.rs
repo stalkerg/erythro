@@ -2247,11 +2247,13 @@ async fn a_client_can_cancel_a_running_pull_on_the_same_connection() {
 
 #[tokio::test]
 async fn an_explicit_pull_cancels_the_debounce_timer() {
-    let mut fixture = Fixture::launch(150).await;
+    let mut fixture = Fixture::launch(250).await;
     let c = &fixture.client;
     c.trust().await;
-    c.edit("changed");
-    // Wait for the actual watcher event for src/lib.rs rather than assuming delivery order.
+    let extra = c.root.join("src/extra.rs");
+    fs::write(&extra, "pub fn changed() {}\n").unwrap();
+    // Wait for the actual watcher event for the newly created file so macOS
+    // FSEvents cannot satisfy this check with an earlier replay of src/lib.rs.
     timeout(DEADLINE, async {
         loop {
             c.call("workspace.status", json!({})).await;
@@ -2261,7 +2263,7 @@ async fn an_explicit_pull_cancels_the_debounce_timer() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|paths| paths.contains(&c.root.join("src/lib.rs")))
+                .any(|paths| paths.contains(&extra))
             {
                 break;
             }
@@ -2271,7 +2273,7 @@ async fn an_explicit_pull_cancels_the_debounce_timer() {
     .await
     .unwrap();
     assert_eq!(c.check(json!({"command":"clippy"})).await["status"], "ok");
-    sleep(Duration::from_millis(250)).await;
+    sleep(Duration::from_millis(350)).await;
     // A speculative default check has a different key, so a cache hit cannot
     // mask a missed cancellation here.
     assert_eq!(fixture.mock.checks(), 1);
