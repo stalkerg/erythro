@@ -1073,7 +1073,8 @@ def main():
         help="both: baseline + simulation (default); all: also benchmark the real daemon",
     )
     parser.add_argument("--erythro-bin", metavar="PATH", help="compiled erythro binary (default: erythro on PATH)")
-    parser.add_argument("--jobs", type=int, default=max(1, len(os.sched_getaffinity(0)) // 2))
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 2)
+    parser.add_argument("--jobs", type=int, default=max(1, cpus // 2))
     parser.add_argument("--timeout", type=int, default=600, help="seconds per command")
     args = parser.parse_args()
     try:
