@@ -335,7 +335,10 @@ impl LspWorker {
     }
 
     pub async fn wait_ready(&self) -> Result<(), BackendError> {
-        self.bounded(async {
+        // Cold rust-analyzer indexing on a fresh worktree often exceeds a single
+        // warm LSP request budget (10 s); scale readiness wait accordingly.
+        let ready_ms = self.timeout_ms.saturating_mul(6);
+        timeout(Duration::from_millis(ready_ms), async {
             let mut rx = self.session.state.subscribe();
             let state = *rx
                 .wait_for(|s| *s != SemanticState::Loading)
@@ -347,6 +350,7 @@ impl LspWorker {
             Ok(())
         })
         .await
+        .map_err(|_| BackendError::TimedOut(ready_ms))?
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<(), BackendError> {

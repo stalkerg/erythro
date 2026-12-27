@@ -70,11 +70,12 @@ pub fn compact(method: &str, result: Value) -> Result<Value> {
         }
         "context.symbol" => {
             let r: ContextSymbolResponse = serde_json::from_value(result)?;
-            sparse(json!({
+            let out = sparse(json!({
                 "rev":r.revision_id, "sig":r.signature, "callers":r.callers_count,
                 "def":r.definition.as_ref().map(location),
                 "docs":r.docs.map(|docs| docs.trim().chars().take(300).collect::<String>())
-            }))
+            }));
+            with_resolved(out, r.resolved)
         }
         "context.references" | "context.implementations" => {
             let r: ContextLocationsResponse = serde_json::from_value(result)?;
@@ -90,19 +91,21 @@ pub fn compact(method: &str, result: Value) -> Result<Value> {
                     at
                 })
                 .collect();
-            json!({"rev":r.revision_id, "locs":locs})
+            with_resolved(json!({"rev":r.revision_id, "locs":locs}), r.resolved)
         }
         "context.expand_macro" => {
             let r: ContextExpandMacroResponse = serde_json::from_value(result)?;
-            sparse(json!({"rev":r.revision_id, "name":r.name, "code":r.expanded}))
+            let out = sparse(json!({"rev":r.revision_id, "name":r.name, "code":r.expanded}));
+            with_resolved(out, r.resolved)
         }
         "context.rename" => {
             let r: ContextRenameResponse = serde_json::from_value(result)?;
             let edits: Vec<_> = r.edits.iter().map(rename_edit).collect();
-            json!({
+            let out = json!({
                 "rev":r.revision_id, "applied":r.applied, "old":r.old_name,
                 "new":r.new_name, "files":r.files_changed, "edits":edits
-            })
+            });
+            with_resolved(out, r.resolved)
         }
         "effects.inspect" => {
             let r: EffectsInspectResponse = serde_json::from_value(result)?;
@@ -122,6 +125,20 @@ pub fn compact(method: &str, result: Value) -> Result<Value> {
 
 fn location(loc: &LocationItem) -> String {
     format!("{}:{}:{}", loc.file, loc.line, loc.col)
+}
+
+fn with_resolved(mut out: Value, resolved: Option<LocationItem>) -> Value {
+    if let Some(loc) = resolved {
+        out["at"] = Value::String(location(&loc));
+    }
+    out
+}
+
+fn pretty_resolved(text: &mut String, resolved: Option<LocationItem>) -> std::fmt::Result {
+    if let Some(loc) = resolved {
+        writeln!(text, "Resolved: {}", location(&loc))?;
+    }
+    Ok(())
 }
 
 fn rename_edit(edit: &TextEditItem) -> String {
@@ -612,6 +629,7 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
         }
         "context.references" | "context.implementations" => {
             let r: ContextLocationsResponse = serde_json::from_value(result)?;
+            pretty_resolved(&mut text, r.resolved)?;
             for loc in r.locations {
                 writeln!(
                     text,
@@ -625,12 +643,13 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
         }
         "context.expand_macro" => {
             let r: ContextExpandMacroResponse = serde_json::from_value(result)?;
-            return Ok(r
-                .expanded
-                .unwrap_or_else(|| "No expansion available".into()));
+            pretty_resolved(&mut text, r.resolved)?;
+            text.push_str(r.expanded.as_deref().unwrap_or("No expansion available"));
+            return Ok(text);
         }
         "context.rename" => {
             let r: ContextRenameResponse = serde_json::from_value(result)?;
+            pretty_resolved(&mut text, r.resolved)?;
             let status = if r.applied { "Applied" } else { "Dry run" };
             writeln!(
                 text,
@@ -650,6 +669,7 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
         }
         "context.symbol" => {
             let r: ContextSymbolResponse = serde_json::from_value(result)?;
+            pretty_resolved(&mut text, r.resolved)?;
             if let Some(def) = r.definition {
                 writeln!(text, "{}:{}:{}", def.file, def.line, def.col)?;
             }

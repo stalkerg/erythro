@@ -1,6 +1,6 @@
 ---
 name: erythro
-description: Use erythro MCP tools or CLI to discover Rust capabilities, batch local and locked dependency docs, navigate and rename symbols, check, lint, test and deeply verify Rust workspaces.
+description: Use rust_context by symbol name instead of rg for Rust navigation and renames. Use erythro MCP tools or CLI for local and locked dependency docs, checks, lint, tests and deep verification.
 ---
 
 # Rust work with erythro
@@ -25,6 +25,11 @@ Use `--pretty` instead of `--full` for a human-readable CLI summary.
 |---|---|---|
 | Local tools, install hints and daemon reachability | CLI only, no trust required | `erythro doctor` |
 | Crates, toolchain, jobs, trust | `rust_workspace`: `overview`, `status`, `trust` | `erythro overview`, `status`, `trust [--untrust]` |
+| **Use `rust_context` by symbol name instead of `rg` for Rust code navigation.** | `rust_context { kind: "references", symbol: "Config::secret" }` for callers and uses | `erythro context refs --symbol Config::secret` |
+| Definitions and types, trait implementations, macro expansion | `rust_context`: `kind` = `symbol`, `implementations`, `expand_macro` with `symbol` | `erythro context {symbol,impls,expand} --symbol NAME [FILE] [--line N]` |
+| File outline or symbol name lookup | `rust_context`: `outline` + `path`; `search_api` + `query`, `include_deps: true` | `erythro context outline PATH`; `erythro context search QUERY` |
+| Preview a semantic rename; write only when requested | `rust_context`: `kind: "rename"`, `symbol`, `new_name`, optional `apply: true` | `erythro context rename --symbol NAME --to NEW_NAME [FILE] [--line N] [--apply]` |
+| Best-effort effect footprint | `rust_context { kind: "effects", symbol: "load" }` | `erythro effects --symbol load` or `erythro effects FILE [--line N --col N]` |
 | Discover erythro, verdict rules and active Rust features | `rust_docs { "action": "capabilities" }`; add `"include_self": false` for Rust only | `erythro docs` or `erythro docs --self`; `erythro docs --rust` |
 | List workspace, locked and standard library crates | `rust_docs`: `action: "crates"` | `erythro docs --crates [--no-deps] [--no-std]` |
 | Crate, module, type or method docs at the exact `Cargo.lock` version | `rust_docs`: `action: "item"`, `path: "tokio::sync::watch::Sender"`, optional `limit` | `erythro docs tokio::sync::watch::Sender [--max-children N]` |
@@ -33,10 +38,6 @@ Use `--pretty` instead of `--full` for a human-readable CLI summary.
 | Compile or lint | `rust_check`: `command: "check"` or `"clippy"` | `erythro check [--clippy]` |
 | Fast tests after edits | `rust_test`: `mode: "affected"`, `touched_paths` | `erythro test --mode affected --touched src/lib.rs` |
 | Filtered, crate or workspace tests | `rust_test`: `mode` = `filter`, `crate`, `workspace` | `erythro test --mode filter --filter NAME -p PKG`; `erythro test --mode workspace --doctests` |
-| File outline or symbol name lookup | `rust_context`: `outline` + `path`; `search_api` + `query`, `include_deps: true` | `erythro context outline PATH`; `erythro context search QUERY` |
-| Symbol, references, implementations, expansion | `rust_context`: `symbol`, `references`, `implementations`, `expand_macro` + `file`, `line`, `col` (1-based) | `erythro context {symbol,refs,impls,expand} FILE LINE COL` |
-| Preview a semantic rename; write only when requested | `rust_context`: `kind: "rename"`, `file`, `line`, `col`, `new_name`, optional `apply: true` | `erythro context rename FILE LINE COL NEW_NAME [--apply]` |
-| Best-effort effect footprint | `rust_context(kind="effects", file="src/lib.rs", symbol="load")`; optional 1-based `line`, `col` | `erythro effects FILE [--line N --col N] [--symbol NAME]` |
 | Discover harnesses and Miri candidates | `rust_verify`: `action: "discover"`, optional `packages` | `erythro verify discover [-p PKG]` |
 | Undefined behavior or races | `rust_verify`: `action: "run"`, `kind: "miri"` or `"sanitizer"`, optional `target` test filter | `erythro verify miri -p PKG --target TEST`; `erythro verify sanitizer --sanitizer address -p PKG` (or `thread`) |
 | Mutation testing | `rust_verify`: `action: "run"`, `kind: "mutants"`, `files`, optional `target` regex | `erythro verify mutants -p PKG --file PATH [--target REGEX]` |
@@ -46,6 +47,19 @@ Use `--pretty` instead of `--full` for a human-readable CLI summary.
 
 ## Edit and verify
 
+- **Use `rust_context` by symbol name instead of `rg` for Rust code navigation.**
+  Reserve `rg` for raw text, comments, strings or non-Rust files.
+  - Find callers and field uses: `rust_context { kind: "references", symbol: "Config::secret" }`
+  - Find trait implementations: `rust_context { kind: "implementations", symbol: "Handler" }`
+  - Preview a rename: `rust_context { kind: "rename", symbol: "old_fn", new_name: "new_fn" }`
+
+  If a name is ambiguous, add `file` and optionally `line` (CLI: `--file PATH --line N`).
+  No column counting needed. Check the resolved target in `at` (full: `resolved`).
+  If you already have an exact position, use 1-based `file`, `line`, `col`
+  (CLI: `FILE LINE COL`, followed by `NEW_NAME` for rename).
+- Review rename edits before opting into `apply: true` or `--apply`. Check
+  doctests and examples for leftover names. For type migrations such as
+  `String -> SecretString`, update conversions and callers separately, then run L2.
 - **Batch known paths instead of looping.** Use `rust_docs` action `items` with
   up to 32 `paths` or `erythro docs PATH1 PATH2`. Check each item's `found`
   and suggestions.
@@ -54,13 +68,6 @@ Use `--pretty` instead of `--full` for a human-readable CLI summary.
   (CLI: `--no-deps`) for workspace-only searches. For standard library docs
   such as `std::sync::OnceLock`, check `rust_src` and report any install hint.
   Use `full: true` for unabridged item docs.
-- **Start refactors with `rust_context`, before `rg` or `sed`.** For symbol
-  renames, struct field changes or type migrations such as `String -> SecretString`,
-  use `references` on the declaration and `implementations` on relevant traits
-  to find compiler-resolved call sites. Preview name changes with `rename`.
-  Review the edits before opting into `apply: true` or `--apply`. Check doctests
-  and examples for leftover names. Rename changes names, not types; update
-  conversions and callers separately, then run L2.
 - Edit normally. On the next check or test, pass **all** edited paths in
   `touched_paths` (repeat `--touched PATH`), including manifests and build inputs.
 - For noisy refactors, pass the previous `rev` (full: `current_revision`) as

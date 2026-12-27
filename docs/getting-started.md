@@ -103,36 +103,57 @@ Paths below are relative to the workspace root.
 ```sh
 erythro check --retry-superseded --touched crates/erythro-cli/src/main.rs
 erythro test --mode affected --touched crates/erythro-cli/src/main.rs
-erythro context outline crates/erythro-cli/src/main.rs
-erythro context search VerifyKind
-erythro effects crates/erythro-cli/src/main.rs --symbol run
 erythro verify discover
 ```
 
-Use `erythro context symbol FILE LINE COL` with 1-based positions from an
-outline; `refs`, `impls` and `expand` take the same arguments. Effects are
-best-effort review hints. An empty footprint is not evidence of purity.
-
-**Preview a semantic rename.** Start with `refs` on the declaration and
-`impls` on relevant traits. Then use `erythro context rename FILE LINE COL NEW_NAME`.
-For example, if the symbol in your project is at line 12, column 8:
+**Navigate Rust by symbol name.** Prefer `erythro context` (MCP: `rust_context`)
+over `rg` for definitions, callers and trait implementations. No column counting
+is needed. In a trusted workspace, the daemon warms up rust-analyzer in the
+background automatically. To disable this, set `ERYTHRO_PREWARM_SEMANTIC=0`
+in the daemon's environment before it starts.
 
 ```sh
-erythro context refs src/lib.rs 12 8 --pretty
-erythro context rename src/lib.rs 12 8 load_token --pretty
+erythro context symbol --symbol VerifyKind
+erythro context refs --symbol VerifyKind --limit 10
+erythro context impls --symbol SemanticBackend
+erythro context refs --symbol run --file crates/erythro-cli/src/main.rs
+erythro context outline crates/erythro-cli/src/main.rs
+erythro context search VerifyKind
+erythro effects --symbol run crates/erythro-cli/src/main.rs
+```
+
+Start with a name like `Handler` or `Config::secret`. If there are several
+matches, add a file (positional or `--file PATH`) and, if needed, `--line N`.
+For example, `erythro context refs --symbol secret src/config.rs --line 42`
+targets the occurrence on that line. The MCP equivalent is
+`rust_context {"kind":"references","symbol":"secret","file":"src/config.rs","line":42}`.
+Check `at` (full: `resolved`) for the source position erythro used.
+
+If you already know the position, `erythro context symbol FILE LINE COL`
+still works; `refs`, `impls` and `expand` take the same arguments. Lines and
+character columns start at 1. To inspect effects, use `erythro effects --symbol load`
+or `erythro effects FILE --line N --col N`. Effects are best-effort review
+hints. An empty footprint is not evidence of purity.
+
+**Preview a semantic rename.** Start with `refs` and use `impls` on relevant
+traits. For example, in a project with a function named `load`:
+
+```sh
+erythro context refs --symbol load --pretty
+erythro context rename --symbol load --to load_token --pretty
 # After reviewing the proposed edits:
-erythro context rename src/lib.rs 12 8 load_token --apply
+erythro context rename --symbol load --to load_token --apply
 erythro check --workspace
 erythro test --mode workspace --doctests
 ```
 
-Lines and character columns start at 1. The default is a dry run
-(`applied: false`). `--apply` asks rust-analyzer for a fresh plan, validates all
-paths and ranges, then replaces each file atomically inside the trusted
+You can also use `erythro context rename FILE LINE COL NEW_NAME`. The default
+is a dry run (`applied: false`). `--apply` asks rust-analyzer for a fresh plan,
+validates all paths and ranges, then replaces each file atomically inside the trusted
 workspace. Review the diff and check the returned revision (`rev`). Check
 examples and doctests too: rust-analyzer can leave names in doc comments
 unchanged. For MCP,
-use `rust_context` with `{"kind":"rename","file":"src/lib.rs","line":12,"col":8,"new_name":"load_token"}`
+use `rust_context` with `{"kind":"rename","symbol":"load","new_name":"load_token"}`
 and add `"apply":true` only to write the edits.
 
 **Look up local documentation.** `erythro docs` (or `erythro docs --self`)

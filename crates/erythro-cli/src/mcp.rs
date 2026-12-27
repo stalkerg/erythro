@@ -30,7 +30,6 @@ static TOOLS: LazyLock<[Value; 7]> = LazyLock::new(|| {
     let strings = json!({"type":"array","items":string});
     let flag = json!({"type":"boolean"});
     let number = json!({"type":"integer","minimum":0});
-    let position = json!({"type":"integer","minimum":1});
     [
         tool(
             "rust_workspace",
@@ -69,11 +68,17 @@ static TOOLS: LazyLock<[Value; 7]> = LazyLock::new(|| {
         ),
         tool(
             "rust_context",
-            "Use path for outline, query for search_api, file and optional line/col or symbol for effects, or file and 1-based line/col for other queries. Rename requires new_name and previews edits unless apply is true.",
+            r#"Prefer rust_context over rg/grep for compiler-resolved Rust navigation via rust-analyzer: callers (references), trait implementations, definitions and types (symbol), file outlines, API search, macro expansion, effects and cross-crate rename. No column counting: pass symbol ("Handler" or "Config::secret") with optional file and line, or exact 1-based file + line + col. Rename previews edits unless apply=true."#,
             json!({
-                "kind":{"type":"string","enum":["outline","search_api","symbol","references","implementations","expand_macro","rename","effects"]},
-                "new_name":string,"apply":{"type":"boolean","default":false,"description":"Write the rename edits to disk."},
-                "path":string,"file":string,"line":position,"col":position,"symbol":string,"query":string,"include_deps":flag,"limit":number
+                "kind":{"type":"string","enum":["outline","search_api","symbol","references","implementations","expand_macro","rename","effects"],
+                        "description":"Use path for outline, query for search_api, and symbol or an exact source position for other operations."},
+                "symbol":{"type":"string","minLength":1,"description":"Name or qualified name (e.g. Handler or Config::secret) for symbol, references, implementations, expand_macro, rename or effects. Add file and optionally line to disambiguate."},
+                "file":{"type":"string","minLength":1,"description":"Rust file to narrow a symbol lookup or supply an exact position. Effects also accepts a file alone."},
+                "line":{"type":"integer","minimum":1,"description":"1-based line in file. With symbol, no col is needed."},
+                "col":{"type":"integer","minimum":1,"description":"1-based character column for an exact position; requires file and line. Omit for symbol lookups by name."},
+                "new_name":{"type":"string","minLength":1,"description":"Required for rename only: the replacement identifier."},
+                "apply":{"type":"boolean","default":false,"description":"Rename only: set true to write edits after reviewing the preview."},
+                "path":string,"query":string,"include_deps":flag,"limit":number
             }),
             &["kind"],
         ),
@@ -405,12 +410,35 @@ mod tests {
         assert_eq!(test["extra_args"]["items"]["type"], "string");
         assert_eq!(test["no_hooks"]["default"], false);
         let context = &tools[3]["inputSchema"]["properties"];
-        assert!(
-            context["kind"]["enum"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("rename"))
-        );
+        assert_eq!(tools[3]["inputSchema"]["required"], json!(["kind"]));
+        let description = tools[3]["description"].as_str().unwrap();
+        assert!(description.contains("rg/grep") && description.contains("No column counting"));
+        for kind in [
+            "symbol",
+            "references",
+            "implementations",
+            "expand_macro",
+            "rename",
+            "effects",
+        ] {
+            assert!(
+                context["kind"]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(kind))
+            );
+            assert!(
+                context["symbol"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains(kind)
+            );
+        }
+        for key in ["symbol", "file", "line", "col", "new_name", "apply", "kind"] {
+            assert!(context[key]["description"].is_string(), "{key}");
+        }
+        assert_eq!(context["line"]["minimum"], 1);
+        assert_eq!(context["col"]["minimum"], 1);
         assert_eq!(context["new_name"]["type"], "string");
         assert_eq!(context["apply"]["default"], false);
         let verify = &tools[5]["inputSchema"];
@@ -544,6 +572,145 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn context_routes_symbols_and_optional_hints_without_inventing_coordinates() {
+        for (kind, symbol) in [
+            ("symbol", "Config::secret"),
+            ("references", "Config::secret"),
+            ("implementations", "Handler"),
+            ("expand_macro", "make_handler"),
+            ("rename", "Config::old"),
+            ("effects", "load"),
+        ] {
+            for (file, line) in [
+                (None, None),
+                (Some("src/config.rs"), None),
+                (Some("src/config.rs"), Some(42)),
+            ] {
+                let name = if file.is_some() && kind == "references" {
+                    "secret"
+                } else {
+                    symbol
+                };
+                let mut args = json!({"kind":kind,"symbol":name});
+                if let Some(path) = file {
+                    args["file"] = json!(path);
+                }
+                if let Some(n) = line {
+                    args["line"] = json!(n);
+                }
+                if kind == "rename" {
+                    args["new_name"] = json!("new_field");
+                }
+                let (req, _) = tool_request("rust_context", args.clone(), None)
+                    .unwrap_or_else(|e| panic!("{args}: {e}"));
+                if kind == "effects" {
+                    assert_eq!(req.method, "effects.inspect");
+                } else {
+                    assert_eq!(req.method, format!("context.{kind}"));
+                }
+                assert_eq!(req.params["file"], json!(file));
+                assert_eq!(req.params["line"], json!(line));
+                assert!(req.params["col"].is_null());
+                assert_eq!(req.params["symbol"], name);
+                if kind == "rename" {
+                    assert_eq!(req.params["new_name"], "new_field");
+                    assert_eq!(req.params["apply"], false);
+                }
+            }
+        }
+        for args in [
+            json!({"kind":"references","symbol":"secret","limit":3}),
+            json!({"kind":"implementations","symbol":"Handler","limit":10}),
+            json!({"kind":"rename","symbol":"Config::old","new_name":"new_field","apply":true}),
+            json!({"kind":"effects","file":"lib.rs"}),
+            json!({"kind":"effects","file":"lib.rs","line":1,"col":2}),
+            json!({"kind":"effects","file":"lib.rs","line":1,"col":2,"symbol":"load"}),
+        ] {
+            let (req, _) = tool_request("rust_context", args.clone(), None).unwrap();
+            for (key, value) in args.as_object().unwrap() {
+                if key != "kind" {
+                    assert_eq!(&req.params[key], value, "{args}: {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn context_rejects_incomplete_targets_and_arguments_for_other_kinds() {
+        for (args, message) in [
+            (json!({"kind":"symbol"}), "provide a symbol"),
+            (
+                json!({"kind":"references","file":"lib.rs","line":1}),
+                "provide a symbol",
+            ),
+            (
+                json!({"kind":"implementations","file":"lib.rs"}),
+                "provide a symbol",
+            ),
+            (
+                json!({"kind":"expand_macro","symbol":"  "}),
+                "symbol must not be empty",
+            ),
+            (
+                json!({"kind":"references","symbol":"secret","file":""}),
+                "file must not be empty",
+            ),
+            (
+                json!({"kind":"references","symbol":"secret","line":1}),
+                "line requires file",
+            ),
+            (
+                json!({"kind":"symbol","file":"lib.rs","col":1}),
+                "col requires line",
+            ),
+            (
+                json!({"kind":"rename","symbol":"old","file":"lib.rs"}),
+                "requires new_name",
+            ),
+            (
+                json!({"kind":"rename","symbol":"old","new_name":" "}),
+                "new_name must not be empty",
+            ),
+            (
+                json!({"kind":"rename","symbol":"old","file":"lib.rs","line":1,"col":1,"new_name":"new"}),
+                "not both",
+            ),
+            (json!({"kind":"effects"}), "requires a file or symbol"),
+            (
+                json!({"kind":"effects","symbol":"load","line":1}),
+                "line requires file",
+            ),
+            (
+                json!({"kind":"effects","file":"lib.rs","col":2}),
+                "col requires line",
+            ),
+            (
+                json!({"kind":"effects","symbol":""}),
+                "symbol must not be empty",
+            ),
+        ] {
+            let error = tool_request("rust_context", args.clone(), None).unwrap_err();
+            assert!(error.to_string().contains(message), "{args}: {error}");
+        }
+        for args in [
+            json!({"kind":"symbol","symbol":"Foo","file":"lib.rs","line":0}),
+            json!({"kind":"references","symbol":"Foo","apply":true}),
+            json!({"kind":"references","symbol":"Foo","query":"A"}),
+            json!({"kind":"implementations","symbol":"Foo","new_name":"Bar"}),
+            json!({"kind":"expand_macro","symbol":"foo","limit":1}),
+            json!({"kind":"rename","symbol":"old","new_name":"new","limit":1}),
+            json!({"kind":"effects","symbol":"load","apply":true}),
+            json!({"kind":"outline","path":"lib.rs","symbol":"Foo"}),
+            json!({"kind":"search_api","query":"Foo","symbol":"Foo"}),
+        ] {
+            assert!(
+                tool_request("rust_context", args.clone(), None).is_err(),
+                "{args}"
+            );
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ use erythro_protocol::{
 };
 
 mod rename;
+mod resolve;
 mod scheduler;
 mod server;
 mod transport;
@@ -28,6 +29,7 @@ pub struct DaemonConfig {
     pub debounce_ms: u64,
     pub global_cpu_budget: usize,
     pub max_semantic_workers: usize,
+    pub prewarm_semantic: bool,
     pub semantic_idle_secs: u64,
     pub max_pss_mb: u64,
 }
@@ -50,6 +52,8 @@ impl Default for DaemonConfig {
             debounce_ms: 250,
             global_cpu_budget: cpus.clamp(2, 16),
             max_semantic_workers: 2,
+            prewarm_semantic: !std::env::var("ERYTHRO_PREWARM_SEMANTIC")
+                .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")),
             semantic_idle_secs: 600,
             max_pss_mb: 16 * 1024,
         }

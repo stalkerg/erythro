@@ -13,6 +13,7 @@ use tokio::sync::{Mutex as AsyncMutex, RwLockReadGuard};
 use tokio::time::{sleep, timeout};
 
 use crate::DaemonServer;
+use crate::resolve;
 use crate::scheduler::{
     Priority, Scheduler, Task, Work, diagnostics_response, skipped_verification,
 };
@@ -107,6 +108,7 @@ impl Coordinator {
             let mut session = tree.session.write().await;
             if session.is_none() && self.trust.lock().await.is_trusted(&tree.root) {
                 *session = Some(self.watch(&tree, ctx).await?);
+                self.maybe_prewarm_semantic(&tree, ctx.clone());
             }
         } else if !trusted && has_session {
             let mut session = tree.session.write().await;
@@ -117,6 +119,58 @@ impl Coordinator {
             }
         }
         Ok(tree)
+    }
+
+    fn maybe_prewarm_semantic(self: &Arc<Self>, tree: &Arc<Workspace>, ctx: ClientContext) {
+        let config = &self.server.config;
+        if !config.prewarm_semantic || config.max_semantic_workers == 0 {
+            return;
+        }
+        let tree = tree.clone();
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            let DaemonServer {
+                config, cargo, lsp, ..
+            } = &daemon.server;
+            // floor(3 * max / 4), without overflowing on large budgets.
+            let threshold = config.max_pss_mb - config.max_pss_mb.div_ceil(4);
+            // Do not probe tools if revocation began during a slow PSS sample.
+            let still_trusted = || tree.session.try_read().is_ok_and(|s| s.is_some());
+            if tree.session.read().await.is_none()
+                || lsp.state(&tree.id).await != SemanticState::Stopped
+                || cargo.sample_total_pss_mb().await >= threshold
+                || !still_trusted()
+            {
+                return;
+            }
+            let toolchain = match cargo.resolve_toolchain(&tree.root, &ctx.env).await {
+                Ok(toolchain) => toolchain,
+                Err(error) => {
+                    tracing::debug!(%error, "semantic prewarm could not resolve toolchain");
+                    return;
+                }
+            };
+            let Ok(semantic) = tree.semantic.try_lock() else {
+                return;
+            };
+            // Explicit queries acquire session before semantic. Never wait for
+            // a session lease in reverse order, or hold one across startup.
+            if lsp.state(&tree.id).await != SemanticState::Stopped || !still_trusted() {
+                return;
+            }
+            if let Err(error) = lsp
+                .ensure_started(&tree.id, &tree.root, &toolchain, &ctx.env)
+                .await
+            {
+                tracing::debug!(%error, "semantic prewarm failed");
+            }
+            drop(semantic);
+            if tree.session.read().await.is_none()
+                && let Err(error) = lsp.stop_worktree(&tree.id).await
+            {
+                tracing::warn!(%error, "failed to stop revoked semantic worker");
+            }
+        });
     }
 
     async fn watch(
@@ -161,10 +215,11 @@ impl Coordinator {
         tokio::task::spawn_blocking(move || store.set_trusted(&root, p.trusted)).await??;
         if p.trusted {
             if let Some(active) = &*session {
-                *active.client.lock().unwrap() = p.ctx;
+                *active.client.lock().unwrap() = p.ctx.clone();
             } else {
                 *session = watching;
             }
+            self.maybe_prewarm_semantic(&tree, p.ctx);
         } else if session.take().is_some() {
             tree.changes.cancel_debounce();
             self.scheduler.revoke(&tree.id).await;
@@ -650,18 +705,30 @@ impl Coordinator {
     }
 
     async fn context(self: &Arc<Self>, query: Query) -> Result<Value> {
-        let (ctx, paths) = query.inputs();
+        let (ctx, paths, name) = query.inputs()?;
         let tree = self.open(ctx).await?;
         let _session = pull(&tree, ctx).await?;
         let _semantic = tree.semantic.lock().await;
         let cargo = &self.server.cargo;
         let lsp = &self.server.lsp;
+        let checked;
+        let paths = if let [file] = paths
+            && name.is_some()
+        {
+            checked = resolve::workspace_file(&tree.root, file).await?;
+            std::slice::from_ref(&checked)
+        } else {
+            paths
+        };
         let revision_id = tree.scan(cargo.as_ref(), paths).await?.revision_id;
         let toolchain = cargo.resolve_toolchain(&tree.root, &ctx.env).await?;
         tree.sync_semantic(lsp.as_ref(), &toolchain, ctx).await?;
         let id = &tree.id;
         let root = &tree.root;
-        Ok(match query {
+        let position = |line, col| {
+            resolve::position(lsp.as_ref(), &tree, paths.first(), line, col, name.as_ref())
+        };
+        Ok(match &query {
             Query::Outline(p) => to_value(ContextOutlineResponse {
                 revision_id,
                 items: lsp.outline(id, root, &p.path).await?,
@@ -673,34 +740,45 @@ impl Coordinator {
                     .await?,
             })?,
             Query::Symbol(p) => {
-                let mut result = lsp.symbol_info(id, root, &p.file, p.line, p.col).await?;
+                let (at, resolved) = position(p.line, p.col).await?;
+                let mut result = lsp.symbol_info(id, root, &at.file, at.line, at.col).await?;
                 result.revision_id = revision_id;
+                result.resolved = resolved;
                 to_value(result)?
             }
-            Query::References(p) => to_value(ContextLocationsResponse {
-                revision_id,
-                locations: lsp
-                    .references(id, root, &p.file, p.line, p.col, p.limit.unwrap_or(50))
-                    .await?,
-            })?,
-            Query::Implementations(p) => to_value(ContextLocationsResponse {
-                revision_id,
-                locations: lsp
-                    .implementations(id, root, &p.file, p.line, p.col, p.limit.unwrap_or(50))
-                    .await?,
-            })?,
+            Query::References(p) | Query::Implementations(p) => {
+                let (at, resolved) = position(p.line, p.col).await?;
+                let limit = p.limit.unwrap_or(50);
+                let locations = if matches!(query, Query::References(_)) {
+                    lsp.references(id, root, &at.file, at.line, at.col, limit)
+                        .await?
+                } else {
+                    lsp.implementations(id, root, &at.file, at.line, at.col, limit)
+                        .await?
+                };
+                to_value(ContextLocationsResponse {
+                    revision_id,
+                    resolved,
+                    locations,
+                })?
+            }
             Query::Expand(p) => {
-                let mut result = lsp.expand_macro(id, root, &p.file, p.line, p.col).await?;
+                let (at, resolved) = position(p.line, p.col).await?;
+                let mut result = lsp
+                    .expand_macro(id, root, &at.file, at.line, at.col)
+                    .await?;
                 result.revision_id = revision_id;
+                result.resolved = resolved;
                 to_value(result)?
             }
             Query::Rename(p) => {
-                ensure!(p.line > 0 && p.col > 0, "positions are 1-based");
                 ensure!(!p.new_name.trim().is_empty(), "new_name must not be empty");
+                let (at, resolved) = position(p.line, p.col).await?;
                 let mut result = lsp
-                    .rename(id, root, &p.file, p.line, p.col, &p.new_name)
+                    .rename(id, root, &at.file, at.line, at.col, &p.new_name)
                     .await?;
                 result.revision_id = revision_id;
+                result.resolved = resolved;
                 result.applied = false;
                 if p.apply {
                     result = crate::rename::apply(&tree, cargo.as_ref(), result).await?;
@@ -708,9 +786,23 @@ impl Coordinator {
                 to_value(result)?
             }
             Query::Effects(p) => {
-                let mut result = lsp
-                    .inspect_effects(id, root, &p.file, p.line, p.col, p.symbol.as_deref())
-                    .await?;
+                let mut result = if let Some(file) = &p.file {
+                    lsp.inspect_effects(id, root, file, p.line, p.col, p.symbol.as_deref())
+                        .await?
+                } else if let Some(name) = name {
+                    let at = resolve::workspace_position(lsp.as_ref(), &tree, &name).await?;
+                    lsp.inspect_effects(
+                        id,
+                        root,
+                        &at.file,
+                        Some(at.line),
+                        Some(at.col),
+                        Some(name.leaf),
+                    )
+                    .await?
+                } else {
+                    bail!("effects requires a file or symbol");
+                };
                 result.revision_id = revision_id;
                 to_value(result)?
             }
@@ -733,7 +825,13 @@ impl Coordinator {
                 } else {
                     -32000
                 };
-                RpcResponse::err(id, code, err.to_string())
+                let mut response = RpcResponse::err(id, code, err.to_string());
+                if let Some(ambiguous) = err.downcast_ref::<resolve::Ambiguous>()
+                    && let Some(error) = &mut response.error
+                {
+                    error.data = Some(json!({ "candidates": ambiguous.candidates }));
+                }
+                response
             }
         }
     }
@@ -814,18 +912,47 @@ enum Query {
 }
 
 impl Query {
-    fn inputs(&self) -> (&ClientContext, &[PathBuf]) {
-        match self {
-            Self::Outline(p) => (&p.ctx, std::slice::from_ref(&p.path)),
-            Self::Search(p) => (&p.ctx, &[]),
-            Self::Symbol(p) => (&p.ctx, std::slice::from_ref(&p.file)),
+    fn inputs(&self) -> Result<(&ClientContext, &[PathBuf], Option<resolve::Name<'_>>)> {
+        let (ctx, file, line, col, symbol) = match self {
+            Self::Outline(p) => return Ok((&p.ctx, std::slice::from_ref(&p.path), None)),
+            Self::Search(p) => return Ok((&p.ctx, &[], None)),
+            Self::Symbol(p) => (&p.ctx, &p.file, p.line, p.col, &p.symbol),
             Self::References(p) | Self::Implementations(p) => {
-                (&p.ctx, std::slice::from_ref(&p.file))
+                (&p.ctx, &p.file, p.line, p.col, &p.symbol)
             }
-            Self::Expand(p) => (&p.ctx, std::slice::from_ref(&p.file)),
-            Self::Rename(p) => (&p.ctx, std::slice::from_ref(&p.file)),
-            Self::Effects(p) => (&p.ctx, std::slice::from_ref(&p.file)),
+            Self::Expand(p) => (&p.ctx, &p.file, p.line, p.col, &p.symbol),
+            Self::Rename(p) => (&p.ctx, &p.file, p.line, p.col, &p.symbol),
+            Self::Effects(p) => (&p.ctx, &p.file, p.line, p.col, &p.symbol),
+        };
+        // Reject malformed targets before starting a worker or syncing a file.
+        ensure!(
+            file.as_deref()
+                .is_none_or(|file| !file.as_os_str().is_empty()),
+            "file must not be empty"
+        );
+        ensure!(
+            line != Some(0) && col != Some(0),
+            "line and col are 1-based"
+        );
+        ensure!(col.is_none() || line.is_some(), "col requires line");
+        ensure!(line.is_none() || file.is_some(), "line requires file");
+        let name = symbol.as_deref().map(resolve::Name::parse).transpose()?;
+        if matches!(self, Self::Effects(_)) {
+            ensure!(
+                file.is_some() || name.is_some(),
+                "effects requires a file or symbol"
+            );
+        } else {
+            ensure!(
+                name.is_some() || col.is_some(),
+                "pass file, line and col, or a symbol"
+            );
+            ensure!(
+                name.is_none() || col.is_none(),
+                "pass either a symbol or exact file, line and col, not both"
+            );
         }
+        Ok((ctx, file.as_slice(), name))
     }
 }
 

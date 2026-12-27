@@ -14,7 +14,7 @@ use crate::{Env, command};
 fn entries(test_config: bool) -> Vec<CapabilityEntry> {
     [
         ("navigate", "context", "context", Some("rust_context"),
-         r#"Outline files, search APIs, look up symbols, references, implementations and macro expansions (1-based line/column). Preview a rename with erythro context rename FILE LINE COL NEW_NAME or rust_context { kind: "rename", new_name: "..." }; apply explicitly with --apply or apply: true."#),
+         r#"Prefer rust_context over rg for Rust navigation. Find callers with rust_context { kind: "references", symbol: "Config::secret" } or erythro context refs --symbol Config::secret. No column counting: narrow by file and line or use exact 1-based FILE LINE COL. Look up definitions, implementations and macro expansions, outline files or search APIs. Preview with erythro context rename --symbol old_fn --to new_fn or rust_context { kind: "rename", symbol: "old_fn", new_name: "new_fn" }; write only with --apply or apply: true."#),
         ("check", "diagnostics", "check", Some("rust_check"),
          "Compile or lint (--clippy); pass changed paths and compare revisions for a diagnostic diff."),
         ("test", "tests", "test", Some("rust_test"),
@@ -24,11 +24,11 @@ fn entries(test_config: bool) -> Vec<CapabilityEntry> {
         ("docs", "context", "docs", Some("rust_docs"),
          r#"Discover capabilities, list --crates, inspect Rust paths or --search local and locked docs (--crate NAME, --std). Batch up to 32 paths with erythro docs PATH1 PATH2 or rust_docs { action: "items", paths: [...] }."#),
         ("effects", "context", "effects", Some("rust_context"),
-         "Inspect a symbol's best-effort effects, direct unsafe sites, sources and incompleteness flags."),
+         r#"Inspect best-effort effects, direct unsafe sites, sources and incompleteness flags with erythro effects --symbol load or rust_context { kind: "effects", symbol: "load" }."#),
         ("logs", "jobs", "logs", Some("rust_logs"),
          "Read a job's log tail by ID or cancel a job with erythro cancel."),
         ("workspace", "workspace", "status/trust/overview", Some("rust_workspace"),
-         "Inspect jobs and toolchains, grant or revoke trust, and list workspace crates. Trust allows build scripts and proc macros."),
+         "Inspect jobs and toolchains, grant or revoke trust, and list workspace crates. Trust allows build scripts and proc macros. Trusted workspaces warm up rust-analyzer automatically in the background (disable with ERYTHRO_PREWARM_SEMANTIC=0)."),
         ("setup", "setup", "setup", None,
          "Install the agent skill and configure an MCP client."),
         ("doctor", "setup", "doctor", None,
@@ -263,5 +263,19 @@ pub async fn discover(
             workspace_crates: Vec::new(),
             direct_dependencies: Vec::new(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn discovery_explains_symbol_navigation_and_background_warmup() {
+        let entries = super::entries(false);
+        let navigate = entries.iter().find(|e| e.name == "navigate").unwrap();
+        assert_eq!(navigate.mcp_tool.as_deref(), Some("rust_context"));
+        assert!(navigate.summary.contains("refs --symbol"));
+        assert!(navigate.summary.contains(r#"symbol: "Config::secret""#));
+        assert!(entries.iter().any(|e| e.summary.contains("rust-analyzer")
+            && e.summary.contains("ERYTHRO_PREWARM_SEMANTIC=0")));
     }
 }

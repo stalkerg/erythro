@@ -2,6 +2,23 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.5.0] - 2026-12-28
+
+### Added
+
+- **By-symbol semantic navigation & rename (zero column counting)**: `context.symbol`, `context.references`, `context.implementations`, `context.expand_macro`, `context.rename`, and `effects.inspect` now accept `symbol` (e.g. `Handler`, `Config::jwt_secret`, with optional `file` and `line`) via CLI (`--symbol`, `--to`) and MCP (`rust_context`), including a `Container::field`/method outline fallback for struct fields omitted by `workspace/symbol`, resolved location reporting (`at`), and safe candidate disambiguation without guessing on ambiguous symbols.
+- **Automatic background `rust-analyzer` pre-warming**: trusting or opening a trusted workspace starts `rust-analyzer` asynchronously in the background when memory headroom is below 75% of `max_pss_mb` (disable with `ERYTHRO_PREWARM_SEMANTIC=0`), so semantic queries answer in ~5–15 ms instead of waiting for a cold start.
+- **Realistic multi-repo benchmark suite (`benchmarks/scripts/realistic_bench.py`) & live A/B eval (`docs/realistic-benchmarks.md`)**: measures zero-pause edit→check→affected test cycles, `erythro docs` vs Cargo registry `rg`, `rg` noise rates vs `rust-analyzer` precision, and cross-crate semantic rename on `erythro` and `BurntSushi/ripgrep 14.1.1`, plus live coding-agent A/B evaluation.
+
+### Changed
+
+- **Action-oriented `rust_context` MCP tool description & `SKILL.md`**: updated tool metadata, self-discovery capabilities (`erythro docs --self`), and skill routing so coding agents prefer compiler-resolved `rust_context` by symbol over `rg`/`grep`.
+
+### Fixed
+
+- **Cold `rust-analyzer` readiness timeout (`erythro-lsp`)**: `wait_ready()` now uses a 6× readiness budget (60 s default) instead of the 10 s warm request timeout, preventing first-call timeouts when querying immediately after `erythro trust` on medium/large workspaces.
+- **macOS FSEvents reliability (`erythro-daemon`)**: filtered pre-watch FSEvents replays, delayed post-scan mutations, duplicate debounce wakeups, and directory-level rename hints on macOS, plus added `rust-src` to CI and release workflows.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added

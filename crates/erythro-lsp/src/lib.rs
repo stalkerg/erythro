@@ -325,6 +325,7 @@ impl SemanticBackend for RustAnalyzerBackend {
         let (signature, docs) = mapping::hover(&hover["contents"]);
         Ok(ContextSymbolResponse {
             revision_id: 0,
+            resolved: None,
             signature,
             docs,
             definition: mapping::locations(worker.root(), &definition, 1)
@@ -376,6 +377,7 @@ impl SemanticBackend for RustAnalyzerBackend {
         let result = worker.request("rust-analyzer/expandMacro", params).await?;
         Ok(ContextExpandMacroResponse {
             revision_id: 0,
+            resolved: None,
             name: result["name"].as_str().map(str::to_owned),
             expanded: result["expansion"].as_str().map(str::to_owned),
         })
@@ -414,6 +416,7 @@ impl SemanticBackend for RustAnalyzerBackend {
         let files_changed = edits.chunk_by(|a, b| a.file == b.file).count();
         Ok(ContextRenameResponse {
             revision_id: 0,
+            resolved: None,
             old_name,
             new_name: new_name.to_owned(),
             applied: false,

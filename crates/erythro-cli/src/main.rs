@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand};
 use erythro_cargo::{CargoBackendConfig, RealCargoBackend};
@@ -74,7 +74,7 @@ enum Command {
     #[command(subcommand)]
     Verify(Verify),
     /// Inspect best-effort workspace effects for navigation, not test caching.
-    Effects(Effects),
+    Effects(Target),
     /// Fetch the output of a job (default: the latest).
     Logs {
         #[arg(long)]
@@ -82,7 +82,7 @@ enum Command {
         #[arg(long)]
         tail: Option<usize>,
     },
-    /// Query Rust symbols using 1-based line and column numbers.
+    /// Navigate and rename Rust symbols by name (--symbol) or 1-based FILE LINE COL.
     #[command(subcommand)]
     Context(Context),
     /// Cancel a job or all active jobs in this worktree.
@@ -602,26 +602,89 @@ impl DocsAction {
 
 #[derive(Args, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Effects {
-    file: PathBuf,
-    /// 1-based line.
-    #[arg(long)]
-    line: Option<NonZeroU32>,
-    /// 1-based column.
-    #[arg(long)]
-    col: Option<NonZeroU32>,
-    #[arg(long)]
+struct Target {
+    /// Rust source file, optional with --symbol.
+    #[arg(value_name = "FILE")]
+    #[serde(skip)]
+    positional_file: Option<PathBuf>,
+    /// Resolve a name such as Handler or Config::secret without counting columns.
+    #[arg(long, value_name = "NAME")]
     symbol: Option<String>,
+    /// Source file instead of positional FILE.
+    #[arg(long, value_name = "PATH")]
+    file: Option<PathBuf>,
+    /// 1-based line in FILE, e.g. to disambiguate a name.
+    #[arg(long, value_name = "N")]
+    line: Option<NonZeroU32>,
+    /// Exact 1-based character column (requires a file and line).
+    #[arg(long, value_name = "N")]
+    col: Option<NonZeroU32>,
+}
+
+impl Target {
+    fn normalize(mut self) -> Result<Self> {
+        ensure!(
+            self.file.is_none() || self.positional_file.is_none(),
+            "provide FILE or --file, not both"
+        );
+        self.file = self.file.or(self.positional_file.take());
+        ensure!(
+            self.file
+                .as_ref()
+                .is_none_or(|p| !p.to_string_lossy().trim().is_empty()),
+            "file must not be empty"
+        );
+        ensure!(
+            self.symbol.as_ref().is_none_or(|s| !s.trim().is_empty()),
+            "symbol must not be empty"
+        );
+        ensure!(
+            self.col.is_none() || self.line.is_some(),
+            "col requires line"
+        );
+        ensure!(
+            self.line.is_none() || self.file.is_some(),
+            "line requires file"
+        );
+        Ok(self)
+    }
+
+    fn navigation_target(self) -> Result<Self> {
+        let target = self.normalize()?;
+        ensure!(
+            target.symbol.is_none() || target.col.is_none(),
+            "use a symbol or exact file, line and col, not both"
+        );
+        ensure!(
+            target.symbol.is_some() || target.col.is_some(),
+            "provide a symbol (--symbol NAME) or 1-based file, line and col"
+        );
+        Ok(target)
+    }
 }
 
 #[derive(Args, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Position {
-    file: PathBuf,
+    #[command(flatten)]
+    #[serde(flatten)]
+    target: Target,
     /// 1-based line.
-    line: NonZeroU32,
+    #[arg(value_name = "LINE", conflicts_with = "line")]
+    #[serde(skip)]
+    positional_line: Option<NonZeroU32>,
     /// 1-based column.
-    col: NonZeroU32,
+    #[arg(value_name = "COL", conflicts_with = "col")]
+    #[serde(skip)]
+    positional_col: Option<NonZeroU32>,
+}
+
+impl Position {
+    fn target(mut self) -> Result<Target> {
+        self.target.line = self.target.line.or(self.positional_line);
+        self.target.col = self.target.col.or(self.positional_col);
+        self.target.navigation_target()
+    }
 }
 
 #[derive(Args, Deserialize)]
@@ -629,8 +692,94 @@ struct Locations {
     #[command(flatten)]
     #[serde(flatten)]
     pos: Position,
-    #[arg(long)]
+    /// Maximum number of locations to return.
+    #[arg(long, value_name = "N")]
     limit: Option<usize>,
+}
+
+#[derive(Args, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[command(
+    after_help = "Examples:\n  erythro context rename --symbol Config::old --to renamed --file src/lib.rs\n  erythro context rename --symbol old renamed\n  erythro context rename src/lib.rs 1 4 renamed"
+)]
+struct Rename {
+    #[command(flatten)]
+    #[serde(flatten)]
+    target: Target,
+    /// 1-based line, or the new name after FILE with --symbol.
+    #[arg(value_name = "LINE")]
+    #[serde(skip)]
+    line_or_name: Option<String>,
+    /// 1-based character column.
+    #[arg(
+        value_name = "COL",
+        conflicts_with = "col",
+        requires = "positional_name"
+    )]
+    #[serde(skip)]
+    positional_col: Option<NonZeroU32>,
+    /// Replacement name after FILE LINE COL.
+    #[arg(value_name = "NEW_NAME", conflicts_with = "new_name")]
+    #[serde(skip)]
+    positional_name: Option<String>,
+    /// Replacement name when renaming by symbol.
+    #[arg(long = "to", visible_alias = "new-name", value_name = "NEW_NAME")]
+    new_name: Option<String>,
+    /// Write the edits to disk instead of previewing them.
+    #[arg(long)]
+    #[serde(default)]
+    apply: bool,
+}
+
+impl Rename {
+    fn request(self, ctx: ClientContext) -> Result<RpcRequest> {
+        let mut target = self.target;
+        // Only CLI positionals can supply the shorthand name. Never reinterpret
+        // an MCP file or an explicit --file as the destination of a rename.
+        let new_name = if let Some(col) = self.positional_col {
+            ensure!(target.line.is_none(), "provide LINE or --line, not both");
+            target.line = Some(
+                self.line_or_name
+                    .context("missing LINE")?
+                    .parse()
+                    .context("LINE must be a positive integer")?,
+            );
+            target.col = Some(col);
+            self.positional_name
+        } else if target.symbol.is_some() && self.new_name.is_none() {
+            self.line_or_name
+                .or_else(|| {
+                    target
+                        .positional_file
+                        .take()?
+                        .into_os_string()
+                        .into_string()
+                        .ok()
+                })
+                .filter(|s| !s.contains(['/', '\\', '.']) && s.parse::<u32>().is_err())
+        } else {
+            ensure!(
+                self.line_or_name.is_none(),
+                "expected FILE LINE COL NEW_NAME or --symbol NAME --to NEW_NAME [FILE]"
+            );
+            self.new_name
+        }
+        .context("rename requires new_name (--to NEW_NAME)")?;
+        ensure!(!new_name.trim().is_empty(), "new_name must not be empty");
+        let target = target.navigation_target()?;
+        request(
+            "context.rename",
+            ContextRenameParams {
+                ctx,
+                file: target.file,
+                line: target.line.map(NonZeroU32::get),
+                col: target.col.map(NonZeroU32::get),
+                symbol: target.symbol,
+                new_name,
+                apply: self.apply,
+            },
+        )
+    }
 }
 
 #[derive(Subcommand, Deserialize)]
@@ -649,29 +798,20 @@ enum Context {
     },
     /// Look up a signature, documentation and definition.
     Symbol(Position),
-    /// Find references to a symbol.
+    /// Find callers and other references to a symbol.
     #[command(name = "refs")]
     References(Locations),
     /// Find implementations of a trait.
     #[command(name = "impls")]
     Implementations(Locations),
-    /// Expand a macro at a source position.
+    /// Expand a macro by name or source position.
     #[command(name = "expand")]
     ExpandMacro(Position),
     /// Preview a semantic rename. Only --apply writes the edits to disk.
-    Rename {
-        #[command(flatten)]
-        #[serde(flatten)]
-        pos: Position,
-        new_name: String,
-        /// Write the edits to disk instead of previewing them.
-        #[arg(long)]
-        #[serde(default)]
-        apply: bool,
-    },
+    Rename(Rename),
     // MCP routes effects through rust_context; the CLI exposes a top-level command.
     #[command(skip)]
-    Effects(Effects),
+    Effects(Target),
 }
 
 impl Context {
@@ -693,67 +833,68 @@ impl Context {
                     limit,
                 },
             ),
-            Self::Symbol(p) => request(
-                "context.symbol",
-                ContextSymbolParams {
-                    ctx,
-                    file: p.file,
-                    line: p.line.get(),
-                    col: p.col.get(),
-                },
-            ),
-            Self::References(l) => request("context.references", l.params(ctx)),
-            Self::Implementations(l) => request("context.implementations", l.params(ctx)),
-            Self::ExpandMacro(p) => request(
-                "context.expand_macro",
-                ContextExpandMacroParams {
-                    ctx,
-                    file: p.file,
-                    line: p.line.get(),
-                    col: p.col.get(),
-                },
-            ),
-            Self::Rename {
-                pos,
-                new_name,
-                apply,
-            } => {
-                ensure!(!new_name.trim().is_empty(), "new_name must not be empty");
+            Self::Symbol(pos) => {
+                let p = pos.target()?;
                 request(
-                    "context.rename",
-                    ContextRenameParams {
+                    "context.symbol",
+                    ContextSymbolParams {
                         ctx,
-                        file: pos.file,
-                        line: pos.line.get(),
-                        col: pos.col.get(),
-                        new_name,
-                        apply,
+                        file: p.file,
+                        line: p.line.map(NonZeroU32::get),
+                        col: p.col.map(NonZeroU32::get),
+                        symbol: p.symbol,
                     },
                 )
             }
-            Self::Effects(p) => request(
-                "effects.inspect",
-                EffectsInspectParams {
-                    ctx,
-                    file: p.file,
-                    line: p.line.map(NonZeroU32::get),
-                    col: p.col.map(NonZeroU32::get),
-                    symbol: p.symbol,
-                },
-            ),
+            Self::References(l) => request("context.references", l.params(ctx)?),
+            Self::Implementations(l) => request("context.implementations", l.params(ctx)?),
+            Self::ExpandMacro(pos) => {
+                let p = pos.target()?;
+                request(
+                    "context.expand_macro",
+                    ContextExpandMacroParams {
+                        ctx,
+                        file: p.file,
+                        line: p.line.map(NonZeroU32::get),
+                        col: p.col.map(NonZeroU32::get),
+                        symbol: p.symbol,
+                    },
+                )
+            }
+            Self::Rename(rename) => rename.request(ctx),
+            Self::Effects(target) => {
+                // Effects also supports a file alone or a position filtered by name.
+                let p = target.normalize()?;
+                ensure!(
+                    p.file.is_some() || p.symbol.is_some(),
+                    "effects requires a file or symbol"
+                );
+                request(
+                    "effects.inspect",
+                    EffectsInspectParams {
+                        ctx,
+                        file: p.file,
+                        line: p.line.map(NonZeroU32::get),
+                        col: p.col.map(NonZeroU32::get),
+                        symbol: p.symbol,
+                    },
+                )
+            }
         }
     }
 }
 
 impl Locations {
-    fn params(self, ctx: ClientContext) -> ContextLocationsParams {
-        ContextLocationsParams {
+    fn params(self, ctx: ClientContext) -> Result<ContextLocationsParams> {
+        let p = self.pos.target()?;
+        Ok(ContextLocationsParams {
             ctx,
-            file: self.pos.file,
-            line: self.pos.line.get(),
-            col: self.pos.col.get(),
+            file: p.file,
+            line: p.line.map(NonZeroU32::get),
+            col: p.col.map(NonZeroU32::get),
+            symbol: p.symbol,
             limit: self.limit,
-        }
+        })
     }
 }
 
@@ -1020,6 +1161,118 @@ mod tests {
     }
 
     #[test]
+    fn context_accepts_names_with_optional_file_and_line_or_exact_positions() {
+        for (command, method) in [
+            ("symbol", "context.symbol"),
+            ("refs", "context.references"),
+            ("impls", "context.implementations"),
+            ("expand", "context.expand_macro"),
+        ] {
+            for (args, file, line) in [
+                ("--symbol Config::secret", None, None),
+                ("--symbol Config::secret lib.rs", Some("lib.rs"), None),
+                (
+                    "--symbol Config::secret --file lib.rs",
+                    Some("lib.rs"),
+                    None,
+                ),
+                (
+                    "--symbol Config::secret lib.rs --line 42",
+                    Some("lib.rs"),
+                    Some(42),
+                ),
+                (
+                    "--symbol Config::secret --file lib.rs --line 42",
+                    Some("lib.rs"),
+                    Some(42),
+                ),
+            ] {
+                let req = rpc(&format!("context {command} {args}"));
+                assert_eq!(req.method, method);
+                assert_eq!(req.params["symbol"], "Config::secret");
+                assert_eq!(req.params["file"], json!(file));
+                assert_eq!(req.params["line"], json!(line));
+                assert!(req.params["col"].is_null());
+            }
+            for args in ["lib.rs 3 8", "--file lib.rs --line 3 --col 8"] {
+                let req = rpc(&format!("context {command} {args}"));
+                assert_eq!(req.method, method);
+                assert_eq!(req.params["file"], "lib.rs");
+                assert_eq!(req.params["line"], 3);
+                assert_eq!(req.params["col"], 8);
+                assert!(req.params["symbol"].is_null());
+            }
+        }
+        for command in ["refs", "impls"] {
+            for args in [
+                "lib.rs 3 8",
+                "--symbol Handler",
+                "--symbol Handler lib.rs --line 3",
+            ] {
+                let req = rpc(&format!("context {command} {args} --limit 7"));
+                assert_eq!(req.params["limit"], 7);
+            }
+        }
+    }
+
+    #[test]
+    fn context_rejects_missing_or_conflicting_targets_before_rpc() {
+        for (args, message) in [
+            ("context symbol", "provide a symbol"),
+            ("context refs lib.rs", "provide a symbol"),
+            ("context impls lib.rs 3", "provide a symbol"),
+            ("context expand --symbol=", "symbol must not be empty"),
+            ("context refs --symbol A --line 3", "line requires file"),
+            ("context symbol lib.rs --col 2", "col requires line"),
+            ("context refs lib.rs 3 2 --symbol A", "not both"),
+            ("context refs lib.rs --symbol A --file other.rs", "not both"),
+            ("context rename --symbol old", "requires new_name"),
+            (
+                "context rename --symbol old src/lib.rs",
+                "requires new_name",
+            ),
+            (
+                "context rename --symbol old --file lib.rs",
+                "requires new_name",
+            ),
+            (
+                "context rename --symbol old --to=",
+                "new_name must not be empty",
+            ),
+            ("context rename --to new", "provide a symbol"),
+            (
+                "context rename --symbol old --to new --line 1",
+                "line requires file",
+            ),
+            ("context rename --symbol old lib.rs 2 4 new", "not both"),
+            ("context rename lib.rs 0 4 new", "positive integer"),
+            ("effects", "requires a file or symbol"),
+            ("effects --symbol=", "symbol must not be empty"),
+            ("effects lib.rs --col 3", "col requires line"),
+            ("effects --symbol run --line 1", "line requires file"),
+        ] {
+            let error = parse(args)
+                .command
+                .request(ClientContext::default())
+                .unwrap_err();
+            assert!(error.to_string().contains(message), "{args}: {error}");
+        }
+        for args in [
+            "context refs --symbol A lib.rs --line 0",
+            "context impls lib.rs 1 2 --line 3",
+            "context expand lib.rs 1 2 --col 3",
+            "context rename lib.rs 1 2 new --to other",
+            "context rename --symbol old --to first --new-name second",
+        ] {
+            assert!(
+                Cli::try_parse_from(std::iter::once("erythro").chain(args.split_whitespace()))
+                    .is_err(),
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
     fn test_runner_overrides_and_trailing_args_are_opt_in() {
         let defaults = rpc("test").params;
         assert!(defaults["test_threads"].is_null());
@@ -1041,8 +1294,9 @@ mod tests {
             let req = rpc(&format!("context rename src/lib.rs 3 9 new_name{flag}"));
             assert_eq!(req.method, "context.rename");
             let p: ContextRenameParams = serde_json::from_value(req.params).unwrap();
-            assert_eq!(p.file, PathBuf::from("src/lib.rs"));
-            assert_eq!((p.line, p.col), (3, 9));
+            assert_eq!(p.file, Some(PathBuf::from("src/lib.rs")));
+            assert_eq!((p.line, p.col), (Some(3), Some(9)));
+            assert!(p.symbol.is_none());
             assert_eq!(p.new_name, "new_name");
             assert_eq!(p.apply, apply);
         }
@@ -1050,6 +1304,45 @@ mod tests {
             Cli::try_parse_from(["erythro", "context", "rename", "lib.rs", "1", "0", "x"]).is_err()
         );
         assert!(Cli::try_parse_from(["erythro", "context", "rename", "lib.rs", "1", "1"]).is_err());
+    }
+
+    #[test]
+    fn rename_by_symbol_distinguishes_files_from_positional_names() {
+        for (args, file, line) in [
+            ("--to renamed", None, None),
+            ("--new-name renamed", None, None),
+            ("renamed", None, None),
+            ("--to renamed src/lib.rs", Some("src/lib.rs"), None),
+            (
+                "src/lib.rs --new-name renamed --line 1",
+                Some("src/lib.rs"),
+                Some(1),
+            ),
+            (
+                "--to renamed --file src/lib.rs --line 1",
+                Some("src/lib.rs"),
+                Some(1),
+            ),
+            ("--file src/lib.rs renamed", Some("src/lib.rs"), None),
+            ("src/lib.rs renamed", Some("src/lib.rs"), None),
+        ] {
+            for (flag, apply) in [("", false), ("--apply", true)] {
+                let req = rpc(&format!(
+                    "context rename --symbol Config::old {args} {flag}"
+                ));
+                assert_eq!(req.method, "context.rename");
+                assert_eq!(req.params["symbol"], "Config::old");
+                assert_eq!(req.params["file"], json!(file));
+                assert_eq!(req.params["line"], json!(line));
+                assert!(req.params["col"].is_null());
+                assert_eq!(req.params["new_name"], "renamed");
+                assert_eq!(req.params["apply"], apply);
+            }
+        }
+        assert_eq!(
+            rpc("context rename --symbol old renamed").params["new_name"],
+            "renamed"
+        );
     }
 
     #[test]
@@ -1238,11 +1531,29 @@ mod tests {
         let req = rpc("effects src/lib.rs --line 2 --col 3 --symbol load");
         assert_eq!(req.method, "effects.inspect");
         let p: EffectsInspectParams = serde_json::from_value(req.params).unwrap();
-        assert_eq!(p.file, PathBuf::from("src/lib.rs"));
+        assert_eq!(p.file, Some(PathBuf::from("src/lib.rs")));
         assert_eq!((p.line, p.col), (Some(2), Some(3)));
         assert_eq!(p.symbol.as_deref(), Some("load"));
         let file = rpc("effects src/lib.rs");
         assert!(file.params["line"].is_null() && file.params["symbol"].is_null());
+        let position = rpc("effects src/lib.rs --line 2 --col 3");
+        assert_eq!(position.params["line"], 2);
+        assert_eq!(position.params["col"], 3);
+        assert!(position.params["symbol"].is_null());
+        for (args, file) in [
+            ("effects --symbol load", None),
+            ("effects src/lib.rs --symbol load", Some("src/lib.rs")),
+            (
+                "effects --symbol load --file src/lib.rs",
+                Some("src/lib.rs"),
+            ),
+        ] {
+            let req = rpc(args);
+            assert_eq!(req.method, "effects.inspect");
+            assert_eq!(req.params["symbol"], "load");
+            assert_eq!(req.params["file"], json!(file));
+            assert!(req.params["line"].is_null() && req.params["col"].is_null());
+        }
         assert!(Cli::try_parse_from(["erythro", "effects", "lib.rs", "--line", "0"]).is_err());
     }
 

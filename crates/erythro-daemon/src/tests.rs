@@ -54,6 +54,7 @@ struct Mock {
     active_jobs: AtomicUsize,
     peak_jobs: AtomicUsize,
     cancelled: AtomicUsize,
+    pss_samples: AtomicUsize,
     lsp_starts: AtomicUsize,
     lsp_stop: AtomicUsize,
     lsp_hold: watch::Sender<bool>,
@@ -61,6 +62,9 @@ struct Mock {
     enrichments: AtomicUsize,
     enrichment: Mutex<Enrichment>,
     sync: Mutex<Vec<Vec<PathBuf>>>,
+    search_results: Mutex<BTreeMap<String, Vec<SymbolItem>>>,
+    outline_items: Mutex<Vec<SymbolItem>>,
+    semantic_calls: Mutex<Vec<Value>>,
     rename_edits: Mutex<Vec<TextEditItem>>,
 }
 
@@ -85,6 +89,7 @@ impl Default for Mock {
             active_jobs: AtomicUsize::default(),
             peak_jobs: AtomicUsize::default(),
             cancelled: AtomicUsize::default(),
+            pss_samples: AtomicUsize::default(),
             lsp_starts: AtomicUsize::default(),
             lsp_stop: AtomicUsize::default(),
             lsp_hold: watch::Sender::new(false),
@@ -92,6 +97,9 @@ impl Default for Mock {
             enrichments: AtomicUsize::default(),
             enrichment: Mutex::new(Enrichment::Immediate),
             sync: Mutex::default(),
+            search_results: Mutex::default(),
+            outline_items: Mutex::default(),
+            semantic_calls: Mutex::default(),
             rename_edits: Mutex::default(),
         }
     }
@@ -100,6 +108,14 @@ impl Default for Mock {
 impl Mock {
     fn checks(&self) -> usize {
         self.checks.lock().unwrap().len()
+    }
+
+    fn record(&self, call: Value) {
+        self.semantic_calls.lock().unwrap().push(call);
+    }
+
+    fn take_semantic_calls(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.semantic_calls.lock().unwrap())
     }
 
     async fn run(&self, jobs: usize, mut cancel: watch::Receiver<bool>) -> Backend<()> {
@@ -398,6 +414,7 @@ impl CargoBackend for Mock {
         Ok(0)
     }
     async fn sample_total_pss_mb(&self) -> u64 {
+        self.pss_samples.fetch_add(1, SeqCst);
         11
     }
 }
@@ -470,6 +487,7 @@ impl SemanticBackend for Mock {
         symbol: Option<&str>,
     ) -> Backend<EffectsInspectResponse> {
         assert_eq!(id, worktree_id_for_path(root));
+        self.record(json!(["effects", file, line, col, symbol]));
         assert!(
             self.sync
                 .lock()
@@ -497,31 +515,48 @@ impl SemanticBackend for Mock {
         })
     }
 
-    async fn outline(&self, _: &str, _: &Path, _: &Path) -> Backend<Vec<SymbolItem>> {
-        Ok(vec![])
+    async fn outline(&self, _: &str, _: &Path, file: &Path) -> Backend<Vec<SymbolItem>> {
+        self.record(json!(["outline", file]));
+        Ok(self
+            .outline_items
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|item| Path::new(&item.file) == file)
+            .cloned()
+            .collect())
     }
 
     async fn search_api(
         &self,
         _: &str,
         _: &Path,
-        _: &str,
-        _: bool,
-        _: usize,
+        query: &str,
+        include_deps: bool,
+        limit: usize,
     ) -> Backend<Vec<SymbolItem>> {
-        Ok(vec![])
+        self.record(json!(["search", query, include_deps, limit]));
+        Ok(self
+            .search_results
+            .lock()
+            .unwrap()
+            .get(query)
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn symbol_info(
         &self,
         _: &str,
         _: &Path,
-        _: &Path,
-        _: u32,
-        _: u32,
+        file: &Path,
+        line: u32,
+        col: u32,
     ) -> Backend<ContextSymbolResponse> {
+        self.record(json!(["symbol", file, line, col]));
         Ok(ContextSymbolResponse {
             revision_id: 0,
+            resolved: None,
             signature: Some("fn symbol()".into()),
             docs: None,
             definition: None,
@@ -533,11 +568,12 @@ impl SemanticBackend for Mock {
         &self,
         _: &str,
         _: &Path,
-        _: &Path,
-        _: u32,
-        _: u32,
-        _: usize,
+        file: &Path,
+        line: u32,
+        col: u32,
+        limit: usize,
     ) -> Backend<Vec<LocationItem>> {
+        self.record(json!(["references", file, line, col, limit]));
         Ok(vec![])
     }
 
@@ -545,11 +581,12 @@ impl SemanticBackend for Mock {
         &self,
         _: &str,
         _: &Path,
-        _: &Path,
-        _: u32,
-        _: u32,
-        _: usize,
+        file: &Path,
+        line: u32,
+        col: u32,
+        limit: usize,
     ) -> Backend<Vec<LocationItem>> {
+        self.record(json!(["implementations", file, line, col, limit]));
         Ok(vec![])
     }
 
@@ -557,12 +594,14 @@ impl SemanticBackend for Mock {
         &self,
         _: &str,
         _: &Path,
-        _: &Path,
-        _: u32,
-        _: u32,
+        file: &Path,
+        line: u32,
+        col: u32,
     ) -> Backend<ContextExpandMacroResponse> {
+        self.record(json!(["expand_macro", file, line, col]));
         Ok(ContextExpandMacroResponse {
             revision_id: 0,
+            resolved: None,
             name: Some("macro".into()),
             expanded: None,
         })
@@ -578,7 +617,7 @@ impl SemanticBackend for Mock {
         new_name: &str,
     ) -> Backend<ContextRenameResponse> {
         assert_eq!(id, worktree_id_for_path(root));
-        assert_eq!((file, line, col), (Path::new("src/lib.rs"), 1, 4));
+        self.record(json!(["rename", file, line, col, new_name]));
         assert_eq!(self.state(id).await, SemanticState::Ready);
         assert!(
             self.sync
@@ -591,6 +630,7 @@ impl SemanticBackend for Mock {
         let edits = self.rename_edits.lock().unwrap().clone();
         Ok(ContextRenameResponse {
             revision_id: 999,
+            resolved: None,
             old_name: Some("old".into()),
             new_name: new_name.into(),
             applied: false,
@@ -869,6 +909,15 @@ struct Fixture {
 
 impl Fixture {
     async fn launch(debounce_ms: u64) -> Self {
+        Self::launch_with(DaemonConfig {
+            debounce_ms,
+            prewarm_semantic: false,
+            ..Default::default()
+        })
+        .await
+    }
+
+    async fn launch_with(config: DaemonConfig) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::var_os("TMPDIR")
             .filter(|dir| !dir.is_empty())
@@ -885,9 +934,8 @@ impl Fixture {
         let config = DaemonConfig {
             socket_path: dir.join("run/test.sock"),
             trust_file: dir.join("config/trusted.json"),
-            debounce_ms,
             global_cpu_budget: 4,
-            ..Default::default()
+            ..config
         };
         let mut fixture = Self {
             client: Self::client(&dir, "first", &config.socket_path),
@@ -1001,6 +1049,96 @@ async fn trust_is_canonical_persistent_and_required_for_all_execution() {
     c.edit("after revoke");
     sleep(Duration::from_millis(75)).await;
     assert_eq!(fixture.mock.checks(), 2);
+    fixture.stop().await;
+}
+
+fn prewarm_config() -> DaemonConfig {
+    DaemonConfig {
+        prewarm_semantic: true,
+        debounce_ms: NO_SPECULATION,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn prewarm_runs_in_background_only_on_trust_and_reopening_a_trusted_tree() {
+    let mut fixture = Fixture::launch_with(prewarm_config()).await;
+    let c = fixture.client.clone();
+    let mock = fixture.mock.clone();
+    assert_eq!(
+        c.call("workspace.status", json!({})).await["trusted"],
+        false
+    );
+    assert_eq!(mock.pss_samples.load(SeqCst), 0);
+    assert_eq!(mock.tools.load(SeqCst), 0);
+    assert_eq!(mock.lsp_starts.load(SeqCst), 0);
+
+    // Both RPCs must finish even while the worker is starting.
+    mock.lsp_hold.send_replace(true);
+    c.trust().await;
+    eventually(|| *mock.lsp_state.lock().unwrap() == SemanticState::Loading).await;
+    c.trust().await;
+    mock.lsp_hold.send_replace(false);
+    eventually(|| *mock.lsp_state.lock().unwrap() == SemanticState::Ready).await;
+    assert_eq!(mock.lsp_starts.load(SeqCst), 1);
+    assert_eq!(mock.pss_samples.load(SeqCst), 1);
+    fixture.stop().await;
+    assert_eq!(*mock.lsp_state.lock().unwrap(), SemanticState::Stopped);
+
+    fixture.start().await;
+    assert_eq!(c.call("workspace.status", json!({})).await["trusted"], true);
+    eventually(|| mock.lsp_starts.load(SeqCst) == 2).await;
+    // A normal status pull must not restart a worker reaped while idle.
+    *mock.lsp_state.lock().unwrap() = SemanticState::Stopped;
+    c.call("workspace.status", json!({})).await;
+    assert_eq!(mock.lsp_starts.load(SeqCst), 2);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn prewarm_respects_memory_and_worker_budgets_before_resolving_tools() {
+    // The mock reports 11 MiB, above the first budget and at the second threshold.
+    for budget in [12, 15] {
+        let mut fixture = Fixture::launch_with(DaemonConfig {
+            max_pss_mb: budget,
+            ..prewarm_config()
+        })
+        .await;
+        fixture.client.trust().await;
+        eventually(|| fixture.mock.pss_samples.load(SeqCst) == 1).await;
+        assert_eq!(fixture.mock.tools.load(SeqCst), 0);
+        assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
+        fixture.stop().await;
+    }
+    let mut fixture = Fixture::launch_with(DaemonConfig {
+        max_semantic_workers: 0,
+        ..prewarm_config()
+    })
+    .await;
+    fixture.client.trust().await;
+    fixture.stop().await;
+    assert_eq!(fixture.mock.pss_samples.load(SeqCst), 0);
+    assert_eq!(fixture.mock.tools.load(SeqCst), 0);
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn revocation_during_prewarm_stops_even_a_late_worker() {
+    let mut fixture = Fixture::launch_with(prewarm_config()).await;
+    let mock = &fixture.mock;
+    mock.lsp_hold.send_replace(true);
+    fixture.client.trust().await;
+    eventually(|| *mock.lsp_state.lock().unwrap() == SemanticState::Loading).await;
+    fixture
+        .client
+        .call("workspace.trust", json!({"trusted":false}))
+        .await;
+    assert_eq!(mock.lsp_stop.load(SeqCst), 1);
+    // Simulate ensure_started publishing a worker after the first stop.
+    mock.lsp_hold.send_replace(false);
+    eventually(|| mock.lsp_stop.load(SeqCst) == 2).await;
+    assert_eq!(*mock.lsp_state.lock().unwrap(), SemanticState::Stopped);
+    assert_eq!(mock.lsp_starts.load(SeqCst), 1);
     fixture.stop().await;
 }
 
@@ -2033,6 +2171,447 @@ fn rename_edit(file: &str, start: (u32, u32), end: (u32, u32)) -> TextEditItem {
         col_end: end.1,
         new_text: "renamed".into(),
     }
+}
+
+fn symbol_item(kind: &str, name: &str, file: &str, line: u32, col: u32) -> SymbolItem {
+    let (container, name) = name
+        .rsplit_once("::")
+        .map_or((None, name), |(parent, leaf)| {
+            (Some(parent.to_owned()), leaf)
+        });
+    SymbolItem {
+        name: name.into(),
+        kind: kind.into(),
+        file: file.into(),
+        line,
+        col,
+        container,
+        detail: None,
+    }
+}
+
+#[tokio::test]
+async fn semantic_queries_route_all_four_address_modes_and_only_apply_on_request() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let mock = &fixture.mock;
+    let file = "src/lib.rs";
+    let old = symbol_item("function", "old", file, 1, 4);
+    mock.outline_items.lock().unwrap().push(old.clone());
+    mock.search_results.lock().unwrap().insert(
+        "old".into(),
+        vec![
+            old.clone(),
+            old,
+            symbol_item("function", "old", "/external/lib.rs", 2, 4),
+        ],
+    );
+    mock.rename_edits
+        .lock()
+        .unwrap()
+        .push(rename_edit(file, (1, 4), (1, 7)));
+    c.trust().await;
+    for (mut params, effects_call) in [
+        (
+            json!({"file":file, "line":1, "col":4}),
+            json!(["effects", file, 1, 4, null]),
+        ),
+        (
+            json!({"file":file, "line":1, "symbol":"old"}),
+            json!(["effects", file, 1, null, "old"]),
+        ),
+        (
+            json!({"file":file, "symbol":"old"}),
+            json!(["effects", file, null, null, "old"]),
+        ),
+        (
+            json!({"symbol":"old"}),
+            json!(["effects", file, 1, 4, "old"]),
+        ),
+    ] {
+        c.edit("fn old() {}  \n");
+        let resolved = params
+            .get("symbol")
+            .map(|_| json!({"file":file, "line":1, "col":4, "preview":"fn old() {}"}));
+        params["limit"] = json!(7);
+        for (method, call) in [
+            ("context.symbol", json!(["symbol", file, 1, 4])),
+            ("context.references", json!(["references", file, 1, 4, 7])),
+            (
+                "context.implementations",
+                json!(["implementations", file, 1, 4, 7]),
+            ),
+            ("context.expand_macro", json!(["expand_macro", file, 1, 4])),
+        ] {
+            let result = c.call(method, params.clone()).await;
+            assert_eq!(
+                result.get("resolved"),
+                resolved.as_ref(),
+                "{method}: {params}"
+            );
+            assert_eq!(mock.take_semantic_calls().last(), Some(&call), "{method}");
+        }
+        c.call("effects.inspect", params.clone()).await;
+        assert_eq!(mock.take_semantic_calls().last(), Some(&effects_call));
+
+        params["new_name"] = json!("renamed");
+        for apply in [false, true] {
+            params["apply"] = json!(apply);
+            let result = c.call("context.rename", params.clone()).await;
+            assert_eq!(result.get("resolved"), resolved.as_ref());
+            assert_eq!(result["applied"], apply);
+            assert_eq!(
+                mock.take_semantic_calls().last(),
+                Some(&json!(["rename", file, 1, 4, "renamed"]))
+            );
+            let expected = if apply {
+                "fn renamed() {}"
+            } else {
+                "fn old() {}"
+            };
+            assert_eq!(
+                fs::read_to_string(c.root.join(file)).unwrap().trim(),
+                expected
+            );
+        }
+    }
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn workspace_lookup_matches_path_and_container_and_falls_back_to_parent_outlines() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let mock = &fixture.mock;
+    let file = "crates/my-server/src/api/auth.rs";
+    fs::create_dir_all(c.root.join(file).parent().unwrap()).unwrap();
+    fs::write(
+        c.root.join(file),
+        "struct Config {\n    jwt_secret: String,\n}\nimpl Config {\n    fn load() {}\n}",
+    )
+    .unwrap();
+    let config = symbol_item("struct", "Config", file, 1, 8);
+    mock.search_results.lock().unwrap().insert(
+        "Config".into(),
+        vec![
+            symbol_item("struct", "Config", "crates/other/src/api/auth.rs", 1, 8),
+            symbol_item("struct", "Config", "/deps/config.rs", 1, 8),
+            config.clone(),
+            config,
+        ],
+    );
+    mock.search_results.lock().unwrap().insert(
+        "jwt_secret".into(),
+        vec![
+            symbol_item("function", "jwt_secret_key", file, 10, 1),
+            symbol_item("field", "Config::jwt_secret", "/deps/config.rs", 2, 5),
+        ],
+    );
+    *mock.outline_items.lock().unwrap() = vec![
+        symbol_item("field", "Config::jwt_secret", file, 2, 5),
+        symbol_item("field", "Other::jwt_secret", file, 9, 5),
+        symbol_item("method", "impl Config::load", file, 5, 8),
+    ];
+    c.trust().await;
+    let params = json!({"symbol":"my_server::api::auth::Config::jwt_secret"});
+    let expected = json!({"file":file, "line":2, "col":5, "preview":"jwt_secret: String,"});
+    let result = c.call("context.references", params.clone()).await;
+    assert_eq!(result["resolved"], expected);
+    assert_eq!(
+        mock.take_semantic_calls(),
+        [
+            json!(["search", "jwt_secret", false, 64]),
+            json!(["search", "Config", false, 32]),
+            json!(["outline", file]),
+            json!(["references", file, 2, 5, 50]),
+        ]
+    );
+    assert!(
+        mock.sync
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains(&PathBuf::from(file))
+    );
+    let result = c.call("effects.inspect", params).await;
+    assert_eq!(result["target"], "jwt_secret");
+    assert_eq!(result["sources"][0]["location"], format!("{file}:2:5"));
+
+    let result = c
+        .call(
+            "context.symbol",
+            json!({"file":c.root.join(file), "symbol":"Config::jwt_secret"}),
+        )
+        .await;
+    assert_eq!(result["resolved"], expected);
+    let result = c
+        .call(
+            "context.symbol",
+            json!({"symbol":"my_server::Config::load"}),
+        )
+        .await;
+    assert_eq!(result["resolved"]["line"], 5);
+    let result = c
+        .call(
+            "context.symbol",
+            json!({"symbol":"my_server::auth::Config"}),
+        )
+        .await;
+    assert_eq!(result["resolved"]["file"], file);
+    assert_eq!(result["resolved"]["line"], 1);
+
+    mock.search_results.lock().unwrap().insert(
+        "load".into(),
+        vec![
+            symbol_item("method", "Config::load", file, 5, 8),
+            symbol_item("method", "Other::load", file, 10, 8),
+        ],
+    );
+    mock.take_semantic_calls();
+    c.call("context.symbol", json!({"symbol":"Config::load"}))
+        .await;
+    assert_eq!(
+        mock.take_semantic_calls(),
+        [
+            json!(["search", "load", false, 64]),
+            json!(["symbol", file, 5, 8]),
+        ]
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn line_lookup_uses_identifier_boundaries_raw_tokens_and_unicode_columns() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.edit("first\r\n  /*🦀é*/ r#type, type1, _type, ntype, type_  \r\n");
+    c.trust().await;
+    for symbol in ["type", "r#type", "::module::type::"] {
+        let result = c
+            .call(
+                "context.symbol",
+                json!({"file":"src/lib.rs", "line":2, "symbol":symbol}),
+            )
+            .await;
+        assert_eq!(
+            result["resolved"],
+            json!({
+                "file":"src/lib.rs", "line":2, "col":10,
+                "preview":"/*🦀é*/ r#type, type1, _type, ntype, type_"
+            })
+        );
+    }
+    for (line, expected) in [(1, "not found"), (3, "line 3")] {
+        let error = c
+            .rpc(
+                "context.symbol",
+                json!({"file":"src/lib.rs", "line":line, "symbol":"type"}),
+            )
+            .await
+            .error
+            .unwrap();
+        assert!(error.message.contains(expected), "{error:?}");
+    }
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn ambiguous_rename_never_requests_edits_and_returns_bounded_candidates() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let mock = &fixture.mock;
+    let file = "src/lib.rs";
+    let text = "fn old() { old(); }";
+    c.edit(text);
+    let items: Vec<_> = (1..=12)
+        .map(|line| symbol_item("method", "Config::old", file, line, 4))
+        .collect();
+    *mock.outline_items.lock().unwrap() = items.clone();
+    mock.search_results
+        .lock()
+        .unwrap()
+        .insert("old".into(), items);
+    mock.rename_edits
+        .lock()
+        .unwrap()
+        .push(rename_edit(file, (1, 4), (1, 7)));
+    c.trust().await;
+    for mut params in [
+        json!({}),
+        json!({"file":file}),
+        json!({"file":file, "line":1}),
+    ] {
+        params["symbol"] = json!("Config::old");
+        params["new_name"] = json!("renamed");
+        params["apply"] = json!(true);
+        let error = c.rpc("context.rename", params.clone()).await.error.unwrap();
+        assert!(error.message.contains("ambiguous"), "{error:?}");
+        let data = error.data.unwrap();
+        let candidates = data["candidates"].as_array().unwrap();
+        if params.get("line").is_some() {
+            assert!(error.message.contains("columns [4, 12]"));
+            assert_eq!(candidates[1]["col"], 12);
+        } else {
+            assert!(error.message.contains("method Config::old src/lib.rs:1:4"));
+            assert_eq!(candidates.len(), 10);
+            assert_eq!(candidates[0]["container"], "Config");
+            assert_eq!(candidates[9]["line"], 10);
+        }
+        assert!(
+            mock.take_semantic_calls()
+                .iter()
+                .all(|call| call[0] != "rename")
+        );
+        assert_eq!(fs::read_to_string(c.root.join(file)).unwrap(), text);
+    }
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn a_truncated_parent_search_cannot_authorize_a_rename() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let mut parents = Vec::new();
+    for i in 0..6 {
+        let file = format!("src/config{i}.rs");
+        fs::write(c.root.join(&file), "struct Config { old: u8 }").unwrap();
+        parents.push(symbol_item("struct", "Config", &file, 1, 8));
+    }
+    let mock = &fixture.mock;
+    mock.search_results
+        .lock()
+        .unwrap()
+        .insert("Config".into(), parents);
+    mock.outline_items.lock().unwrap().push(symbol_item(
+        "field",
+        "Config::old",
+        "src/config0.rs",
+        1,
+        17,
+    ));
+    c.trust().await;
+    let error = c
+        .rpc(
+            "context.rename",
+            json!({
+                "symbol":"Config::old", "new_name":"renamed", "apply":true
+            }),
+        )
+        .await
+        .error
+        .unwrap();
+    assert!(error.message.contains("too many files"), "{error:?}");
+    let calls = mock.take_semantic_calls();
+    assert_eq!(calls.iter().filter(|call| call[0] == "outline").count(), 5);
+    assert!(calls.iter().all(|call| call[0] != "rename"));
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn missing_symbols_suggest_only_nearby_workspace_items_and_never_guess() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let file = "src/lib.rs";
+    let mut items = vec![symbol_item("struct", "Conf", "/deps/conf.rs", 1, 1)];
+    items.extend((1..=6).map(|i| symbol_item("struct", &format!("Config{i}"), file, i, 1)));
+    fixture
+        .mock
+        .search_results
+        .lock()
+        .unwrap()
+        .insert("Conf".into(), items);
+    c.trust().await;
+    let error = c
+        .rpc("context.symbol", json!({"symbol":"Conf"}))
+        .await
+        .error
+        .unwrap();
+    assert!(error.message.contains("Config5"));
+    assert!(!error.message.contains("Config6"));
+    assert!(!error.message.contains("/deps"));
+    let error = c
+        .rpc("context.references", json!({"file":file, "symbol":"Conf"}))
+        .await
+        .error
+        .unwrap();
+    assert!(error.message.contains("Conf") && error.message.contains(file));
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn symbol_paths_cannot_escape_the_workspace_even_during_sync() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let outside = fixture.dir.join("outside.rs");
+    fs::write(&outside, "fn old() {}").unwrap();
+    symlink(&outside, c.root.join("src/link.rs")).unwrap();
+    c.trust().await;
+    for (file, expected) in [
+        (Path::new("../outside.rs"), "traversal"),
+        (Path::new("src/../src/lib.rs"), "traversal"),
+        (outside.as_path(), "outside workspace"),
+        (Path::new("src/link.rs"), "outside workspace"),
+    ] {
+        for line in [None, Some(1)] {
+            let error = c
+                .rpc(
+                    "context.symbol",
+                    json!({"file":file, "line":line, "symbol":"old"}),
+                )
+                .await
+                .error
+                .unwrap();
+            assert!(error.message.contains(expected), "{error:?}");
+        }
+    }
+    assert!(fixture.mock.scans.lock().unwrap().is_empty());
+    assert!(fixture.mock.sync.lock().unwrap().is_empty());
+    assert!(fixture.mock.take_semantic_calls().is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn incomplete_or_mixed_addresses_never_reach_a_semantic_operation() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let file = "src/lib.rs";
+    c.trust().await;
+    for params in [
+        json!({}),
+        json!({"file":file}),
+        json!({"file":file, "line":1}),
+        json!({"file":file, "col":4}),
+        json!({"file":file, "line":0, "col":4}),
+        json!({"file":file, "line":1, "col":0}),
+        json!({"symbol":" "}),
+        json!({"symbol":"::"}),
+        json!({"symbol":"old","line":1}),
+        json!({"symbol":"old","col":1}),
+        json!({"line":1,"col":4}),
+        json!({"file":file,"line":1,"col":4,"symbol":"old"}),
+    ] {
+        assert!(
+            c.rpc("context.symbol", params.clone())
+                .await
+                .error
+                .is_some(),
+            "{params}"
+        );
+    }
+    for params in [
+        json!({}),
+        json!({"symbol":"old","line":1}),
+        json!({"symbol":""}),
+        json!({"file":file,"symbol":" "}),
+        json!({"file":file,"col":1}),
+        json!({"file":file,"line":0}),
+    ] {
+        assert!(c.rpc("effects.inspect", params).await.error.is_some());
+    }
+    assert!(fixture.mock.take_semantic_calls().is_empty());
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
+    fixture.stop().await;
 }
 
 #[tokio::test]

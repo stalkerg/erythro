@@ -226,6 +226,56 @@ fn compact_navigation_and_effects_preserve_locations_and_incompleteness() {
 }
 
 #[test]
+fn navigation_shows_the_resolved_target_only_when_present() {
+    let loc = json!({"file":"src/lib.rs","line":7,"col":4,"preview":"fn load()"});
+    for (method, mut raw, mut expected) in [
+        (
+            "context.symbol",
+            json!({"revision_id":5,"callers_count":0,"definition":{"file":"def.rs","line":1,"col":2}}),
+            json!({"rev":5,"callers":0,"def":"def.rs:1:2"}),
+        ),
+        (
+            "context.references",
+            json!({"revision_id":5,"locations":[]}),
+            json!({"rev":5,"locs":[]}),
+        ),
+        (
+            "context.implementations",
+            json!({"revision_id":5,"locations":[{"file":"impl.rs","line":2,"col":3}]}),
+            json!({"rev":5,"locs":["impl.rs:2:3"]}),
+        ),
+        (
+            "context.expand_macro",
+            json!({"revision_id":5,"expanded":"fn load() {}\n"}),
+            json!({"rev":5,"code":"fn load() {}\n"}),
+        ),
+        (
+            "context.rename",
+            json!({"revision_id":5,"new_name":"read","files_changed":0,"applied":false}),
+            json!({"rev":5,"old":null,"new":"read","files":0,"applied":false,"edits":[]}),
+        ),
+    ] {
+        assert_eq!(compact(method, raw.clone()).unwrap(), expected, "{method}");
+        let original = pretty(method, raw.clone()).unwrap();
+        assert!(!original.contains("Resolved:"), "{method}");
+        raw["resolved"] = loc.clone();
+        expected["at"] = json!("src/lib.rs:7:4");
+        assert_eq!(compact(method, raw.clone()).unwrap(), expected, "{method}");
+        let text = pretty(method, raw).unwrap();
+        assert_eq!(
+            text.lines().next(),
+            Some("Resolved: src/lib.rs:7:4"),
+            "{method}"
+        );
+        assert_eq!(
+            text.lines().skip(1).collect::<Vec<_>>(),
+            original.lines().collect::<Vec<_>>(),
+            "{method}"
+        );
+    }
+}
+
+#[test]
 fn rename_reports_exact_edits_and_distinguishes_preview_from_apply() {
     let mut raw = json!({
         "revision_id":7,"new_name":"load","old_name":"read","files_changed":1,

@@ -348,18 +348,25 @@ pub struct PositionTarget {
     pub col: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContextSymbolParams {
     #[serde(flatten)]
     pub ctx: ClientContext,
-    pub file: PathBuf,
-    pub line: u32,
-    pub col: u32,
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    #[serde(default)]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub col: Option<u32>,
+    #[serde(default)]
+    pub symbol: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextSymbolResponse {
     pub revision_id: RevisionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<LocationItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -369,13 +376,18 @@ pub struct ContextSymbolResponse {
     pub callers_count: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContextLocationsParams {
     #[serde(flatten)]
     pub ctx: ClientContext,
-    pub file: PathBuf,
-    pub line: u32,
-    pub col: u32,
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    #[serde(default)]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub col: Option<u32>,
+    #[serde(default)]
+    pub symbol: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -383,34 +395,48 @@ pub struct ContextLocationsParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextLocationsResponse {
     pub revision_id: RevisionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<LocationItem>,
     pub locations: Vec<LocationItem>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContextExpandMacroParams {
     #[serde(flatten)]
     pub ctx: ClientContext,
-    pub file: PathBuf,
-    pub line: u32,
-    pub col: u32,
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    #[serde(default)]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub col: Option<u32>,
+    #[serde(default)]
+    pub symbol: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextExpandMacroResponse {
     pub revision_id: RevisionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<LocationItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expanded: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContextRenameParams {
     #[serde(flatten)]
     pub ctx: ClientContext,
-    pub file: PathBuf,
-    pub line: u32,
-    pub col: u32,
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    #[serde(default)]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub col: Option<u32>,
+    #[serde(default)]
+    pub symbol: Option<String>,
     pub new_name: String,
     #[serde(default)]
     pub apply: bool,
@@ -419,6 +445,8 @@ pub struct ContextRenameParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextRenameResponse {
     pub revision_id: RevisionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<LocationItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub old_name: Option<String>,
     pub new_name: String,
@@ -441,11 +469,12 @@ pub struct JobCancelResponse {
     pub cancelled: Vec<JobId>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EffectsInspectParams {
     #[serde(flatten)]
     pub ctx: ClientContext,
-    pub file: PathBuf,
+    #[serde(default)]
+    pub file: Option<PathBuf>,
     #[serde(default)]
     pub line: Option<u32>,
     #[serde(default)]
