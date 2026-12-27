@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, bail, ensure};
 use erythro_protocol::*;
@@ -462,6 +462,7 @@ impl Scheduler {
         // A GC pass that took its active-lane snapshot before our admission must
         // finish first. Any later pass will already see our lane in that snapshot.
         drop(self.gc.lock().await);
+        let scan_started = SystemTime::now();
         let start = work.tree.scan(self.cargo.as_ref(), work.touched()).await?;
         if changed(&work.snapshot, &start)
             || (speculative && (start.git_index_locked || index_locked(&work.tree.root).await))
@@ -472,10 +473,10 @@ impl Scheduler {
             return Err(BackendError::Cancelled.into());
         }
 
-        let generation = work.tree.changes.generation();
+        let marker = work.tree.changes.marker(scan_started);
         let outcome = self.run_backend(job, lane, jobs, cancel).await?;
         let end = work.tree.scan(self.cargo.as_ref(), work.touched()).await?;
-        if changed(&start, &end) || generation != work.tree.changes.generation() {
+        if changed(&start, &end) || work.tree.changes.changed_since(marker) {
             return Ok(Outcome::Superseded);
         }
         Ok(outcome)
