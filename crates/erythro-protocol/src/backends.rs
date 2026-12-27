@@ -337,3 +337,137 @@ pub trait SemanticBackend: Send + Sync {
         ))
     }
 }
+
+/// Incremental workspace, `Cargo.lock` dependency, stdlib, and self-capability documentation backend.
+#[async_trait]
+pub trait DocsBackend: Send + Sync {
+    /// Describe `erythro`'s own capabilities, host tools, and active Rust/workspace capabilities.
+    async fn capabilities(
+        &self,
+        root: Option<&Path>,
+        env: &BTreeMap<String, String>,
+        trusted: bool,
+        toolchain: Option<&ToolchainIdentity>,
+        include_self: bool,
+        include_rust: bool,
+    ) -> Result<DocsCapabilitiesResponse, BackendError>;
+
+    /// List workspace crates, direct `Cargo.lock` dependencies, and sysroot stdlib crates.
+    async fn list_crates(
+        &self,
+        root: &Path,
+        env: &BTreeMap<String, String>,
+        toolchain: &ToolchainIdentity,
+        include_deps: bool,
+        include_std: bool,
+    ) -> Result<DocsCratesResponse, BackendError>;
+
+    /// Inspect a crate, module, type, trait, or function by Rust path (e.g. `tokio::sync::watch::Sender`).
+    async fn get_item(
+        &self,
+        root: &Path,
+        env: &BTreeMap<String, String>,
+        toolchain: &ToolchainIdentity,
+        path: &str,
+        max_children: usize,
+        include_full_docs: bool,
+    ) -> Result<DocsItemResponse, BackendError>;
+
+    /// Search across item names, signatures, and doc comments.
+    #[allow(clippy::too_many_arguments)]
+    async fn search(
+        &self,
+        root: &Path,
+        env: &BTreeMap<String, String>,
+        toolchain: &ToolchainIdentity,
+        query: &str,
+        crate_name: Option<&str>,
+        include_deps: bool,
+        include_std: bool,
+        limit: usize,
+    ) -> Result<DocsSearchResponse, BackendError>;
+
+    /// Incrementally invalidate cached workspace file docs when files change on disk.
+    async fn invalidate_paths(&self, _root: &Path, _changed_paths: &[PathBuf]) {}
+}
+
+/// Default no-op `DocsBackend` for tests or minimal daemons.
+pub struct NoopDocsBackend;
+
+#[async_trait]
+impl DocsBackend for NoopDocsBackend {
+    async fn capabilities(
+        &self,
+        _root: Option<&Path>,
+        _env: &BTreeMap<String, String>,
+        trusted: bool,
+        _toolchain: Option<&ToolchainIdentity>,
+        _include_self: bool,
+        _include_rust: bool,
+    ) -> Result<DocsCapabilitiesResponse, BackendError> {
+        Ok(DocsCapabilitiesResponse {
+            erythro_version: env!("CARGO_PKG_VERSION").to_string(),
+            trusted,
+            revision_id: 0,
+            capabilities: Vec::new(),
+            verdict_rules: Vec::new(),
+            host_tools: Vec::new(),
+            rust: None,
+        })
+    }
+
+    async fn list_crates(
+        &self,
+        _root: &Path,
+        _env: &BTreeMap<String, String>,
+        _toolchain: &ToolchainIdentity,
+        _include_deps: bool,
+        _include_std: bool,
+    ) -> Result<DocsCratesResponse, BackendError> {
+        Ok(DocsCratesResponse {
+            revision_id: 0,
+            workspace: Vec::new(),
+            dependencies: Vec::new(),
+            stdlib: Vec::new(),
+            rust_src_available: false,
+            rust_src_hint: None,
+        })
+    }
+
+    async fn get_item(
+        &self,
+        _root: &Path,
+        _env: &BTreeMap<String, String>,
+        _toolchain: &ToolchainIdentity,
+        _path: &str,
+        _max_children: usize,
+        _include_full_docs: bool,
+    ) -> Result<DocsItemResponse, BackendError> {
+        Ok(DocsItemResponse {
+            revision_id: 0,
+            found: false,
+            item: None,
+            suggestions: Vec::new(),
+            note: Some("docs backend not configured".into()),
+        })
+    }
+
+    async fn search(
+        &self,
+        _root: &Path,
+        _env: &BTreeMap<String, String>,
+        _toolchain: &ToolchainIdentity,
+        query: &str,
+        _crate_name: Option<&str>,
+        _include_deps: bool,
+        _include_std: bool,
+        _limit: usize,
+    ) -> Result<DocsSearchResponse, BackendError> {
+        Ok(DocsSearchResponse {
+            revision_id: 0,
+            query: query.to_string(),
+            hits: Vec::new(),
+            note: Some("docs backend not configured".into()),
+        })
+    }
+}

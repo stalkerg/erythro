@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -27,10 +28,12 @@ impl Sandbox {
             home_tmp.join("erythro-lsp")
         };
         fs::create_dir_all(&base)?;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let root = base.join(format!("workspace #{}-{stamp}", std::process::id()));
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = base.join(format!("workspace #{}-{stamp}-{seq}", std::process::id()));
         fs::create_dir(&root)?;
-        Ok(Self(root))
+        Ok(Self(root.canonicalize()?))
     }
 
     fn launcher(&self, script: &str) -> Result<ToolchainIdentity> {
@@ -96,10 +99,10 @@ async fn assert_group_gone(pid: libc::pid_t) {
         while unsafe { libc::kill(-pid, 0) } == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
+        let err = std::io::Error::last_os_error().raw_os_error();
+        let gone =
+            err == Some(libc::ESRCH) || (cfg!(target_os = "macos") && err == Some(libc::EPERM));
+        assert!(gone, "unexpected kill(-{pid}, 0) errno: {err:?}");
     })
     .await
     .expect("worker process group survived stop");

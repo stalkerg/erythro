@@ -37,7 +37,7 @@ jobs:
     name: Build (${{ matrix.target }})
     needs: verify
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
@@ -74,7 +74,7 @@ jobs:
           chmod +x "${STAGE}/erythro"
           "${STAGE}/erythro" --version
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
-          (cd dist && shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
+          (cd dist && (command -v sha256sum >/dev/null && sha256sum "${NAME}.tar.gz" || shasum -a 256 "${NAME}.tar.gz") > "${NAME}.tar.gz.sha256")
 
       - uses: actions/upload-artifact@v4
         with:

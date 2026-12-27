@@ -581,6 +581,163 @@ pub struct BuildLogRecord {
     pub stderr_tail: String,
 }
 
+/// Kind of documented Rust item indexed by `erythro-docs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocItemKind {
+    Crate,
+    Module,
+    Struct,
+    Enum,
+    Trait,
+    Function,
+    Method,
+    TypeAlias,
+    Const,
+    Static,
+    Macro,
+    Reexport,
+}
+
+/// Origin of a documented crate (`workspace`, `Cargo.lock` dependency, or `rustc` sysroot stdlib).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocOrigin {
+    Workspace,
+    Dependency,
+    Stdlib,
+}
+
+/// Metadata and 1-line summary for a documented crate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocCrateInfo {
+    pub name: String,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edition: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rust_version: Option<String>,
+    pub origin: DocOrigin,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub indexed: bool,
+}
+
+/// Compact summary of a child item inside a crate or module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocEntrySummary {
+    pub kind: DocItemKind,
+    pub path: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// Compact summary of an inherent `pub fn` method on a type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocMethodSummary {
+    pub name: String,
+    pub signature: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// Detailed documentation card for a crate, module, type, trait, or function.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocItemDetail {
+    pub kind: DocItemKind,
+    pub path: String,
+    pub crate_name: String,
+    pub crate_version: String,
+    pub origin: DocOrigin,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docs: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<DocEntrySummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<DocMethodSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trait_impls: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+/// Ranked documentation search match across names, signatures, and doc comments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocSearchHit {
+    pub kind: DocItemKind,
+    pub path: String,
+    pub crate_name: String,
+    pub crate_version: String,
+    pub origin: DocOrigin,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub matched_in: String,
+}
+
+/// Self-described capability entry for `erythro`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityEntry {
+    pub name: String,
+    pub category: String,
+    pub cli: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_tool: Option<String>,
+    pub summary: String,
+}
+
+/// Availability status of a host tool relevant to `erythro`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostToolStatus {
+    pub name: String,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Resolved Rust toolchain, edition, stdlib, and workspace capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rustc_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sysroot: Option<PathBuf>,
+    pub rust_src_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rust_src_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub editions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msrv: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub language_features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_crates: Vec<DocCrateInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_dependencies: Vec<DocCrateInfo>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

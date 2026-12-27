@@ -33,6 +33,7 @@ Across the full suite: **11.4× fewer tokens** and **2.3× less waiting** (even 
 
 ## What it does
 
+- **Docs (`erythro docs`)** — Query exact APIs, signatures, methods, and doc comments across your workspace, `Cargo.lock` dependencies, and `std` by path or keyword — plus `erythro docs --self` so coding agents can discover `erythro`'s tools and your project's Rust edition/features in one call.
 - **Navigate (`rust-analyzer`)** — Instant definitions, references, trait impls, macro expansion, and locked-crate API search per worktree. Idle workers shut down automatically and free all their RAM.
 - **Check (`cargo check` & `clippy`)** — Starts checking the moment edits land on disk. By the time your agent asks, the result is already waiting — or it joins the in-flight build instead of fighting locks.
 - **Test (`nextest` / `cargo test`)** — Inspects the Cargo graph *before compiling* and runs only the affected crates and targets (`--test`, `--bin`, `--lib`) during iteration, with full workspace + doctests when you're ready to commit.
@@ -84,7 +85,7 @@ erythro setup --client claude --scope project --pretty
 <details>
 <summary>Manual MCP configuration (Claude Code, Codex, OpenCode, T3 Code)</summary>
 
-Six stateless stdio tools (`rust_workspace`, `rust_check`, `rust_test`, `rust_context`, `rust_verify`, `rust_logs`), zero session setup:
+Seven stateless stdio tools (`rust_workspace`, `rust_check`, `rust_test`, `rust_context`, `rust_docs`, `rust_verify`, `rust_logs`), zero session setup:
 
 **Claude Code**
 

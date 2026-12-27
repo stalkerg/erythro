@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::client;
 
+mod docs;
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +39,10 @@ pub fn compact(method: &str, result: Value) -> Result<Value> {
             })
         }
         "verify.run" => verify_run(serde_json::from_value(result)?),
+        "docs.capabilities" => docs::capabilities(serde_json::from_value(result)?),
+        "docs.crates" => docs::crates(serde_json::from_value(result)?),
+        "docs.item" => docs::item(serde_json::from_value(result)?),
+        "docs.search" => docs::search(serde_json::from_value(result)?),
         "context.outline" => {
             let r: ContextOutlineResponse = serde_json::from_value(result)?;
             let items: Vec<_> = r
@@ -555,6 +560,12 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
                 writeln!(text, "erythro logs --job-id {job}")?;
             }
         }
+        "docs.capabilities" => {
+            docs::pretty_capabilities(&mut text, serde_json::from_value(result)?)?
+        }
+        "docs.crates" => docs::pretty_crates(&mut text, serde_json::from_value(result)?)?,
+        "docs.item" => docs::pretty_item(&mut text, serde_json::from_value(result)?)?,
+        "docs.search" => docs::pretty_search(&mut text, serde_json::from_value(result)?)?,
         "build.logs" => {
             let r: BuildLogsResponse = serde_json::from_value(result)?;
             writeln!(

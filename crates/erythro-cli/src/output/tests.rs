@@ -226,6 +226,217 @@ fn compact_navigation_and_effects_preserve_locations_and_incompleteness() {
 }
 
 #[test]
+fn docs_capabilities_keep_verdict_rules_tool_status_and_the_active_toolchain() {
+    let raw = json!({
+        "revision_id":11,"erythro_version":"0.3.0","trusted":true,
+        "capabilities":[{"name":"check","category":"build","cli":"erythro check",
+                         "mcp_tool":"rust_check","summary":"Compile the workspace."}],
+        "verdict_rules":["L1 is provisional."],
+        "host_tools":[{"name":"miri","available":false,"detail":"Needs nightly."}],
+        "rust":{
+            "rustc_version":"rustc 1.95.0","host":"x86_64-unknown-linux-gnu","sysroot":"/rust",
+            "rust_src_available":false,"rust_src_hint":"rustup component add rust-src",
+            "editions":["2021","2024"],"msrv":"1.90","language_features":["async closures"],
+            "workspace_crates":[{"name":"app","version":"1.0.0","origin":"workspace"}],
+            "direct_dependencies":[{"name":"tokio","version":"1.40.0","origin":"dependency"}]
+        }
+    });
+    let v = compact("docs.capabilities", raw.clone()).unwrap();
+    assert_eq!(v["rev"], 11);
+    assert_eq!(v["trusted"], true);
+    assert_eq!(v["erythro"], "0.3.0");
+    assert!(
+        v["capabilities"][0]
+            .as_str()
+            .unwrap()
+            .contains("rust_check")
+    );
+    assert_eq!(v["verdict_rules"], raw["verdict_rules"]);
+    assert_eq!(v["tools"]["miri"], false);
+    assert_eq!(v["rust"]["editions"], json!(["2021", "2024"]));
+    assert_eq!(v["rust"]["features"], json!(["async closures"]));
+    assert_eq!(v["rust"]["rust_src"], false);
+    assert_eq!(v["rust"]["workspace"][0], "app@1.0.0");
+    assert_eq!(v["rust"]["deps"][0], "tokio@1.40.0");
+    let text = pretty("docs.capabilities", raw).unwrap();
+    for expected in [
+        "erythro check",
+        "rust_check",
+        "Compile the workspace.",
+        "L1 is provisional.",
+        "miri: missing",
+        "Needs nightly.",
+        "rustc 1.95.0",
+        "x86_64-unknown-linux-gnu",
+        "Editions: 2021, 2024",
+        "MSRV: 1.90",
+        "async closures",
+        "rustup component add rust-src",
+        "app@1.0.0",
+        "tokio@1.40.0",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+
+    let minimal = json!({"revision_id":0, "erythro_version":"0.3.0", "trusted":false});
+    let v = compact("docs.capabilities", minimal.clone()).unwrap();
+    assert_eq!(v, json!({"rev":0, "erythro":"0.3.0", "trusted":false}));
+    assert!(
+        !pretty("docs.capabilities", minimal)
+            .unwrap()
+            .contains("Rust:")
+    );
+}
+
+#[test]
+fn rust_only_docs_skip_self_discovery_and_keep_the_rust_src_hint() {
+    let raw = json!({
+        "revision_id":0, "trusted":false, "erythro_version":"0.3.0",
+        "rust":{"rust_src_available":false, "rust_src_hint":"Install rust-src."}
+    });
+    let v = compact("docs.capabilities", raw.clone()).unwrap();
+    assert!(v.get("erythro").is_none() && v.get("capabilities").is_none());
+    assert_eq!(v["rust"]["rust_src_hint"], "Install rust-src.");
+    let text = pretty("docs.capabilities", raw).unwrap();
+    assert!(!text.contains("erythro"));
+    assert!(text.contains("toolchain unknown") && text.contains("Install rust-src."));
+}
+
+#[test]
+fn docs_crates_distinguish_workspace_locked_versions_and_std() {
+    let raw = json!({
+        "revision_id":7, "rust_src_available":true,
+        "workspace":[{"name":"app","version":"0.2.1","origin":"workspace","edition":"2024"}],
+        "dependencies":[{"name":"tokio","version":"1.40.0","origin":"dependency",
+                         "features":["sync","time"],"summary":"Async runtime."}],
+        "stdlib":[{"name":"std","version":"1.95.0","origin":"stdlib"}]
+    });
+    let v = compact("docs.crates", raw.clone()).unwrap();
+    assert_eq!(
+        v,
+        json!({
+            "rev":7,"workspace":["app@0.2.1"],"deps":["tokio@1.40.0"],
+            "std":["std@1.95.0"],"rust_src":true
+        })
+    );
+    let text = pretty("docs.crates", raw).unwrap();
+    for expected in [
+        "Workspace",
+        "app@0.2.1 (edition 2024)",
+        "Dependencies",
+        "tokio@1.40.0",
+        "sync, time",
+        "Async runtime.",
+        "Standard library",
+        "std@1.95.0",
+        "rust-src: available",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn docs_item_preserves_signature_documentation_members_and_truncation() {
+    let raw = json!({
+        "revision_id":6,"found":true,
+        "item":{
+            "kind":"struct","path":"queue::Sender","crate_name":"queue","crate_version":"0.7.0",
+            "origin":"dependency","signature":"pub struct Sender<T>","summary":"Sends values.",
+            "docs":"Sends values.\n\n# Examples\nSend a message.","source":"src/lib.rs:10",
+            "children":[{"kind":"const","path":"queue::Sender::MAX","name":"MAX","summary":"Capacity."}],
+            "methods":[{"name":"send","signature":"pub fn send(&self, value: T)","summary":"Enqueue."}],
+            "trait_impls":["Clone","Debug"],"truncated":true
+        }
+    });
+    let v = compact("docs.item", raw.clone()).unwrap();
+    assert_eq!(v["found"], true);
+    assert_eq!(v["path"], "queue::Sender");
+    assert_eq!(v["crate"], "queue@0.7.0");
+    assert_eq!(v["origin"], "dependency");
+    assert_eq!(v["at"], "src/lib.rs:10");
+    assert_eq!(v["sig"], "pub struct Sender<T>");
+    assert_eq!(v["docs"], raw["item"]["docs"]);
+    assert_eq!(v["children"][0], "Const MAX — Capacity.");
+    assert_eq!(v["methods"][0], "pub fn send(&self, value: T) — Enqueue.");
+    assert_eq!(v["impls"], json!(["Clone", "Debug"]));
+    assert_eq!(v["truncated"], true);
+    let text = pretty("docs.item", raw).unwrap();
+    for expected in [
+        "queue::Sender",
+        "queue@0.7.0",
+        "src/lib.rs:10",
+        "pub struct Sender<T>",
+        "# Examples",
+        "Send a message.",
+        "MAX",
+        "Methods:",
+        "pub fn send(&self, value: T)",
+        "Trait implementations:",
+        "Clone",
+        "Debug",
+        "Truncated",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn docs_misses_preserve_suggestions_notes_and_empty_search_results() {
+    let miss = json!({
+        "revision_id":0,"found":false,"suggestions":["std::sync::OnceLock"],"note":"Install rust-src."
+    });
+    let v = compact("docs.item", miss.clone()).unwrap();
+    assert_eq!(v["found"], false);
+    assert_eq!(v["suggestions"], miss["suggestions"]);
+    assert_eq!(v["note"], miss["note"]);
+    let text = pretty("docs.item", miss).unwrap();
+    assert!(
+        text.contains("not found")
+            && text.contains("std::sync::OnceLock")
+            && text.contains("Install rust-src.")
+    );
+
+    let empty = json!({"revision_id":0,"query":"missing","note":"No sources."});
+    let v = compact("docs.search", empty.clone()).unwrap();
+    assert_eq!(v["hits"], json!([]));
+    assert_eq!(v["note"], "No sources.");
+    let text = pretty("docs.search", empty).unwrap();
+    assert!(text.contains("missing") && text.contains("(0)") && text.contains("No sources."));
+}
+
+#[test]
+fn docs_search_keeps_paths_versions_and_why_they_matched() {
+    let raw = json!({
+        "revision_id":7,"query":"initialize","hits":[{
+            "kind":"method","path":"std::sync::OnceLock::get_or_init","crate_name":"std",
+            "crate_version":"1.95.0","origin":"stdlib","signature":"pub fn get_or_init(...)",
+            "summary":"Get or initialize.","matched_in":"docs","source":"sync/once_lock.rs:31"
+        }]
+    });
+    let v = compact("docs.search", raw.clone()).unwrap();
+    assert_eq!(v["query"], "initialize");
+    assert_eq!(
+        v["hits"][0],
+        json!({
+            "path":"std::sync::OnceLock::get_or_init","kind":"method","crate":"std@1.95.0",
+            "origin":"stdlib","sig":"pub fn get_or_init(...)","summary":"Get or initialize.",
+            "in":"docs","at":"sync/once_lock.rs:31"
+        })
+    );
+    let text = pretty("docs.search", raw).unwrap();
+    for expected in [
+        "std::sync::OnceLock::get_or_init",
+        "std@1.95.0",
+        "matched in docs",
+        "pub fn get_or_init(...)",
+        "Get or initialize.",
+        "sync/once_lock.rs:31",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
 fn verification_discovery_preserves_harness_coordinates_and_ffi_exclusions() {
     let raw = json!({
         "revision_id":8, "miri_candidate_packages":["core"], "ffi_excluded_packages":["sys"],

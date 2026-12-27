@@ -2,6 +2,17 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.3.0] - 2026-12-27
+
+### Added
+
+- **Incremental documentation & capability engine (`erythro-docs`)**:
+  - **Self & Rust capability discovery (`erythro docs --self` / `--rust`, MCP `rust_docs { action: "capabilities" }`)**: lets any coding agent discover `erythro`'s commands, verdict rules, available host tools, active `rustc` version, edition, MSRV, language features, `rust-src` status, workspace crates, and locked direct dependencies in a single call. Works even on untrusted workspaces without running Cargo.
+  - **Path-based API & doc lookup (`erythro docs <PATH>`)**: inspects crates, modules, structs, enums, traits, functions, methods, and `pub use` re-exports from the workspace (incremental in-memory AST index updated on file edits), `Cargo.lock` dependencies (lazy disk-cached index), and sysroot `std`/`core`/`alloc` (via `rust-src`).
+  - **Full-text doc & signature search (`erythro docs --search <QUERY>`)**: ranked search across item names, signatures, and `///`/`//!` doc comments.
+  - **7th MCP tool (`rust_docs`)** with compact JSON default and `--pretty` / `--full` CLI output modes.
+- **macOS XNU process-group reliability**: handled Darwin `EPERM` on `kill(-pgid, ...)` during worker shutdown in `erythro-lsp` and canonicalized macOS `TMPDIR` symlinks in daemon tests.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

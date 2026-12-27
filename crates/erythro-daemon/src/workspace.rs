@@ -1,7 +1,7 @@
 //! Per-root state shared by request barriers, speculative checks and job validation.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -33,18 +33,20 @@ pub(crate) struct Workspace {
     // Revocation takes a write lease, removes the watcher and cancels the lane.
     pub session: RwLock<Option<Watching>>,
     pub semantic: Mutex<()>,
+    docs: Arc<dyn DocsBackend>,
     files: Mutex<Files>,
     revision: AtomicU64,
 }
 
 impl Workspace {
-    pub fn new(root: PathBuf) -> Self {
+    pub fn new(root: PathBuf, docs: Arc<dyn DocsBackend>) -> Self {
         Self {
             id: worktree_id_for_path(&root),
             root,
             session: RwLock::new(None),
             changes: Arc::new(Changes::new()),
             semantic: Mutex::default(),
+            docs,
             files: Mutex::default(),
             revision: AtomicU64::new(0),
         }
@@ -89,6 +91,12 @@ impl Workspace {
         let watcher_dirty = self.changes.drain();
         let mut dirty = watcher_dirty.clone();
         dirty.extend(touched.iter().cloned());
+        // Invalidate under the scan lock so no later docs pull can overtake
+        // the notification. Query inputs and job revalidation are not edits.
+        let changed_paths = docs_paths(&self.root, &dirty);
+        if !changed_paths.is_empty() {
+            self.docs.invalidate_paths(&self.root, &changed_paths).await;
+        }
         dirty.extend(inputs.iter().cloned());
         let paths: Vec<_> = files.observed.union(&dirty).cloned().collect();
         let previous = files.snapshot.as_ref();
@@ -102,6 +110,15 @@ impl Workspace {
             )
             .await?;
         let content_changed = prev_digest.as_deref() != Some(snapshot.content_digest.as_str());
+        if content_changed
+            && prev_digest.is_some()
+            && watcher_dirty.is_empty()
+            && touched.is_empty()
+        {
+            // A pull may beat the watcher, or events may have been lost. An
+            // empty path list requests revalidation of the workspace index.
+            self.docs.invalidate_paths(&self.root, &[]).await;
+        }
         let mut test_changes = BTreeSet::new();
         // Watcher-only rewrites with identical bytes (e.g. build.rs regenerating
         // unchanged proto sources in-tree) must not poison affected test selection.
@@ -196,6 +213,39 @@ impl Workspace {
             lockfile_mode: params.lockfile_mode.unwrap_or_default(),
         }
     }
+}
+
+fn docs_paths(root: &Path, dirty: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    // Merge relative caller hints and absolute watcher paths without
+    // canonicalizing files that may have been removed or renamed.
+    let mut paths: Vec<_> = dirty
+        .iter()
+        .filter_map(|path| {
+            let path = path.strip_prefix(root).unwrap_or(path);
+            if path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+                return None;
+            }
+            let relevant = path.extension().is_some_and(|ext| ext == "rs")
+                || matches!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some("Cargo.toml" | "Cargo.lock")
+                );
+            relevant.then(|| root.join(path))
+        })
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}
+
+/// Unlike a trust request, a capability probe outside Cargo has no root.
+pub(crate) async fn discover_cargo_root(ctx: &ClientContext) -> Option<PathBuf> {
+    let root = discover_root(ctx).await.ok()?;
+    tokio::fs::metadata(root.join("Cargo.toml"))
+        .await
+        .ok()?
+        .is_file()
+        .then_some(root)
 }
 
 /// Discovery must be filesystem-only: CargoBackend::resolve_workspace_root may

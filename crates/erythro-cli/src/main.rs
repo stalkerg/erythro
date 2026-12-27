@@ -10,11 +10,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::builder::{PossibleValuesParser, TypedValueParser};
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand};
 use erythro_cargo::{CargoBackendConfig, RealCargoBackend};
 use erythro_daemon::{DaemonConfig, DaemonServer};
+use erythro_docs::{DocsBackendConfig, RealDocsBackend};
 use erythro_lsp::{LspBackendConfig, RustAnalyzerBackend};
 use erythro_protocol::*;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -61,6 +62,8 @@ enum Command {
     },
     /// Show the crate graph, toolchain and semantic state.
     Overview,
+    /// Discover erythro and Rust capabilities or look up local Rust documentation.
+    Docs(Docs),
     /// Inspect this worktree's active jobs and resource usage.
     Status,
     /// Pull current diagnostics (authoritative L2 by default).
@@ -374,6 +377,187 @@ impl Verify {
     }
 }
 
+#[derive(Args)]
+#[command(group(ArgGroup::new("mode").args(["path", "show_self", "rust", "crates", "search"])))]
+#[command(group(ArgGroup::new("search_options")
+    .args(["crate_name", "std", "limit"])
+    .multiple(true)
+    .requires("search")
+    .conflicts_with_all(["path", "show_self", "rust", "crates"])))]
+struct Docs {
+    /// Rust path, e.g. tokio::sync::watch::Sender or std::sync::OnceLock.
+    /// Use "erythro" or "self" for capabilities.
+    path: Option<String>,
+    /// Show erythro and active Rust/workspace capabilities (default).
+    #[arg(long = "self")]
+    show_self: bool,
+    /// Show only active Rust and workspace capabilities.
+    #[arg(long)]
+    rust: bool,
+    /// List workspace crates, locked dependencies and standard library crates.
+    #[arg(long, group = "catalog")]
+    crates: bool,
+    /// Search names, signatures and doc comments.
+    #[arg(long, group = "catalog", value_name = "QUERY")]
+    search: Option<String>,
+    /// Restrict the search to one crate.
+    #[arg(long = "crate", value_name = "NAME")]
+    crate_name: Option<String>,
+    /// Exclude dependencies from --crates or --search.
+    #[arg(long, requires = "catalog")]
+    no_deps: bool,
+    /// Exclude the standard library from --crates.
+    #[arg(long, requires = "crates", conflicts_with_all = ["path", "show_self", "rust", "search"])]
+    no_std: bool,
+    /// Include the standard library in --search.
+    #[arg(long)]
+    std: bool,
+    /// Maximum search hits.
+    #[arg(long, value_name = "N")]
+    limit: Option<usize>,
+    /// Maximum children to show for a Rust path.
+    #[arg(long, requires = "path", conflicts_with_all = ["show_self", "rust", "catalog"], value_name = "N")]
+    max_children: Option<usize>,
+    #[arg(from_global)]
+    full: bool,
+}
+
+impl Docs {
+    fn request(self, ctx: ClientContext) -> Result<RpcRequest> {
+        let action = if self.crates {
+            DocsAction::Crates {
+                include_deps: !self.no_deps,
+                include_std: !self.no_std,
+            }
+        } else if let Some(query) = self.search {
+            DocsAction::Search {
+                query,
+                crate_name: self.crate_name,
+                include_deps: !self.no_deps,
+                include_std: self.std,
+                limit: self.limit,
+            }
+        } else if let Some(path) = self.path
+            && !matches!(path.as_str(), "erythro" | "self")
+        {
+            DocsAction::Item {
+                path,
+                limit: self.max_children,
+            }
+        } else {
+            ensure!(
+                self.max_children.is_none(),
+                "--max-children requires a Rust item path"
+            );
+            DocsAction::Capabilities {
+                include_self: !self.rust,
+                include_rust: true,
+            }
+        };
+        action.request(ctx, self.full)
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+// CLI modes and MCP actions share validation and protocol translation.
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum DocsAction {
+    Capabilities {
+        #[serde(default = "default_true")]
+        include_self: bool,
+        #[serde(default = "default_true")]
+        include_rust: bool,
+    },
+    Crates {
+        #[serde(default = "default_true")]
+        include_deps: bool,
+        #[serde(default = "default_true")]
+        include_std: bool,
+    },
+    Item {
+        path: String,
+        limit: Option<usize>,
+    },
+    Search {
+        query: String,
+        crate_name: Option<String>,
+        #[serde(default = "default_true")]
+        include_deps: bool,
+        #[serde(default)]
+        include_std: bool,
+        limit: Option<usize>,
+    },
+}
+
+impl DocsAction {
+    fn request(self, ctx: ClientContext, full: bool) -> Result<RpcRequest> {
+        match self {
+            Self::Capabilities {
+                include_self,
+                include_rust,
+            } => request(
+                "docs.capabilities",
+                DocsCapabilitiesParams {
+                    ctx,
+                    include_self,
+                    include_rust,
+                },
+            ),
+            Self::Crates {
+                include_deps,
+                include_std,
+            } => request(
+                "docs.crates",
+                DocsCratesParams {
+                    ctx,
+                    include_deps,
+                    include_std,
+                },
+            ),
+            Self::Item { path, limit } => {
+                ensure!(!path.trim().is_empty(), "path must not be empty");
+                request(
+                    "docs.item",
+                    DocsItemParams {
+                        ctx,
+                        path,
+                        max_children: limit,
+                        include_full_docs: full,
+                    },
+                )
+            }
+            Self::Search {
+                query,
+                crate_name,
+                include_deps,
+                include_std,
+                limit,
+            } => {
+                ensure!(!query.trim().is_empty(), "query must not be empty");
+                ensure!(
+                    crate_name.as_ref().is_none_or(|s| !s.trim().is_empty()),
+                    "crate_name must not be empty"
+                );
+                request(
+                    "docs.search",
+                    DocsSearchParams {
+                        ctx,
+                        query,
+                        crate_name,
+                        include_deps,
+                        include_std,
+                        limit,
+                    },
+                )
+            }
+        }
+    }
+}
+
 #[derive(Args, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Effects {
@@ -533,6 +717,7 @@ impl Command {
                 },
             ),
             Self::Overview => request("workspace.overview", WorkspaceOverviewParams { ctx }),
+            Self::Docs(docs) => docs.request(ctx),
             Self::Status => request("workspace.status", WorkspaceStatusParams { ctx }),
             Self::Check(check) => request("diagnostics.get", check.params(ctx)),
             Self::Test(test) => request("tests.run", test.params(ctx)),
@@ -591,7 +776,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             let cargo = Arc::new(RealCargoBackend::new(cargo_config));
             let lsp = Arc::new(RustAnalyzerBackend::new(LspBackendConfig::default()));
-            DaemonServer::new(config, cargo, lsp).run().await?;
+            let docs = Arc::new(RealDocsBackend::new(DocsBackendConfig::default()));
+            DaemonServer::new(config, cargo, lsp)
+                .with_docs(docs)
+                .run()
+                .await?;
             return Ok(ExitCode::SUCCESS);
         }
         command => command,
@@ -823,6 +1012,98 @@ mod tests {
             assert!(
                 Cli::try_parse_from(std::iter::once("erythro").chain(args.split_whitespace()))
                     .is_err(),
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
+    fn docs_defaults_and_aliases_discover_erythro_and_rust() {
+        for args in [
+            "docs",
+            "docs --self",
+            "docs self",
+            "docs erythro",
+            "docs --rust",
+        ] {
+            let req = rpc(args);
+            assert_eq!(req.method, "docs.capabilities");
+            assert_eq!(req.params["include_self"], args != "docs --rust");
+            assert_eq!(req.params["include_rust"], true);
+        }
+        assert!(parse("docs --rust --pretty").pretty);
+    }
+
+    #[test]
+    fn docs_crates_and_search_have_different_std_defaults() {
+        let crates = rpc("docs --crates");
+        assert_eq!(crates.method, "docs.crates");
+        assert_eq!(crates.params["include_deps"], true);
+        assert_eq!(crates.params["include_std"], true);
+        let local = rpc("docs --crates --no-deps --no-std");
+        assert_eq!(local.params["include_deps"], false);
+        assert_eq!(local.params["include_std"], false);
+
+        let search = rpc("docs --search watch");
+        assert_eq!(search.method, "docs.search");
+        assert_eq!(search.params["query"], "watch");
+        assert_eq!(search.params["include_deps"], true);
+        assert_eq!(search.params["include_std"], false);
+        assert!(search.params["crate_name"].is_null() && search.params["limit"].is_null());
+        let req = rpc("--root /repo docs --search init --crate std --no-deps --std --limit 3");
+        let p: DocsSearchParams = serde_json::from_value(req.params).unwrap();
+        assert_eq!(p.ctx.root, Some("/repo".into()));
+        assert_eq!(p.crate_name.as_deref(), Some("std"));
+        assert_eq!(p.limit, Some(3));
+        assert!(!p.include_deps && p.include_std);
+    }
+
+    #[test]
+    fn docs_item_forwards_the_path_child_budget_and_global_full_flag() {
+        let req = rpc("docs tokio::sync::watch");
+        assert_eq!(req.method, "docs.item");
+        assert_eq!(req.params["path"], "tokio::sync::watch");
+        assert!(req.params["max_children"].is_null());
+        assert_eq!(req.params["include_full_docs"], false);
+        for args in [
+            "--full docs std::sync::OnceLock --max-children 5",
+            "docs std::sync::OnceLock --max-children 5 --full",
+        ] {
+            let p: DocsItemParams = serde_json::from_value(rpc(args).params).unwrap();
+            assert_eq!(p.path, "std::sync::OnceLock");
+            assert_eq!(p.max_children, Some(5));
+            assert!(p.include_full_docs);
+        }
+    }
+
+    #[test]
+    fn docs_rejects_conflicting_modes_and_misplaced_options() {
+        for args in [
+            "--self --rust",
+            "--rust std",
+            "--crates --search send",
+            "std --search send",
+            "--std",
+            "--no-deps",
+            "--self --no-deps",
+            "--crates --std",
+            "--crates --limit 2",
+            "--rust --crate std",
+            "--search send --max-children 2",
+            "--search send --no-std",
+            "tokio --no-std",
+            "--crate tokio",
+            "tokio --limit 3",
+            "--max-children 4",
+            "--search send --limit -1",
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    ["erythro", "docs"]
+                        .into_iter()
+                        .chain(args.split_whitespace())
+                )
+                .is_err(),
                 "{args}"
             );
         }

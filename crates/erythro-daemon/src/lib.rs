@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use erythro_protocol::{CargoBackend, SemanticBackend, default_socket_path};
+use erythro_protocol::{
+    CargoBackend, DocsBackend, NoopDocsBackend, SemanticBackend, default_socket_path,
+};
 
 mod scheduler;
 mod server;
@@ -53,11 +55,12 @@ impl Default for DaemonConfig {
     }
 }
 
-/// Persistent coordinator daemon generic over `CargoBackend` and `SemanticBackend`.
+/// Persistent coordinator daemon with pluggable Cargo, semantic and docs backends.
 pub struct DaemonServer {
     pub config: DaemonConfig,
     pub cargo: Arc<dyn CargoBackend>,
     pub lsp: Arc<dyn SemanticBackend>,
+    pub docs: Arc<dyn DocsBackend>,
 }
 
 impl DaemonServer {
@@ -66,6 +69,18 @@ impl DaemonServer {
         cargo: Arc<dyn CargoBackend>,
         lsp: Arc<dyn SemanticBackend>,
     ) -> Self {
-        Self { config, cargo, lsp }
+        Self {
+            config,
+            cargo,
+            lsp,
+            docs: Arc::new(NoopDocsBackend),
+        }
+    }
+
+    /// Replace the no-op documentation backend. Invalidation paths are absolute;
+    /// an empty list means the snapshot changed without any known edit paths.
+    pub fn with_docs(mut self, docs: Arc<dyn DocsBackend>) -> Self {
+        self.docs = docs;
+        self
     }
 }
