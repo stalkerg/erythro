@@ -13,7 +13,9 @@ use tokio::sync::{Mutex as AsyncMutex, RwLockReadGuard};
 use tokio::time::{sleep, timeout};
 
 use crate::DaemonServer;
-use crate::scheduler::{Priority, Scheduler, Work, diagnostics_response};
+use crate::scheduler::{
+    Priority, Scheduler, Task, Work, diagnostics_response, skipped_verification,
+};
 use crate::transport;
 use crate::trust::TrustStore;
 use crate::watcher::Watching;
@@ -183,10 +185,11 @@ impl Coordinator {
         let work = Work {
             tree: tree.clone(),
             snapshot,
-            spec: tree.check_spec(&params, toolchain.id()),
-            env: params.ctx.env,
-            touched: Vec::new(),
-            tests: None,
+            task: Task::Check {
+                spec: tree.check_spec(&params, toolchain.id()),
+                env: params.ctx.env,
+                touched: Vec::new(),
+            },
         };
         // Explicit pulls cancel even a timer which fired during preparation.
         if tree.changes.is_current(ticket) {
@@ -251,7 +254,15 @@ impl Coordinator {
                 .scan(self.server.cargo.as_ref(), &[])
                 .await?
                 .revision_id;
-            response.lane_states = self.scheduler.status(&tree.id).await;
+            // Failure to resolve a toolchain must not hide running jobs.
+            let toolchain_id = self
+                .server
+                .cargo
+                .resolve_toolchain(&tree.root, &p.ctx.env)
+                .await
+                .ok()
+                .map(|toolchain| toolchain.id());
+            response.lane_states = self.scheduler.status(&tree.id, toolchain_id).await;
             response.active_jobs = response
                 .lane_states
                 .iter()
@@ -297,14 +308,7 @@ impl Coordinator {
             .cargo
             .resolve_toolchain(&tree.root, &p.ctx.env)
             .await?;
-        let work = Work {
-            tree: tree.clone(),
-            snapshot,
-            spec: tree.check_spec(&p, toolchain.id()),
-            env: p.ctx.env.clone(),
-            touched: p.touched_paths.clone(),
-            tests: None,
-        };
+        let spec = tree.check_spec(&p, toolchain.id());
         let mut response = if local {
             let lsp = &self.server.lsp;
             let changed = tree.sync_semantic(lsp.as_ref(), &toolchain, &p.ctx).await?;
@@ -317,7 +321,8 @@ impl Coordinator {
             for diagnostic in &mut diagnostics {
                 diagnostic.provisional = true;
             }
-            let mut result = work.response(DiagnosticStatus::Ok);
+            let mut result =
+                diagnostics_response(&spec, snapshot.revision_id, DiagnosticStatus::Ok);
             if diagnostics
                 .iter()
                 .any(|d| d.severity == DiagnosticSeverity::Error)
@@ -335,6 +340,15 @@ impl Coordinator {
                 Priority::Refresh
             } else {
                 Priority::Explicit
+            };
+            let work = Work {
+                tree: tree.clone(),
+                snapshot,
+                task: Task::Check {
+                    spec,
+                    env: p.ctx.env.clone(),
+                    touched: p.touched_paths.clone(),
+                },
             };
             let ticket = self.scheduler.submit(work, priority)?;
             drop(session);
@@ -420,14 +434,54 @@ impl Coordinator {
         let work = Work {
             tree: tree.clone(),
             snapshot,
-            spec: tree.check_spec(&check, toolchain.id()),
-            env: check.ctx.env,
-            touched: p.touched_paths.clone(),
-            tests: Some(p),
+            task: Task::Tests {
+                spec: tree.check_spec(&check, toolchain.id()),
+                params: p,
+            },
         };
         let ticket = self.scheduler.submit(work, Priority::Explicit)?;
         drop(session);
         ticket.tests(selection, edits_through).await
+    }
+
+    async fn discover_verifiers(
+        self: &Arc<Self>,
+        p: VerifyDiscoverParams,
+    ) -> Result<VerifyDiscoverResponse> {
+        let tree = self.open(&p.ctx).await?;
+        let _session = pull(&tree, &p.ctx).await?;
+        let cargo = &self.server.cargo;
+        let snapshot = tree.scan(cargo.as_ref(), &[]).await?;
+        let mut response = cargo
+            .discover_verifiers(&tree.root, &p.ctx.env, &p.packages)
+            .await?;
+        response.revision_id = snapshot.revision_id;
+        Ok(response)
+    }
+
+    async fn verify(self: &Arc<Self>, p: VerifyRunParams) -> Result<VerifyRunResponse> {
+        let tree = self.open(&p.ctx).await?;
+        let Ok(session) = pull(&tree, &p.ctx).await else {
+            return Ok(skipped_verification(
+                p.kind,
+                0,
+                VerifyStatus::UntrustedWorkspace,
+            ));
+        };
+        let cargo = &self.server.cargo;
+        let (snapshot, _) = tree.scan_touched(cargo.as_ref(), &p.touched_paths).await?;
+        let toolchain = cargo.resolve_toolchain(&tree.root, &p.ctx.env).await?;
+        let work = Work {
+            tree: tree.clone(),
+            snapshot,
+            task: Task::Verify {
+                toolchain_id: toolchain.id(),
+                params: p,
+            },
+        };
+        let ticket = self.scheduler.submit(work, Priority::Explicit)?;
+        drop(session);
+        ticket.verify().await
     }
 
     async fn context(self: &Arc<Self>, query: Query) -> Result<Value> {
@@ -516,6 +570,8 @@ impl Coordinator {
             "workspace.status" => to_value(self.status(from_value(params)?).await?)?,
             "diagnostics.get" => to_value(self.diagnostics(from_value(params)?).await?)?,
             "tests.run" => to_value(self.tests(from_value(params)?).await?)?,
+            "verify.discover" => to_value(self.discover_verifiers(from_value(params)?).await?)?,
+            "verify.run" => to_value(self.verify(from_value(params)?).await?)?,
             "build.logs" => {
                 let p: BuildLogsParams = from_value(params)?;
                 let tree = self.open(&p.ctx).await?;

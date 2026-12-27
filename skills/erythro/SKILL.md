@@ -1,6 +1,6 @@
 ---
 name: erythro
-description: Use erythro MCP tools or the erythro CLI to check, lint, test, and navigate Rust workspaces and their locked dependencies after native edits.
+description: Use erythro MCP tools or CLI to check, lint, test, deeply verify and navigate Rust workspaces and their locked dependencies after native edits.
 ---
 
 # Rust work with erythro
@@ -22,6 +22,7 @@ Use `--pretty` instead of `--full` for a human-readable CLI summary.
 
 | Task | MCP | CLI |
 |---|---|---|
+| Local tools, install hints and daemon reachability | CLI only, no trust required | `erythro doctor` |
 | Crates, toolchain, jobs, trust | `rust_workspace`: `overview`, `status`, `trust` | `erythro overview`, `status`, `trust [--untrust]` |
 | Compile or lint | `rust_check`: `command: "check"` or `"clippy"` | `erythro check [--clippy]` |
 | Fast tests after edits | `rust_test`: `mode: "affected"`, `touched_paths` | `erythro test --mode affected --touched src/lib.rs` |
@@ -29,6 +30,10 @@ Use `--pretty` instead of `--full` for a human-readable CLI summary.
 | File outline or locked API lookup | `rust_context`: `outline` + `path`; `search_api` + `query`, `include_deps: true` | `erythro context outline PATH`; `erythro context search QUERY` |
 | Symbol, references, implementations, expansion | `rust_context`: `symbol`, `references`, `implementations`, `expand_macro` + `file`, `line`, `col` (1-based) | `erythro context {symbol,refs,impls,expand} FILE LINE COL` |
 | Best-effort effect footprint | `rust_context(kind="effects", file="src/lib.rs", symbol="load")`; optional 1-based `line`, `col` | `erythro effects FILE [--line N --col N] [--symbol NAME]` |
+| Discover harnesses and Miri candidates | `rust_verify`: `action: "discover"`, optional `packages` | `erythro verify discover [-p PKG]` |
+| Undefined behavior or races | `rust_verify`: `action: "run"`, `kind: "miri"` or `"sanitizer"`, optional `target` test filter | `erythro verify miri -p PKG --target TEST`; `erythro verify sanitizer --sanitizer address -p PKG` (or `thread`) |
+| Mutation testing | `rust_verify`: `action: "run"`, `kind: "mutants"`, `files`, optional `target` regex | `erythro verify mutants -p PKG --file PATH [--target REGEX]` |
+| Existing property, concurrency or proof harness | `rust_verify`: `action: "run"`, `kind: "harness"`, `harness_kind`, `target` | `erythro verify harness --kind proptest -p PKG --target NAME [--cases N]` (or `loom`, `kani`) |
 | Failure details or cancellation | `rust_logs`: `action` = `logs` or `cancel`, `job_id` | `erythro logs --job-id ID --tail 40`; `erythro cancel --job-id ID` |
 | Format, edit dependencies, run programs, version control, custom tasks | Stay in bash | `cargo fmt`, `cargo add`, `cargo run`, `git`, custom `xtask` |
 
@@ -44,12 +49,22 @@ Use `--pretty` instead of `--full` for a human-readable CLI summary.
   differs from `rev`; `comp: "pkg"` or `"file"` means partial coverage. A package
   check misses downstream consumers; clippy and check differ. L1 is provisional.
   Pull L2 again after a timeout or superseded revision.
+- On a cold build, `build.rs` may regenerate in-tree sources and cause
+  `superseded`. Inspect the changes, wait for generation to settle and **retry
+  the same request once**. If it recurs, investigate the generator or other
+  writers instead of looping or accepting stale results.
 - Use `affected` for a fast loop: Stage 1 prunes Cargo targets **before** building.
   Inspect `sel` and `fallback`. A pruned run reports `complete: false`, `ok: false`
   and a nonzero CLI exit even if all selected tests passed. **Before committing**, run
   `erythro test --mode workspace --doctests` (MCP: `mode: "workspace"`,
   `include_doctests: true`). Check `ok`, `complete`, counts, failures and timeouts.
   `doctests: true` marks observed results; `doc_passed: false` means none passed.
+  Keep `linker` and `codegen` overrides (`--linker`, `--codegen`) opt-in.
+- Use L4 on demand. Discover first, then scope runs with `packages`, `target`
+  and `timeout_ms` (CLI: `-p`, `--target`, `--timeout-ms`). Only `passed`
+  verifies the selected target; `no_targets` is not a pass. Preserve findings,
+  seeds and counterexamples; request `full` if abbreviated. Report missing
+  tools with the install hint; do not install them without authorization.
 - For a build error, use `job` with `erythro logs --job-id ID`. Report a stale
   lockfile rather than changing it without authorization.
 - Use effects, direct `unsafe` sites, sources and incompleteness `flags` for
@@ -57,4 +72,4 @@ Use `--pretty` instead of `--full` for a human-readable CLI summary.
   a reason to skip tests or reuse cached results.
 - Fall back to bash Cargo **only** for `daemon_unavailable` or an unsupported
   command. Preserve the requested scope, features and lock policy. Never rerun
-  a failed check or test in bash just to get a different verdict.
+  a failed check, test or verification in bash just to get a different verdict.

@@ -181,6 +181,8 @@ pub enum LanePurpose {
     L2CheckClippy,
     /// Dedicated L3 lane for test builds when flags/profiles differ.
     L3Test,
+    /// Isolated L4 lane for deep verification (miri, sanitizers, mutants, harnesses).
+    L4Verify,
 }
 
 /// Physical artifact placement identity (separated from `CheckSpec` to avoid disk blowup).
@@ -196,6 +198,7 @@ impl ArtifactLane {
         let purpose = match self.purpose {
             LanePurpose::L2CheckClippy => "l2",
             LanePurpose::L3Test => "l3",
+            LanePurpose::L4Verify => "l4",
         };
         format!("{}-{}-{}", self.worktree_id, self.toolchain_id, purpose)
     }
@@ -410,6 +413,95 @@ pub struct EffectSource {
     pub tag: String,
     pub location: String,
     pub reason: String,
+}
+
+/// Optional L3 linker override (baseline is `lld` / native `rust-lld`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkerKind {
+    Default,
+    Lld,
+    Mold,
+    Wild,
+}
+
+/// Optional L3 codegen backend override (baseline is `llvm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodegenKind {
+    Llvm,
+    Cranelift,
+}
+
+/// L4 deep verification tool class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyKind {
+    Miri,
+    Sanitizer,
+    Mutants,
+    Harness,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SanitizerKind {
+    Address,
+    Thread,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKind {
+    Proptest,
+    Loom,
+    Kani,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyStatus {
+    Passed,
+    Failed,
+    ToolUnavailable,
+    NoTargets,
+    BuildError,
+    TimedOut,
+    Superseded,
+    UntrustedWorkspace,
+}
+
+/// A discovered L4 verification harness in the workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredHarness {
+    pub kind: HarnessKind,
+    pub package: String,
+    pub name: String,
+    pub file: String,
+    pub line: u32,
+}
+
+/// Compact finding from an L4 tool (UB trace, sanitizer report, surviving mutant, or counterexample).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyFinding {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counterexample: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
+}
+
+/// Structured summary of an L4 verification run.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VerifySummary {
+    pub checked: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

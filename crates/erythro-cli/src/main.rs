@@ -1,5 +1,6 @@
 //! `erythro` CLI and MCP stdio facade.
 mod client;
+mod doctor;
 mod mcp;
 mod output;
 
@@ -24,7 +25,7 @@ use client::{capture_client_context, request};
 #[command(
     name = "erythro",
     version,
-    about = "Rust workspace checks, tests and semantic navigation"
+    about = "Rust workspace checks, tests, deep verification and semantic navigation"
 )]
 struct Cli {
     /// Unix socket (default: ERYTHRO_SOCKET or the user runtime directory).
@@ -48,6 +49,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check local tools and daemon reachability without starting it or trusting a workspace.
+    Doctor,
     /// Allow build scripts and proc macros for this workspace, or revoke trust.
     Trust {
         #[arg(long)]
@@ -61,6 +64,9 @@ enum Command {
     Check(Check),
     /// Run filtered, crate, workspace or affected tests.
     Test(Test),
+    /// Discover or run targeted deep verification (L4).
+    #[command(subcommand)]
+    Verify(Verify),
     /// Inspect best-effort workspace effects for navigation, not test caching.
     Effects(Effects),
     /// Fetch the output of a job (default: the latest).
@@ -207,6 +213,12 @@ struct Test {
     doctests: bool,
     #[arg(long)]
     timeout_ms: Option<u64>,
+    /// Override the linker for this test build.
+    #[arg(long, value_parser = choices::<LinkerKind>(&["default","lld","mold","wild"]))]
+    linker: Option<LinkerKind>,
+    /// Override the codegen backend for this test build.
+    #[arg(long, value_parser = choices::<CodegenKind>(&["llvm","cranelift"]))]
+    codegen: Option<CodegenKind>,
 }
 
 impl Test {
@@ -224,7 +236,132 @@ impl Test {
             touched_paths: build.touched_paths,
             timeout_ms: self.timeout_ms,
             lockfile_mode: None,
+            linker: self.linker,
+            codegen: self.codegen,
         }
+    }
+}
+
+#[derive(Args)]
+struct VerifyScope {
+    /// Select one or more packages (repeatable).
+    #[arg(short = 'p', long = "package", value_name = "NAME")]
+    packages: Vec<String>,
+    /// Limit the verification run in milliseconds.
+    #[arg(long, value_name = "N")]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Subcommand)]
+enum Verify {
+    /// List existing harnesses, Miri candidates and packages excluded for FFI.
+    Discover {
+        #[arg(short = 'p', long = "package", value_name = "NAME")]
+        packages: Vec<String>,
+    },
+    /// Check tests for undefined behavior under Miri.
+    Miri {
+        #[command(flatten)]
+        scope: VerifyScope,
+        /// Filter existing tests by name.
+        #[arg(long, value_name = "TEST_FILTER")]
+        target: Option<String>,
+    },
+    /// Run tests with AddressSanitizer or ThreadSanitizer.
+    Sanitizer {
+        #[command(flatten)]
+        scope: VerifyScope,
+        /// Select the sanitizer (default: address).
+        #[arg(long, value_parser = choices::<SanitizerKind>(&["address","thread"]))]
+        sanitizer: Option<SanitizerKind>,
+        /// Filter existing tests by name.
+        #[arg(long, value_name = "TEST_FILTER")]
+        target: Option<String>,
+    },
+    /// Check whether tests catch mutations in selected files.
+    Mutants {
+        #[command(flatten)]
+        scope: VerifyScope,
+        /// Restrict mutations to a source file (repeatable).
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<PathBuf>,
+        /// Filter mutation descriptions by regex.
+        #[arg(long, value_name = "REGEX")]
+        target: Option<String>,
+    },
+    /// Run an existing property, concurrency or proof harness.
+    Harness {
+        #[command(flatten)]
+        scope: VerifyScope,
+        /// Select the harness type rather than inferring it from discovery.
+        #[arg(long, value_parser = choices::<HarnessKind>(&["proptest","loom","kani"]))]
+        kind: Option<HarnessKind>,
+        /// Select a harness by name.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
+        /// Number of generated proptest cases.
+        #[arg(long, value_name = "N")]
+        cases: Option<NonZeroU32>,
+    },
+}
+
+impl VerifyScope {
+    fn params(
+        self,
+        ctx: ClientContext,
+        kind: VerifyKind,
+        target: Option<String>,
+    ) -> VerifyRunParams {
+        VerifyRunParams {
+            ctx,
+            kind,
+            packages: self.packages,
+            timeout_ms: self.timeout_ms,
+            target,
+            sanitizer: None,
+            harness_kind: None,
+            files: vec![],
+            cases: None,
+            touched_paths: vec![],
+        }
+    }
+}
+
+impl Verify {
+    fn request(self, ctx: ClientContext) -> Result<RpcRequest> {
+        let params = match self {
+            Self::Discover { packages } => {
+                return request("verify.discover", VerifyDiscoverParams { ctx, packages });
+            }
+            Self::Miri { scope, target } => scope.params(ctx, VerifyKind::Miri, target),
+            Self::Sanitizer {
+                scope,
+                sanitizer,
+                target,
+            } => VerifyRunParams {
+                sanitizer,
+                ..scope.params(ctx, VerifyKind::Sanitizer, target)
+            },
+            Self::Mutants {
+                scope,
+                files,
+                target,
+            } => VerifyRunParams {
+                files,
+                ..scope.params(ctx, VerifyKind::Mutants, target)
+            },
+            Self::Harness {
+                scope,
+                kind,
+                target,
+                cases,
+            } => VerifyRunParams {
+                harness_kind: kind,
+                cases: cases.map(NonZeroU32::get),
+                ..scope.params(ctx, VerifyKind::Harness, target)
+            },
+        };
+        request("verify.run", params)
     }
 }
 
@@ -390,6 +527,7 @@ impl Command {
             Self::Status => request("workspace.status", WorkspaceStatusParams { ctx }),
             Self::Check(check) => request("diagnostics.get", check.params(ctx)),
             Self::Test(test) => request("tests.run", test.params(ctx)),
+            Self::Verify(verify) => verify.request(ctx),
             Self::Effects(effects) => Context::Effects(effects).request(ctx),
             Self::Logs { job_id, tail } => request(
                 "build.logs",
@@ -403,8 +541,8 @@ impl Command {
             Self::Context(context) => context.request(ctx),
             Self::Daemon(Daemon::Stop) => request("daemon.shutdown", json!({})),
             Self::Daemon(Daemon::Status) => request("daemon.ping", json!({})),
-            Self::Daemon(Daemon::Start { .. }) | Self::Mcp => {
-                unreachable!("servers do not send RPCs")
+            Self::Daemon(Daemon::Start { .. }) | Self::Mcp | Self::Doctor => {
+                unreachable!("handled locally")
             }
         }
     }
@@ -413,6 +551,7 @@ impl Command {
 async fn run(cli: Cli) -> Result<ExitCode> {
     let socket = cli.socket.unwrap_or_else(default_socket_path);
     let command = match cli.command {
+        Command::Doctor => return doctor::run(&socket, cli.pretty).await,
         Command::Mcp => {
             mcp::serve(&socket, cli.root).await?;
             return Ok(ExitCode::SUCCESS);
@@ -603,6 +742,75 @@ mod tests {
             "src/lib.rs"
         );
         assert!(Cli::try_parse_from(["erythro", "context", "symbol", "lib.rs", "0", "1"]).is_err());
+    }
+
+    #[test]
+    fn test_accelerators_are_opt_in_and_typed() {
+        let baseline = rpc("test");
+        assert!(baseline.params["linker"].is_null() && baseline.params["codegen"].is_null());
+        for linker in ["default", "lld", "mold", "wild"] {
+            for codegen in ["llvm", "cranelift"] {
+                let run = rpc(&format!("test --linker {linker} --codegen {codegen}"));
+                assert_eq!(run.params["linker"], linker);
+                assert_eq!(run.params["codegen"], codegen);
+            }
+        }
+        assert!(Cli::try_parse_from(["erythro", "test", "--linker", "custom"]).is_err());
+        assert!(Cli::try_parse_from(["erythro", "test", "--codegen", "custom"]).is_err());
+    }
+
+    #[test]
+    fn verify_subcommands_select_the_right_rpc_and_scope() {
+        assert!(matches!(parse("doctor --pretty").command, Command::Doctor));
+        let discover = rpc("verify discover --package core -p api");
+        assert_eq!(discover.method, "verify.discover");
+        assert_eq!(discover.params["packages"], json!(["core", "api"]));
+        assert!(discover.params.get("kind").is_none());
+        for (args, kind) in [
+            ("miri", VerifyKind::Miri),
+            ("sanitizer --sanitizer thread", VerifyKind::Sanitizer),
+            ("mutants --file a.rs --file b.rs", VerifyKind::Mutants),
+            ("harness --kind proptest --cases 64", VerifyKind::Harness),
+        ] {
+            let req = rpc(&format!(
+                "verify {args} --root /repo -p a --package b --target smoke --timeout-ms 400"
+            ));
+            assert_eq!(req.method, "verify.run");
+            let p: VerifyRunParams = serde_json::from_value(req.params).unwrap();
+            assert_eq!(p.kind, kind);
+            assert_eq!(p.ctx.root, Some("/repo".into()));
+            assert_eq!(p.packages, ["a", "b"]);
+            assert_eq!(p.target.as_deref(), Some("smoke"));
+            assert_eq!(p.timeout_ms, Some(400));
+            assert_eq!(
+                p.sanitizer,
+                (kind == VerifyKind::Sanitizer).then_some(SanitizerKind::Thread)
+            );
+            assert_eq!(
+                p.harness_kind,
+                (kind == VerifyKind::Harness).then_some(HarnessKind::Proptest)
+            );
+            assert_eq!(p.cases, (kind == VerifyKind::Harness).then_some(64));
+            if kind == VerifyKind::Mutants {
+                assert_eq!(p.files, [PathBuf::from("a.rs"), PathBuf::from("b.rs")]);
+            } else {
+                assert!(p.files.is_empty());
+            }
+        }
+        for args in [
+            "verify discover --target smoke",
+            "verify miri --file a.rs",
+            "verify sanitizer --sanitizer memory",
+            "verify mutants --cases 1",
+            "verify harness --kind custom",
+            "verify harness --cases 0",
+        ] {
+            assert!(
+                Cli::try_parse_from(std::iter::once("erythro").chain(args.split_whitespace()))
+                    .is_err(),
+                "{args}"
+            );
+        }
     }
 
     #[test]

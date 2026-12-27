@@ -31,9 +31,13 @@ pub(crate) fn cargo_command(
     env: &BTreeMap<String, String>,
     jobs: usize,
     lease: &Lease,
+    nightly: bool,
 ) -> Command {
     let mut cmd = toolchain::command("cargo", &spec.cwd, env);
     lease.configure(&mut cmd);
+    if nightly {
+        cmd.arg("+nightly").env("RUSTUP_AUTO_INSTALL", "0");
+    }
     if !spec.compiler_flags.is_empty() {
         // Cargo gives the encoded variant precedence over RUSTFLAGS.
         cmd.env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -149,10 +153,10 @@ pub(crate) fn append_tail(tail: &mut String, text: &str, limit: usize) {
 async fn drain(
     reader: impl AsyncRead + Unpin,
     mut on_line: impl FnMut(&str),
-) -> io::Result<String> {
+    tail: &mut String,
+) -> io::Result<()> {
     let mut reader = BufReader::new(reader);
     let mut bytes = Vec::new();
-    let mut tail = String::new();
     loop {
         bytes.clear();
         // Bound even unterminated lines emitted by a faulty test binary.
@@ -165,10 +169,10 @@ async fn drain(
             break;
         }
         let line = String::from_utf8_lossy(&bytes);
-        append_tail(&mut tail, &line, LOG_LIMIT);
+        append_tail(tail, &line, LOG_LIMIT);
         on_line(line.trim_end_matches(['\r', '\n']));
     }
-    Ok(tail)
+    Ok(())
 }
 
 pub(crate) fn lockfile_error(line: &str) -> bool {
@@ -238,6 +242,7 @@ pub(crate) struct Job {
     start: Instant,
     cancel: watch::Receiver<bool>,
     timeout_ms: Option<u64>,
+    pub(crate) interrupted_log: Option<BuildLogRecord>,
 }
 
 impl Job {
@@ -246,6 +251,7 @@ impl Job {
             start: Instant::now(),
             cancel,
             timeout_ms,
+            interrupted_log: None,
         }
     }
 
@@ -304,17 +310,32 @@ impl Job {
         }
         let mut child = cmd.spawn()?;
         let mut group = ProcessGroup(child.id().expect("just spawned") as libc::pid_t);
+        let cmd = cmd.as_std();
+        let mut log = BuildLogRecord {
+            job_id: job_id.into(),
+            command: String::new(),
+            exit_code: None,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+        };
+        for arg in std::iter::once(cmd.get_program()).chain(cmd.get_args()) {
+            if !log.command.is_empty() {
+                append_tail(&mut log.command, " ", LOG_LIMIT);
+            }
+            append_tail(&mut log.command, &arg.to_string_lossy(), LOG_LIMIT);
+        }
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let result = tokio::select! {
             biased;
             reason = self.stopped() => Err(reason),
             out = async {
-                let (stdout_tail, stderr_tail) = tokio::try_join!(
-                    drain(stdout, stdout_line), drain(stderr, stderr_line)
+                tokio::try_join!(
+                    drain(stdout, stdout_line, &mut log.stdout_tail),
+                    drain(stderr, stderr_line, &mut log.stderr_tail)
                 )?;
                 let status = child.wait().await?;
-                Ok((status.code(), stdout_tail, stderr_tail))
+                Ok(status.code())
             } => out,
         };
         if result.is_err() {
@@ -326,19 +347,15 @@ impl Job {
             child.wait().await?;
         }
         group.0 = 0;
-        let (exit_code, stdout_tail, stderr_tail) = result?;
-        let cmd = cmd.as_std();
-        let command = std::iter::once(cmd.get_program())
-            .chain(cmd.get_args())
-            .map(|s| s.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ");
-        Ok(BuildLogRecord {
-            job_id: job_id.into(),
-            command,
-            exit_code,
-            stdout_tail,
-            stderr_tail,
-        })
+        match result {
+            Ok(code) => {
+                log.exit_code = code;
+                Ok(log)
+            }
+            Err(error) => {
+                self.interrupted_log = Some(log);
+                Err(error)
+            }
+        }
     }
 }

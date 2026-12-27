@@ -23,12 +23,14 @@ struct Member {
 
 pub(crate) struct WorkspaceGraph {
     pub crates: Vec<CrateInfo>,
+    /// Direct *-sys dependencies, including crates outside the workspace.
+    pub sys_dependents: BTreeSet<String>,
     members: Vec<Member>,
     inputs: Vec<(PathBuf, FileStamp)>,
 }
 
 impl WorkspaceGraph {
-    pub fn new(root: &Path, crates: Vec<CrateInfo>) -> Self {
+    pub fn new(root: &Path, crates: Vec<CrateInfo>, sys_dependents: BTreeSet<String>) -> Self {
         let mut inputs: Vec<_> = CONFIG.iter().map(|file| root.join(file)).collect();
         let mut members = Vec::with_capacity(crates.len());
         let mut by_name = BTreeMap::new();
@@ -64,6 +66,7 @@ impl WorkspaceGraph {
         }
         Self {
             crates,
+            sys_dependents,
             members,
             inputs: inputs
                 .into_iter()
@@ -211,7 +214,10 @@ pub(crate) async fn select(
         }
         paths.push(path);
     }
-    Ok(backend.workspace_graph(&root, env).await?.select(&paths))
+    Ok(backend
+        .workspace_graph(&root, env, None)
+        .await?
+        .select(&paths))
 }
 
 #[cfg(test)]
@@ -240,6 +246,7 @@ mod tests {
                 krate("lib/nested", "mid", &["base", "dev"]),
                 krate("lib/dev", "dev", &["mid"]),
             ],
+            BTreeSet::new(),
         );
         let selection = graph.select(&["/ws/lib/nested/src/lib.rs".into()]);
         assert_eq!(selection.packages, ["app", "dev", "mid"]);
@@ -266,6 +273,7 @@ mod tests {
                 krate("lib", "lib", &["generated"]),
                 krate("other", "other", &[]),
             ],
+            BTreeSet::new(),
         );
         let source = graph.select(&["/ws/gen/src/lib.rs".into()]);
         assert_eq!(source.packages, ["generated", "lib"]);

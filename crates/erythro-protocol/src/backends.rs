@@ -77,6 +77,33 @@ pub struct L3RunRequest {
     pub include_doctests: bool,
     pub jobs: usize,
     pub timeout_ms: Option<u64>,
+    pub linker: Option<LinkerKind>,
+    pub codegen: Option<CodegenKind>,
+}
+
+/// Parameters for executing an L4 deep verification run.
+#[derive(Debug, Clone)]
+pub struct L4RunRequest {
+    pub job_id: JobId,
+    pub root: PathBuf,
+    pub lane: ArtifactLane,
+    pub env: BTreeMap<String, String>,
+    pub params: VerifyRunParams,
+    pub jobs: usize,
+}
+
+/// Raw outcome from an L4 verification run.
+#[derive(Debug, Clone)]
+pub struct L4ExecutionResult {
+    pub job_id: JobId,
+    pub kind: VerifyKind,
+    pub tool: String,
+    pub status: VerifyStatus,
+    pub summary: VerifySummary,
+    pub findings: Vec<VerifyFinding>,
+    pub install_hint: Option<String>,
+    pub build_error: Option<BuildErrorInfo>,
+    pub log: BuildLogRecord,
 }
 
 /// Backend responsible for Cargo metadata, toolchain resolution, causal fs-sync, L2, L3, and resource metrics.
@@ -143,6 +170,46 @@ pub trait CargoBackend: Send + Sync {
             full_workspace: true,
             reason: "fallback_full_workspace".into(),
             fallback_reason: Some("affected package selection not implemented".into()),
+        })
+    }
+
+    /// Discover L4 verification harnesses (`proptest`, `loom`, `kani`) and non-FFI Miri candidates.
+    async fn discover_verifiers(
+        &self,
+        _root: &Path,
+        _env: &BTreeMap<String, String>,
+        _packages: &[String],
+    ) -> Result<VerifyDiscoverResponse, BackendError> {
+        Ok(VerifyDiscoverResponse {
+            revision_id: 0,
+            harnesses: vec![],
+            miri_candidate_packages: vec![],
+            ffi_excluded_packages: vec![],
+        })
+    }
+
+    /// Execute an L4 deep verification run (`miri`, `sanitizer`, `mutants`, `harness`).
+    async fn run_l4(
+        &self,
+        req: L4RunRequest,
+        _cancel_rx: watch::Receiver<bool>,
+    ) -> Result<L4ExecutionResult, BackendError> {
+        Ok(L4ExecutionResult {
+            job_id: req.job_id.clone(),
+            kind: req.params.kind,
+            tool: format!("{:?}", req.params.kind).to_lowercase(),
+            status: VerifyStatus::ToolUnavailable,
+            summary: VerifySummary::default(),
+            findings: vec![],
+            install_hint: Some("L4 backend not implemented".into()),
+            build_error: None,
+            log: BuildLogRecord {
+                job_id: req.job_id,
+                command: String::new(),
+                exit_code: None,
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+            },
         })
     }
 }

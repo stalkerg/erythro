@@ -224,3 +224,93 @@ fn compact_navigation_and_effects_preserve_locations_and_incompleteness() {
         })
     );
 }
+
+#[test]
+fn verification_discovery_preserves_harness_coordinates_and_ffi_exclusions() {
+    let raw = json!({
+        "revision_id":8, "miri_candidate_packages":["core"], "ffi_excluded_packages":["sys"],
+        "harnesses":[{"kind":"loom","package":"core","name":"enqueue","file":"src/q.rs","line":72}]
+    });
+    let v = compact("verify.discover", raw.clone()).unwrap();
+    assert_eq!(
+        v,
+        json!({
+            "rev":8, "miri":["core"], "ffi_excluded":["sys"],
+            "harnesses":[{"kind":"loom","package":"core","name":"enqueue","at":"src/q.rs:72"}]
+        })
+    );
+    let text = pretty("verify.discover", raw).unwrap();
+    assert!(text.contains("src/q.rs:72") && text.contains("enqueue"));
+    assert!(text.contains("Miri candidates: core") && text.contains("Excluded for FFI: sys"));
+}
+
+#[test]
+fn verification_keeps_verdict_reproducer_hints_and_failure_logs() {
+    let mut raw = json!({
+        "revision_id":8,"kind":"harness","tool":"proptest","status":"failed","job_id":"j3",
+        "summary":{"checked":2,"passed":0,"failed":1,"skipped":1,"duration_ms":60},
+        "findings":[{"kind":"property","location":"src/lib.rs:22","summary":"overflow",
+                     "counterexample":"x = 8","seed":"0x12"}]
+    });
+    let v = compact("verify.run", raw.clone()).unwrap();
+    assert_eq!(
+        v,
+        json!({
+            "rev":8,"kind":"harness","tool":"proptest","status":"failed","job":"j3",
+            "checked":2,"passed":0,"failed":1,"skipped":1,"ms":60,
+            "findings":[{"kind":"property","at":"src/lib.rs:22","msg":"overflow",
+                         "counterexample":"x = 8","seed":"0x12"}]
+        })
+    );
+    let text = pretty("verify.run", raw.clone()).unwrap();
+    for expected in [
+        "Failed",
+        "src/lib.rs:22",
+        "x = 8",
+        "0x12",
+        "erythro logs --job-id j3",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+
+    raw["status"] = json!("tool_unavailable");
+    raw["install_hint"] = json!("cargo install --locked kani-verifier");
+    raw["findings"] = json!([]);
+    let v = compact("verify.run", raw.clone()).unwrap();
+    assert_eq!(v["status"], "tool_unavailable");
+    assert_eq!(v["install_hint"], raw["install_hint"]);
+    assert!(v.get("findings").is_none());
+    assert!(
+        pretty("verify.run", raw.clone())
+            .unwrap()
+            .contains("cargo install --locked kani-verifier")
+    );
+
+    raw["status"] = json!("build_error");
+    raw["build_error"] = json!({"kind":"build_error","message":"missing crate","exit_code":101});
+    let v = compact("verify.run", raw).unwrap();
+    assert_eq!(v["status"], "build_error");
+    assert!(v["err"].as_str().unwrap().contains("missing crate"));
+    assert_eq!(v["job"], "j3");
+    assert!(compact("verify.run", json!({"status":"passed"})).is_err());
+}
+
+#[test]
+fn compact_verification_bounds_large_mutant_reports() {
+    let finding = json!({"kind":"survived", "summary":"◇".repeat(800)});
+    let v = compact(
+        "verify.run",
+        json!({
+            "revision_id":8,"kind":"mutants","tool":"cargo-mutants","status":"failed",
+            "summary":{"checked":30,"passed":0,"failed":30,"skipped":0,"duration_ms":200},
+            "findings":vec![finding;30]
+        }),
+    )
+    .unwrap();
+    assert_eq!(v["findings"].as_array().unwrap().len(), 10);
+    assert_eq!(v["omitted_findings"], 20);
+    assert_eq!(
+        v["findings"][0]["msg"].as_str().unwrap().chars().count(),
+        240
+    );
+}

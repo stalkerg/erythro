@@ -27,27 +27,45 @@ pub(crate) enum Priority {
 pub(crate) struct Work {
     pub tree: Arc<Workspace>,
     pub snapshot: WorkspaceSnapshot,
-    pub spec: CheckSpec,
-    pub env: BTreeMap<String, String>,
-    pub touched: Vec<PathBuf>,
-    pub tests: Option<TestsRunParams>,
+    pub task: Task,
+}
+
+pub(crate) enum Task {
+    Check {
+        spec: CheckSpec,
+        env: BTreeMap<String, String>,
+        touched: Vec<PathBuf>,
+    },
+    Tests {
+        spec: CheckSpec,
+        params: TestsRunParams,
+    },
+    Verify {
+        toolchain_id: String,
+        params: VerifyRunParams,
+    },
 }
 
 impl Work {
     fn lane(&self) -> ArtifactLane {
+        let (toolchain_id, purpose) = match &self.task {
+            Task::Check { spec, .. } => (&spec.toolchain_id, LanePurpose::L2CheckClippy),
+            Task::Tests { spec, .. } => (&spec.toolchain_id, LanePurpose::L3Test),
+            Task::Verify { toolchain_id, .. } => (toolchain_id, LanePurpose::L4Verify),
+        };
         ArtifactLane {
             worktree_id: self.tree.id.clone(),
-            toolchain_id: self.spec.toolchain_id.clone(),
-            purpose: if self.tests.is_some() {
-                LanePurpose::L3Test
-            } else {
-                LanePurpose::L2CheckClippy
-            },
+            toolchain_id: toolchain_id.clone(),
+            purpose,
         }
     }
 
-    pub fn response(&self, status: DiagnosticStatus) -> DiagnosticsGetResponse {
-        diagnostics_response(&self.spec, self.snapshot.revision_id, status)
+    fn touched(&self) -> &[PathBuf] {
+        match &self.task {
+            Task::Check { touched, .. } => touched,
+            Task::Tests { params, .. } => &params.touched_paths,
+            Task::Verify { params, .. } => &params.touched_paths,
+        }
     }
 }
 
@@ -78,11 +96,31 @@ pub(crate) fn diagnostics_response(
     }
 }
 
+pub(crate) fn skipped_verification(
+    kind: VerifyKind,
+    revision_id: RevisionId,
+    status: VerifyStatus,
+) -> VerifyRunResponse {
+    VerifyRunResponse {
+        revision_id,
+        kind,
+        // No validated backend result is available to name a concrete tool.
+        tool: format!("{kind:?}").to_ascii_lowercase(),
+        status,
+        summary: VerifySummary::default(),
+        findings: vec![],
+        install_hint: None,
+        build_error: None,
+        job_id: None,
+    }
+}
+
 type Check = Arc<DiagnosticsGetResponse>;
 
 enum Outcome {
     Check(Check),
     Tests(Box<TestsRunResponse>),
+    Verify(Box<VerifyRunResponse>),
     Superseded,
     Error(String),
 }
@@ -117,11 +155,14 @@ impl Job {
                 Outcome::Check(check) => return Ok((**check).clone()),
                 Outcome::Error(err) => bail!("{err}"),
                 Outcome::Superseded => DiagnosticStatus::Superseded,
-                Outcome::Tests(_) => unreachable!(),
+                Outcome::Tests(_) | Outcome::Verify(_) => unreachable!(),
             },
             Err(_) => DiagnosticStatus::Timeout,
         };
-        let mut response = self.work.response(status);
+        let Task::Check { spec, .. } = &self.work.task else {
+            unreachable!()
+        };
+        let mut response = diagnostics_response(spec, self.work.snapshot.revision_id, status);
         response.job_id = Some(self.id.clone());
         response.current_revision = self.work.tree.revision();
         Ok(response)
@@ -161,15 +202,17 @@ impl Ticket {
                 bail!("test run superseded by workspace edits or a newer request")
             }
             Outcome::Error(err) => bail!("{err}"),
-            Outcome::Check(_) => unreachable!(),
+            Outcome::Check(_) | Outcome::Verify(_) => unreachable!(),
         };
         if let Some(selection) = selection {
             response.selection_reason = Some(selection.reason);
             response.fallback_reason = selection.fallback_reason.or(response.fallback_reason);
         }
         let work = &job.work;
-        let params = work.tests.as_ref().expect("test job has test parameters");
-        let full_workspace = work.spec.completeness() == Completeness::Workspace
+        let Task::Tests { spec, params } = &work.task else {
+            unreachable!()
+        };
+        let full_workspace = spec.completeness() == Completeness::Workspace
             && params.filter.is_none()
             && params.mode != Some(TestRunMode::Filter);
         if params.mode == Some(TestRunMode::Affected) {
@@ -191,6 +234,29 @@ impl Ticket {
             work.tree.workspace_tests_passed(edits_through).await;
         }
         Ok(response)
+    }
+
+    pub async fn verify(self) -> Result<VerifyRunResponse> {
+        let Admission::Job(job) = self.0 else {
+            unreachable!()
+        };
+        match job.wait().await.as_ref() {
+            Outcome::Verify(response) => Ok((**response).clone()),
+            Outcome::Superseded => {
+                let Task::Verify { params, .. } = &job.work.task else {
+                    unreachable!()
+                };
+                let mut response = skipped_verification(
+                    params.kind,
+                    job.work.snapshot.revision_id,
+                    VerifyStatus::Superseded,
+                );
+                response.job_id = Some(job.id.clone());
+                Ok(response)
+            }
+            Outcome::Error(err) => bail!("{err}"),
+            Outcome::Check(_) | Outcome::Tests(_) => unreachable!(),
+        }
     }
 }
 
@@ -271,11 +337,17 @@ impl Scheduler {
         let key = JobKey {
             worktree_id: work.tree.id.clone(),
             source_generation: work.snapshot.revision_id,
-            check_spec_id: work.spec.id(),
+            check_spec_id: match &work.task {
+                Task::Check { spec, .. } | Task::Tests { spec, .. } => spec.id(),
+                Task::Verify {
+                    toolchain_id,
+                    params,
+                } => canonical_hash(&(toolchain_id, params)),
+            },
         };
         let mut state = self.state.lock().unwrap();
         ensure!(!state.closed, "daemon is shutting down");
-        if work.tests.is_none() {
+        if matches!(work.task, Task::Check { .. }) {
             let series = (key.worktree_id.clone(), key.check_spec_id.clone());
             if let Some(history) = state.history.get_mut(&series) {
                 if matches!(priority, Priority::Refresh) {
@@ -295,8 +367,8 @@ impl Scheduler {
                 return Ok(Ticket(Admission::Job(job)));
             }
         } else {
-            // Tests have their own artifacts, but on a small CPU budget they
-            // can still queue behind speculation for the same worktree.
+            // L3 and L4 have their own artifacts, but on a small CPU budget
+            // they can still queue behind speculation for the same worktree.
             let l2 = ArtifactLane {
                 purpose: LanePurpose::L2CheckClippy,
                 ..lane_id.clone()
@@ -388,7 +460,7 @@ impl Scheduler {
         // A GC pass that took its active-lane snapshot before our admission must
         // finish first. Any later pass will already see our lane in that snapshot.
         drop(self.gc.lock().await);
-        let start = work.tree.scan(self.cargo.as_ref(), &work.touched).await?;
+        let start = work.tree.scan(self.cargo.as_ref(), work.touched()).await?;
         if changed(&work.snapshot, &start)
             || (speculative && (start.git_index_locked || index_locked(&work.tree.root).await))
         {
@@ -399,73 +471,112 @@ impl Scheduler {
         }
 
         let generation = work.tree.changes.generation();
-        let outcome = if let Some(params) = &work.tests {
-            let req = L3RunRequest {
-                job_id: job.id.clone(),
-                root: work.tree.root.clone(),
-                spec: work.spec.clone(),
-                lane,
-                env: work.env.clone(),
-                mode: params.mode.unwrap_or_else(|| {
-                    if params.filter.is_some() {
-                        TestRunMode::Filter
-                    } else if !params.packages.is_empty() {
-                        TestRunMode::Crate
-                    } else {
-                        TestRunMode::Workspace
-                    }
-                }),
-                filter: params.filter.clone(),
-                include_doctests: params.include_doctests,
-                jobs,
-                timeout_ms: params.timeout_ms,
-            };
-            let result = self.cargo.run_l3(req, cancel).await?;
-            self.log(job, result.log);
-            let compact_tests: Vec<TestCaseResult> = result
-                .tests
-                .into_iter()
-                .filter(|case| {
-                    case.status != TestOutcome::Passed || case.binary_id.starts_with("doctest")
-                })
-                .collect();
-            Outcome::Tests(Box::new(TestsRunResponse {
-                revision_id: start.revision_id,
-                check_spec_id: job.key.check_spec_id.clone(),
-                backend: result.backend,
-                complete: result.complete,
-                selection_reason: result.selection_reason,
-                fallback_reason: result.fallback_reason,
-                summary: result.summary,
-                tests: compact_tests,
-                build_error: result.build_error,
-                job_id: Some(job.id.clone()),
-            }))
-        } else {
-            let req = L2RunRequest {
-                job_id: job.id.clone(),
-                spec: work.spec.clone(),
-                lane,
-                env: work.env.clone(),
-                jobs,
-                // A client's wait budget is not a deadline for a shared build.
-                timeout_ms: None,
-            };
-            let result = self.cargo.run_l2(req, cancel).await?;
-            self.log(job, result.log);
-            let mut response = work.response(result.status);
-            response.job_id = Some(job.id.clone());
-            response.diagnostics = result.diagnostics;
-            response.build_error = result.build_error;
-            response.duration_ms = result.duration_ms;
-            Outcome::Check(Arc::new(response))
-        };
-
-        let end = work.tree.scan(self.cargo.as_ref(), &work.touched).await?;
+        let outcome = self.run_backend(job, lane, jobs, cancel).await?;
+        let end = work.tree.scan(self.cargo.as_ref(), work.touched()).await?;
         if changed(&start, &end) || generation != work.tree.changes.generation() {
             return Ok(Outcome::Superseded);
         }
         Ok(outcome)
+    }
+
+    async fn run_backend(
+        &self,
+        job: &Job,
+        lane: ArtifactLane,
+        jobs: usize,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Outcome> {
+        let work = &job.work;
+        let revision_id = work.snapshot.revision_id;
+        Ok(match &work.task {
+            Task::Tests { spec, params } => {
+                let req = L3RunRequest {
+                    job_id: job.id.clone(),
+                    root: work.tree.root.clone(),
+                    spec: spec.clone(),
+                    lane,
+                    env: params.ctx.env.clone(),
+                    mode: params.mode.unwrap_or_else(|| {
+                        if params.filter.is_some() {
+                            TestRunMode::Filter
+                        } else if !params.packages.is_empty() {
+                            TestRunMode::Crate
+                        } else {
+                            TestRunMode::Workspace
+                        }
+                    }),
+                    filter: params.filter.clone(),
+                    include_doctests: params.include_doctests,
+                    jobs,
+                    timeout_ms: params.timeout_ms,
+                    linker: params.linker,
+                    codegen: params.codegen,
+                };
+                let result = self.cargo.run_l3(req, cancel).await?;
+                self.log(job, result.log);
+                let compact_tests: Vec<TestCaseResult> = result
+                    .tests
+                    .into_iter()
+                    .filter(|case| {
+                        case.status != TestOutcome::Passed || case.binary_id.starts_with("doctest")
+                    })
+                    .collect();
+                Outcome::Tests(Box::new(TestsRunResponse {
+                    revision_id,
+                    check_spec_id: job.key.check_spec_id.clone(),
+                    backend: result.backend,
+                    complete: result.complete,
+                    selection_reason: result.selection_reason,
+                    fallback_reason: result.fallback_reason,
+                    summary: result.summary,
+                    tests: compact_tests,
+                    build_error: result.build_error,
+                    job_id: Some(job.id.clone()),
+                }))
+            }
+            Task::Verify { params, .. } => {
+                let req = L4RunRequest {
+                    job_id: job.id.clone(),
+                    root: work.tree.root.clone(),
+                    lane,
+                    env: params.ctx.env.clone(),
+                    params: params.clone(),
+                    jobs,
+                };
+                let result = self.cargo.run_l4(req, cancel).await?;
+                self.log(job, result.log);
+                Outcome::Verify(Box::new(VerifyRunResponse {
+                    revision_id,
+                    kind: result.kind,
+                    tool: result.tool,
+                    status: result.status,
+                    summary: result.summary,
+                    findings: result.findings,
+                    install_hint: result.install_hint,
+                    build_error: result.build_error,
+                    job_id: Some(job.id.clone()),
+                }))
+            }
+            Task::Check { spec, env, .. } => {
+                let req = L2RunRequest {
+                    job_id: job.id.clone(),
+                    spec: spec.clone(),
+                    lane,
+                    env: env.clone(),
+                    jobs,
+                    // A client's wait budget is not a deadline for a shared build.
+                    timeout_ms: None,
+                };
+                let result = self.cargo.run_l2(req, cancel).await?;
+                self.log(job, result.log);
+                let mut response = diagnostics_response(spec, revision_id, result.status);
+                response.job_id = Some(job.id.clone());
+                response.diagnostics = result.diagnostics;
+                response.build_error = result.build_error;
+                response.duration_ms = result.duration_ms;
+                Outcome::Check(Arc::new(response))
+            }
+        })
     }
 
     pub fn baseline(&self, tree: &str, spec: &str, revision: RevisionId) -> Option<Check> {
@@ -512,8 +623,8 @@ impl Scheduler {
         })
     }
 
-    pub async fn status(&self, tree: &str) -> Vec<LaneStatus> {
-        let lanes: Vec<_> = self
+    pub async fn status(&self, tree: &str, toolchain_id: Option<String>) -> Vec<LaneStatus> {
+        let mut lanes: Vec<_> = self
             .state
             .lock()
             .unwrap()
@@ -528,13 +639,29 @@ impl Scheduler {
                 )
             })
             .collect();
+        // A lane can outlive the daemon. Probe the current toolchain without
+        // registering a job or adding an empty lane to the scheduler's table.
+        if let Some(toolchain_id) = toolchain_id {
+            let verify = ArtifactLane {
+                worktree_id: tree.to_owned(),
+                toolchain_id,
+                purpose: LanePurpose::L4Verify,
+            };
+            if !lanes.iter().any(|(id, ..)| *id == verify) {
+                lanes.push((verify, None, false));
+            }
+        }
         let mut result = Vec::new();
         for (id, active_job, pending) in lanes {
+            let disk_mb = self.cargo.lane_disk_mb(&id).await;
+            if id.purpose == LanePurpose::L4Verify && active_job.is_none() && disk_mb == 0 {
+                continue;
+            }
             result.push(LaneStatus {
                 lane: id.dir_name(),
                 active_job,
                 pending,
-                disk_mb: self.cargo.lane_disk_mb(&id).await,
+                disk_mb,
             });
         }
         result.sort_by(|a, b| a.lane.cmp(&b.lane));

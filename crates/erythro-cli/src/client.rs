@@ -138,6 +138,12 @@ pub fn succeeded(req: &RpcRequest, result: &Value) -> bool {
                     || (req.params["min_level"] == "L1" && result["source"] == "L1"))
         }
         "tests.run" => tests_succeeded(result),
+        // No targets means nothing was verified, not a passing run.
+        "verify.run" => {
+            result["status"] == "passed"
+                && result["build_error"].is_null()
+                && result["summary"]["failed"] == 0
+        }
         _ => true,
     }
 }

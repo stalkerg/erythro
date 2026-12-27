@@ -8,6 +8,9 @@ use std::process::Stdio;
 use erythro_protocol::{BackendError, CAPTURED_ENV_KEYS, CrateInfo, TargetInfo, ToolchainIdentity};
 use serde::Deserialize;
 use tokio::process::Command;
+use tokio::sync::watch;
+
+use crate::{lanes::Lease, process::Job};
 
 type Env = BTreeMap<String, String>;
 
@@ -25,6 +28,34 @@ pub(crate) fn command(program: &str, root: &Path, env: &Env) -> Command {
         .stdin(Stdio::null())
         .kill_on_drop(true);
     cmd
+}
+
+/// Cargo gives encoded flags precedence. Append to the effective client flags,
+/// preserving argument boundaries (e.g. a linker path containing whitespace).
+pub(crate) fn append_rustflags(env: &mut Env, extra: &[String]) {
+    if env.contains_key("CARGO_ENCODED_RUSTFLAGS") || extra.iter().any(|s| s.contains(' ')) {
+        let mut flags = env
+            .get("CARGO_ENCODED_RUSTFLAGS")
+            .cloned()
+            .unwrap_or_else(|| {
+                env.get("RUSTFLAGS")
+                    .map(|s| s.split_whitespace().collect::<Vec<_>>().join("\x1f"))
+                    .unwrap_or_default()
+            });
+        for arg in extra {
+            if !flags.is_empty() {
+                flags.push('\x1f');
+            }
+            flags.push_str(arg);
+        }
+        env.insert("CARGO_ENCODED_RUSTFLAGS".into(), flags);
+    } else {
+        let flags = env.entry("RUSTFLAGS".into()).or_default();
+        if !flags.is_empty() {
+            flags.push(' ');
+        }
+        flags.push_str(&extra.join(" "));
+    }
 }
 
 pub(crate) async fn resolve_workspace_root(path: &Path) -> Result<PathBuf, BackendError> {
@@ -176,17 +207,33 @@ struct Dependency {
     path: Option<PathBuf>,
 }
 
-pub(crate) async fn load_metadata(root: &Path, env: &Env) -> Result<Vec<CrateInfo>, BackendError> {
-    let output = command("cargo", root, env)
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .output()
+pub(crate) async fn load_metadata(
+    root: &Path,
+    env: &Env,
+    run: Option<(&mut Job, &Lease)>,
+) -> Result<(Vec<CrateInfo>, BTreeSet<String>), BackendError> {
+    let mut cmd = command("cargo", root, env);
+    cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
+    let mut standalone;
+    let job = if let Some((job, lease)) = run {
+        lease.configure(&mut cmd);
+        job
+    } else {
+        standalone = Job::new(watch::channel(false).1, None);
+        &mut standalone
+    };
+    let mut json = String::new();
+    let log = job
+        .run("metadata", &mut cmd, |line| json.push_str(line), |_| {})
         .await?;
-    if !output.status.success() {
-        return Err(BackendError::Execution(
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ));
+    if log.exit_code != Some(0) {
+        return Err(BackendError::Execution(log.stderr_tail));
     }
-    let mut metadata: Metadata = serde_json::from_slice(&output.stdout)
+    parse_metadata(&json)
+}
+
+fn parse_metadata(json: &str) -> Result<(Vec<CrateInfo>, BTreeSet<String>), BackendError> {
+    let mut metadata: Metadata = serde_json::from_str(json)
         .map_err(|e| BackendError::Execution(format!("invalid cargo metadata: {e}")))?;
     metadata
         .packages
@@ -201,6 +248,14 @@ pub(crate) async fn load_metadata(root: &Path, env: &Env) -> Result<Vec<CrateInf
         .map(|p| (PathBuf::from(&p.manifest_path), p.name.clone()))
         .collect();
     let names: BTreeSet<_> = members.values().collect();
+    // Cargo reports the original name even for a renamed or inherited dependency.
+    // Keep this evidence separately; CrateInfo exposes workspace edges only.
+    let sys_dependents = metadata
+        .packages
+        .iter()
+        .filter(|p| p.dependencies.iter().any(|d| d.name.ends_with("-sys")))
+        .map(|p| p.name.clone())
+        .collect();
     let mut crates: Vec<_> = metadata
         .packages
         .into_iter()
@@ -234,5 +289,23 @@ pub(crate) async fn load_metadata(root: &Path, env: &Env) -> Result<Vec<CrateInf
         })
         .collect();
     crates.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(crates)
+    Ok((crates, sys_dependents))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renamed_registry_sys_dependency_is_ffi_but_not_a_workspace_edge() {
+        let json = r#"{"workspace_members":["a","b"],"packages":[
+            {"id":"a","name":"pure","version":"1","manifest_path":"/a/Cargo.toml",
+             "targets":[],"features":{},"dependencies":[{"name":"system"}]},
+            {"id":"b","name":"bindings","version":"1","manifest_path":"/b/Cargo.toml",
+             "targets":[],"features":{},"dependencies":[{"name":"z-sys","rename":"z"}]}
+        ]}"#;
+        let (crates, sys) = parse_metadata(json).unwrap();
+        assert_eq!(sys, BTreeSet::from(["bindings".into()]));
+        assert!(crates.iter().all(|c| c.dependencies.is_empty()));
+    }
 }

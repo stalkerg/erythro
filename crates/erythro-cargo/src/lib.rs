@@ -4,6 +4,7 @@ mod affected;
 mod fs_sync;
 mod l2;
 mod l3;
+mod l4;
 mod lanes;
 mod process;
 mod resources;
@@ -59,7 +60,7 @@ fn file_stamp(path: impl AsRef<Path>) -> FileStamp {
     Some((meta.len(), mtime))
 }
 
-/// Real Cargo L2/L3 execution backend.
+/// Real Cargo L2/L3/L4 execution backend.
 pub struct RealCargoBackend {
     pub config: CargoBackendConfig,
     toolchain_cache: RwLock<HashMap<WorkspaceCacheKey, (Instant, ToolchainIdentity)>>,
@@ -79,6 +80,7 @@ impl RealCargoBackend {
         &self,
         root: &Path,
         env: &BTreeMap<String, String>,
+        run: Option<(&mut process::Job, &lanes::Lease)>,
     ) -> Result<Arc<affected::WorkspaceGraph>, BackendError> {
         let key = (
             root.to_owned(),
@@ -98,8 +100,8 @@ impl RealCargoBackend {
         }
 
         // No cache lock across the Cargo process or filesystem validation.
-        let crates = toolchain::load_metadata(root, env).await?;
-        let graph = Arc::new(affected::WorkspaceGraph::new(root, crates));
+        let (crates, sys_dependents) = toolchain::load_metadata(root, env, run).await?;
+        let graph = Arc::new(affected::WorkspaceGraph::new(root, crates, sys_dependents));
         if let Ok(mut cache) = self.metadata_cache.write() {
             // Do not retain old lockfiles or an unbounded history of client environments.
             cache.retain(|old, _| old.0 != key.0 || (old.2, old.3) == (key.2, key.3));
@@ -156,7 +158,7 @@ impl CargoBackend for RealCargoBackend {
         env: &BTreeMap<String, String>,
     ) -> Result<Vec<CrateInfo>, BackendError> {
         Ok(self
-            .workspace_graph(&root.canonicalize()?, env)
+            .workspace_graph(&root.canonicalize()?, env, None)
             .await?
             .crates
             .clone())
@@ -201,6 +203,23 @@ impl CargoBackend for RealCargoBackend {
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<L3ExecutionResult, BackendError> {
         l3::run_l3(&self.config, req, cancel_rx).await
+    }
+
+    async fn discover_verifiers(
+        &self,
+        root: &Path,
+        env: &BTreeMap<String, String>,
+        packages: &[String],
+    ) -> Result<VerifyDiscoverResponse, BackendError> {
+        l4::discover(self, root, env, packages, None).await
+    }
+
+    async fn run_l4(
+        &self,
+        req: L4RunRequest,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<L4ExecutionResult, BackendError> {
+        l4::run_l4(self, req, cancel_rx).await
     }
 
     async fn lane_disk_mb(&self, lane: &ArtifactLane) -> u64 {

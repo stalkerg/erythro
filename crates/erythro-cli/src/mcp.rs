@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use anyhow::{Context as _, Result, bail, ensure};
 use erythro_protocol::{
     BuildLogsParams, CheckCommand, DiagnosticsGetParams, RpcRequest, RpcResponse, TestsRunParams,
+    VerifyDiscoverParams, VerifyKind, VerifyRunParams,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -24,7 +25,7 @@ fn tool(name: &str, description: &str, mut properties: Value, required: &[&str])
     })
 }
 
-static TOOLS: LazyLock<[Value; 5]> = LazyLock::new(|| {
+static TOOLS: LazyLock<[Value; 6]> = LazyLock::new(|| {
     let string = json!({"type":"string"});
     let strings = json!({"type":"array","items":string});
     let flag = json!({"type":"boolean"});
@@ -56,7 +57,9 @@ static TOOLS: LazyLock<[Value; 5]> = LazyLock::new(|| {
             json!({
                 "mode":{"type":"string","enum":["filter","crate","workspace","affected"]},
                 "filter":string,"packages":strings,"include_doctests":flag,"features":strings,
-                "all_features":flag,"no_default_features":flag,"touched_paths":strings,"timeout_ms":number
+                "all_features":flag,"no_default_features":flag,"touched_paths":strings,"timeout_ms":number,
+                "linker":{"type":"string","enum":["default","lld","mold","wild"]},
+                "codegen":{"type":"string","enum":["llvm","cranelift"]}
             }),
             &[],
         ),
@@ -74,6 +77,21 @@ static TOOLS: LazyLock<[Value; 5]> = LazyLock::new(|| {
             "Tail the latest or specified job, or cancel a job (omit job_id to cancel all in this worktree).",
             json!({"action":{"type":"string","enum":["logs","cancel"]},"job_id":string,"tail_lines":number}),
             &[],
+        ),
+        tool(
+            "rust_verify",
+            "Discover Miri candidates and existing harnesses by package, or run one L4 kind. For run, target is a test filter (miri/sanitizer), mutation regex (mutants) or harness name (harness).",
+            json!({
+                "action":{"type":"string","enum":["discover","run"]},
+                "kind":{"type":"string","enum":["miri","sanitizer","mutants","harness"],"description":"Required for run only."},
+                "sanitizer":{"type":"string","enum":["address","thread"]},
+                "harness_kind":{"type":"string","enum":["proptest","loom","kani"]},
+                "target":string,"packages":strings,
+                "files":{"type":"array","items":string,"description":"Source files for mutants only."},
+                "cases":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Generated proptest cases (harness only)."},
+                "timeout_ms":number
+            }),
+            &["action"],
         ),
     ]
 });
@@ -140,6 +158,38 @@ fn tool_request(
             p.ctx = ctx;
             request("tests.run", p)
         }
+        "rust_verify" => match fields.remove("action").as_ref().and_then(Value::as_str) {
+            Some("discover") => {
+                ensure!(
+                    fields.keys().all(|k| k == "packages"),
+                    "discover only accepts packages, root and full"
+                );
+                let mut p: VerifyDiscoverParams = serde_json::from_value(args)?;
+                p.ctx = ctx;
+                request("verify.discover", p)
+            }
+            Some("run") => {
+                let has_files = fields.contains_key("files");
+                let mut p: VerifyRunParams = serde_json::from_value(args)?;
+                ensure!(
+                    p.kind == VerifyKind::Sanitizer || p.sanitizer.is_none(),
+                    "sanitizer requires kind sanitizer"
+                );
+                ensure!(
+                    p.kind == VerifyKind::Harness
+                        || (p.harness_kind.is_none() && p.cases.is_none()),
+                    "harness_kind and cases require kind harness"
+                );
+                ensure!(p.cases != Some(0), "cases must be positive");
+                ensure!(
+                    p.kind == VerifyKind::Mutants || !has_files,
+                    "files is only valid for kind mutants"
+                );
+                p.ctx = ctx;
+                request("verify.run", p)
+            }
+            _ => bail!("expected action discover or run"),
+        },
         "rust_context" => serde_json::from_value::<Context>(args)?.request(ctx),
         "rust_logs" => {
             let action = fields.remove("action").unwrap_or_else(|| json!("logs"));
@@ -291,7 +341,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_exactly_the_five_public_tools() {
+    async fn lists_exactly_the_six_public_tools() {
         let reply = handle(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
             .await
             .unwrap();
@@ -305,8 +355,21 @@ mod tests {
                 "rust_check",
                 "rust_test",
                 "rust_context",
-                "rust_logs"
+                "rust_logs",
+                "rust_verify",
             ]
+        );
+        let test = &tools[2]["inputSchema"]["properties"];
+        assert_eq!(
+            test["linker"]["enum"],
+            json!(["default", "lld", "mold", "wild"])
+        );
+        assert_eq!(test["codegen"]["enum"], json!(["llvm", "cranelift"]));
+        let verify = &tools[5]["inputSchema"];
+        assert_eq!(verify["required"], json!(["action"]));
+        assert_eq!(
+            verify["properties"]["action"]["enum"],
+            json!(["discover", "run"])
         );
         for tool in tools {
             assert_eq!(tool["inputSchema"]["properties"]["root"]["type"], "string");
@@ -363,9 +426,18 @@ mod tests {
         assert!(!full);
         assert_eq!(check.params["root"], "/default");
         assert_eq!(check.params["touched_paths"][0], "a.rs");
-        let (test, _) = tool_request("rust_test", json!({"mode":"affected"}), root).unwrap();
+        let (test, _) = tool_request(
+            "rust_test",
+            json!({"mode":"affected","linker":"lld","codegen":"cranelift"}),
+            root,
+        )
+        .unwrap();
         assert_eq!(test.method, "tests.run");
         assert_eq!(test.params["mode"], "affected");
+        assert_eq!(test.params["linker"], "lld");
+        assert_eq!(test.params["codegen"], "cranelift");
+        assert!(tool_request("rust_test", json!({"linker":"sh"}), root).is_err());
+        assert!(tool_request("rust_test", json!({"codegen":"gcc"}), root).is_err());
         assert_eq!(
             tool_request("rust_logs", json!({"action":"cancel"}), root)
                 .unwrap()
@@ -401,6 +473,93 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn verify_routes_discovery_and_only_accepts_matching_run_arguments() {
+        let root = Some(Path::new("/default"));
+        let (req, full) = tool_request(
+            "rust_verify",
+            json!({
+                "action":"discover", "packages":["api"], "root":"/repo", "full":true
+            }),
+            root,
+        )
+        .unwrap();
+        assert!(full);
+        assert_eq!(req.method, "verify.discover");
+        assert_eq!(req.params["packages"], json!(["api"]));
+        assert_eq!(req.params["root"], "/repo");
+        assert!(req.params.get("action").is_none());
+        for mut args in [
+            json!({"kind":"miri"}),
+            json!({"kind":"sanitizer","sanitizer":"address"}),
+            json!({"kind":"mutants","files":["src/lib.rs"]}),
+            json!({"kind":"harness","harness_kind":"loom","cases":20}),
+        ] {
+            args["action"] = json!("run");
+            args["timeout_ms"] = json!(90);
+            args["target"] = json!("lock");
+            args["packages"] = json!(["lib"]);
+            let (req, full) = tool_request("rust_verify", args.clone(), root).unwrap();
+            assert!(!full);
+            assert_eq!(req.method, "verify.run");
+            assert_eq!(req.params["root"], "/default");
+            for (key, val) in args.as_object().unwrap() {
+                if key != "action" {
+                    assert_eq!(&req.params[key], val);
+                }
+            }
+        }
+        for value in [
+            json!({}),
+            json!({"action":"list"}),
+            json!({"action":"run"}),
+            json!({"action":"discover","kind":"miri"}),
+            json!({"action":"discover","packages":"lib"}),
+            json!({"action":"run","kind":"clippy"}),
+            json!({"action":"run","kind":"miri","sanitizer":"address"}),
+            json!({"action":"run","kind":"miri","files":["a.rs"]}),
+            json!({"action":"run","kind":"miri","files":[]}),
+            json!({"action":"run","kind":"mutants","cases":2}),
+            json!({"action":"run","kind":"sanitizer","sanitizer":"memory"}),
+            json!({"action":"run","kind":"sanitizer","harness_kind":"kani"}),
+            json!({"action":"run","kind":"harness","harness_kind":"custom"}),
+            json!({"action":"run","kind":"harness","cases":0}),
+            json!({"action":"run","kind":"harness","timeout_ms":-1}),
+            json!({"action":"run","kind":"harness","env":{}}),
+            json!({"action":"run","kind":"miri","touched_paths":[]}),
+        ] {
+            assert!(
+                tool_request("rust_verify", value.clone(), root).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_results_never_certify_an_unsuccessful_run() {
+        let (req, _) =
+            tool_request("rust_verify", json!({"action":"run","kind":"miri"}), None).unwrap();
+        for status in [
+            "passed",
+            "failed",
+            "build_error",
+            "timed_out",
+            "superseded",
+            "untrusted_workspace",
+            "tool_unavailable",
+            "no_targets",
+        ] {
+            let reply = json!({
+                "revision_id":1,"kind":"miri","tool":"miri","status":status,
+                "summary":{"checked":1,"passed":1,"failed":0,"skipped":0,"duration_ms":50}
+            });
+            for full in [false, true] {
+                let data = tool_result(&req, reply.clone(), full);
+                assert_eq!(data["isError"], status != "passed", "{status}");
+            }
+        }
     }
 
     #[test]

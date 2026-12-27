@@ -1,8 +1,8 @@
 mod output;
 
 use erythro_protocol::{
-    BackendError, BuildErrorInfo, BuildLogRecord, CheckCommand, L3ExecutionResult, L3RunRequest,
-    TestCaseResult, TestOutcome, TestRunMode, TestSummary,
+    BackendError, BuildErrorInfo, BuildLogRecord, CheckCommand, CodegenKind, L3ExecutionResult,
+    L3RunRequest, LinkerKind, TestCaseResult, TestOutcome, TestRunMode, TestSummary,
 };
 use tokio::sync::watch;
 
@@ -11,8 +11,89 @@ use crate::lanes::Lease;
 use crate::process::{
     Job, LOG_LIMIT, Stage, append_tail, build_error, cargo_command, lockfile_error,
 };
-use crate::toolchain::find_program;
+use crate::toolchain::{self, find_program};
 use output::{Libtest, Nextest, binary_id};
+
+async fn accelerators(
+    req: &mut L3RunRequest,
+    job: &mut Job,
+    lease: &mut Lease,
+) -> Result<(), BackendError> {
+    let mut flags = Vec::new();
+    match req.linker.unwrap_or(LinkerKind::Default) {
+        LinkerKind::Default => {}
+        LinkerKind::Lld => flags.extend(["-C".into(), "link-arg=-fuse-ld=lld".into()]),
+        linker => {
+            let (name, hint) = if linker == LinkerKind::Mold {
+                ("mold", "install the mold package and add it to PATH")
+            } else {
+                ("wild", "cargo install --locked wild-linker")
+            };
+            let path = find_program(name, &req.root, &req.env)
+                .or_else(|| find_program(&format!("ld.{name}"), &req.root, &req.env))
+                .ok_or_else(|| {
+                    BackendError::Toolchain(format!("{name} not found on PATH; {hint}"))
+                })?;
+            *lease = lease.isolate(name).await?;
+            if linker == LinkerKind::Mold {
+                flags.extend(["-C".into(), "link-arg=-fuse-ld=mold".into()]);
+            } else {
+                // Clang accepts an absolute path even without an ld.wild symlink.
+                flags.extend([
+                    "-C".into(),
+                    "linker=clang".into(),
+                    "-C".into(),
+                    format!("link-arg=--ld-path={}", path.display()),
+                ]);
+            }
+        }
+    }
+    if req.codegen == Some(CodegenKind::Cranelift) {
+        let missing = || {
+            BackendError::Toolchain(
+                concat!(
+                    "Cranelift requires nightly; rustup toolchain install nightly && ",
+                    "rustup +nightly component add rustc-codegen-cranelift-preview",
+                )
+                .into(),
+            )
+        };
+        if find_program("rustup", &req.root, &req.env).is_none() {
+            return Err(missing());
+        }
+        *lease = lease.isolate("cranelift").await?;
+        // Do not ask a rustup proxy to install a missing nightly implicitly.
+        for args in [
+            &["run", "nightly", "rustc", "-V"][..],
+            &["component", "list", "--installed", "--toolchain", "nightly"],
+        ] {
+            let mut probe = toolchain::command("rustup", &req.root, &req.env);
+            lease.configure(&mut probe);
+            probe.args(args).env("RUSTUP_AUTO_INSTALL", "0");
+            let log = job.run(&req.job_id, &mut probe, |_| {}, |_| {}).await?;
+            if log.exit_code != Some(0)
+                || (args[0] == "component"
+                    && !log
+                        .stdout_tail
+                        .lines()
+                        .any(|line| line.starts_with("rustc-codegen-cranelift")))
+            {
+                return Err(missing());
+            }
+        }
+        flags.push("-Zcodegen-backend=cranelift".into());
+    }
+    if !flags.is_empty() {
+        if !req.spec.compiler_flags.is_empty() {
+            req.env.remove("CARGO_ENCODED_RUSTFLAGS");
+            req.env
+                .insert("RUSTFLAGS".into(), req.spec.compiler_flags.join(" "));
+            req.spec.compiler_flags.clear();
+        }
+        toolchain::append_rustflags(&mut req.env, &flags);
+    }
+    Ok(())
+}
 
 struct Step {
     tests: Vec<TestCaseResult>,
@@ -66,7 +147,14 @@ async fn run_step(
     lease: &Lease,
     stage: Stage,
 ) -> Result<Step, BackendError> {
-    let mut cmd = cargo_command(stage, &req.spec, &req.env, req.jobs, lease);
+    let mut cmd = cargo_command(
+        stage,
+        &req.spec,
+        &req.env,
+        req.jobs,
+        lease,
+        req.codegen == Some(CodegenKind::Cranelift),
+    );
     if stage != Stage::Nextest || req.filter.is_some() || !req.spec.extra_args.is_empty() {
         cmd.arg("--");
     }
@@ -176,7 +264,8 @@ pub(crate) async fn run_l3(
             format!("filter: {filter}")
         }
     };
-    let lease = Lease::acquire(config, &req.lane).await?;
+    let mut lease = Lease::acquire(config, &req.lane).await?;
+    accelerators(&mut req, &mut job, &mut lease).await?;
     let mut fallback_reason = None;
     let mut stage = if req.spec.command == CheckCommand::Doctest {
         Stage::Doctest

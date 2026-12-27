@@ -265,6 +265,10 @@ pub struct TestsRunParams {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub lockfile_mode: Option<LockfileMode>,
+    #[serde(default)]
+    pub linker: Option<LinkerKind>,
+    #[serde(default)]
+    pub codegen: Option<CodegenKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,4 +418,60 @@ pub struct EffectsInspectResponse {
     pub direct_unsafe: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<EffectSource>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VerifyDiscoverParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    #[serde(default)]
+    pub packages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyDiscoverResponse {
+    pub revision_id: RevisionId,
+    pub harnesses: Vec<DiscoveredHarness>,
+    pub miri_candidate_packages: Vec<String>,
+    pub ffi_excluded_packages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyRunParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    pub kind: VerifyKind,
+    #[serde(default)]
+    pub sanitizer: Option<SanitizerKind>,
+    #[serde(default)]
+    pub harness_kind: Option<HarnessKind>,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub packages: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<PathBuf>,
+    #[serde(default)]
+    pub cases: Option<u32>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub touched_paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyRunResponse {
+    pub revision_id: RevisionId,
+    pub kind: VerifyKind,
+    pub tool: String,
+    pub status: VerifyStatus,
+    pub summary: VerifySummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<VerifyFinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_error: Option<BuildErrorInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<JobId>,
 }

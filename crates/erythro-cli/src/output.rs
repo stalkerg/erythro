@@ -20,6 +20,24 @@ pub fn compact(method: &str, result: Value) -> Result<Value> {
             let ok = client::tests_succeeded(&result);
             test_run(serde_json::from_value(result)?, ok)
         }
+        "verify.discover" => {
+            let r: VerifyDiscoverResponse = serde_json::from_value(result)?;
+            let harnesses: Vec<_> = r
+                .harnesses
+                .into_iter()
+                .map(|h| {
+                    json!({
+                        "kind":h.kind, "package":h.package, "name":h.name,
+                        "at":format!("{}:{}", h.file, h.line)
+                    })
+                })
+                .collect();
+            json!({
+                "rev":r.revision_id, "harnesses":harnesses,
+                "miri":r.miri_candidate_packages, "ffi_excluded":r.ffi_excluded_packages
+            })
+        }
+        "verify.run" => verify_run(serde_json::from_value(result)?),
         "context.outline" => {
             let r: ContextOutlineResponse = serde_json::from_value(result)?;
             let items: Vec<_> = r
@@ -338,6 +356,36 @@ fn test_run(r: TestsRunResponse, ok: bool) -> Value {
     sparse(out)
 }
 
+fn verify_run(r: VerifyRunResponse) -> Value {
+    const MAX_FINDINGS: usize = 10;
+    let s = r.summary;
+    let omitted = r.findings.len().saturating_sub(MAX_FINDINGS);
+    let findings: Vec<_> = r
+        .findings
+        .into_iter()
+        .take(MAX_FINDINGS)
+        .map(|f| {
+            sparse(json!({
+                "kind":f.kind, "at":f.location, "msg":excerpt(&f.summary, 240),
+                "counterexample":f.counterexample.map(|input| excerpt(&input, 350)),
+                "seed":f.seed
+            }))
+        })
+        .collect();
+    let mut out = json!({
+        "rev":r.revision_id, "kind":r.kind, "tool":r.tool, "status":r.status,
+        "checked":s.checked, "passed":s.passed, "failed":s.failed, "ms":s.duration_ms,
+        "skipped":(s.skipped > 0).then_some(s.skipped), "findings":findings,
+        "omitted_findings":(omitted > 0).then_some(omitted), "install_hint":r.install_hint
+    });
+    if let Some(error) = r.build_error {
+        build_error(&mut out, error, r.job_id);
+    } else if r.status != VerifyStatus::Passed {
+        out["job"] = json!(r.job_id);
+    }
+    sparse(out)
+}
+
 pub fn pretty(method: &str, result: Value) -> Result<String> {
     let mut text = String::new();
     match method {
@@ -449,6 +497,62 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
             }
             if let Some(error) = r.build_error {
                 writeln!(text, "{}", error.message)?;
+            }
+        }
+        "verify.discover" => {
+            let r: VerifyDiscoverResponse = serde_json::from_value(result)?;
+            writeln!(text, "{} harnesses @ {}", r.harnesses.len(), r.revision_id)?;
+            for h in r.harnesses {
+                writeln!(
+                    text,
+                    "{}:{}: {:?} {} ({})",
+                    h.file, h.line, h.kind, h.name, h.package
+                )?;
+            }
+            writeln!(
+                text,
+                "Miri candidates: {}",
+                r.miri_candidate_packages.join(", ")
+            )?;
+            writeln!(
+                text,
+                "Excluded for FFI: {}",
+                r.ffi_excluded_packages.join(", ")
+            )?;
+        }
+        "verify.run" => {
+            let r: VerifyRunResponse = serde_json::from_value(result)?;
+            let s = r.summary;
+            let tool = if r.tool.is_empty() {
+                format!("{:?}", r.kind)
+            } else {
+                r.tool
+            };
+            writeln!(
+                text,
+                "{tool} @ {}: {:?} ({} checked, {} passed, {} failed, {} skipped, {} ms)",
+                r.revision_id, r.status, s.checked, s.passed, s.failed, s.skipped, s.duration_ms
+            )?;
+            for f in r.findings {
+                if let Some(at) = f.location {
+                    write!(text, "{at}: ")?;
+                }
+                writeln!(text, "{}: {}", f.kind, f.summary)?;
+                if let Some(input) = f.counterexample {
+                    writeln!(text, "  Counterexample: {input}")?;
+                }
+                if let Some(seed) = f.seed {
+                    writeln!(text, "  Seed: {seed}")?;
+                }
+            }
+            if let Some(error) = &r.build_error {
+                writeln!(text, "{}", build_summary(error))?;
+            }
+            if let Some(hint) = r.install_hint {
+                writeln!(text, "Install: {hint}")?;
+            }
+            if let Some(job) = r.job_id.or_else(|| r.build_error.and_then(|e| e.job_id)) {
+                writeln!(text, "erythro logs --job-id {job}")?;
             }
         }
         "build.logs" => {

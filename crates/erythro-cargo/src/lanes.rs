@@ -68,6 +68,25 @@ impl Lease {
         cmd.env("CARGO_TARGET_DIR", &self.dir)
             .env("CARGO_BUILD_BUILD_DIR", &self.dir);
     }
+
+    /// Keep the parent lease while isolating incompatible tool artifacts.
+    pub(crate) async fn isolate(&self, name: &str) -> Result<Self, BackendError> {
+        let path = self.dir.join(name);
+        tokio::fs::create_dir_all(&path).await?;
+        if !tokio::fs::symlink_metadata(&path).await?.is_dir() {
+            return Err(BackendError::Execution(
+                "invalid artifact subdirectory".into(),
+            ));
+        }
+        Ok(Self {
+            dir: path,
+            file: self.file.try_clone()?,
+        })
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
 }
 
 impl Drop for Lease {

@@ -176,7 +176,7 @@ pub(crate) async fn run_l2(
     };
     let mut job = Job::new(cancel, req.timeout_ms);
     let lease = Lease::acquire(config, &req.lane).await?;
-    let mut cmd = cargo_command(stage, &req.spec, &req.env, req.jobs, &lease);
+    let mut cmd = cargo_command(stage, &req.spec, &req.env, req.jobs, &lease, false);
     if !req.spec.extra_args.is_empty() {
         cmd.arg("--").args(&req.spec.extra_args);
     }

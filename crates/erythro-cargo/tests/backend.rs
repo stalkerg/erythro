@@ -132,6 +132,8 @@ impl Sandbox {
             env: self.env.clone(),
             jobs: 2,
             timeout_ms: Some(60_000),
+            linker: None,
+            codegen: None,
         }
     }
 
@@ -723,3 +725,6 @@ async fn l3_deadline_is_enforced_even_without_cancel_sender() -> Result<()> {
     assert!(matches!(result, Err(BackendError::TimedOut(50))));
     Ok(())
 }
+
+#[path = "backend/verification.rs"]
+mod verification;
