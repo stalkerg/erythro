@@ -1,9 +1,11 @@
 [package]
 name = "erythro-lsp"
+description = "Private rust-analyzer worker management, navigation, enrichment, and effect footprint for erythro"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true

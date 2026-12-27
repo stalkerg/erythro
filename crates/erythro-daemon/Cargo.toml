@@ -1,9 +1,11 @@
 [package]
 name = "erythro-daemon"
+description = "Persistent per-user workspace coordinator, file watcher, and speculative check scheduler for erythro"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true

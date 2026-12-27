@@ -1,9 +1,11 @@
 [package]
 name = "erythro-protocol"
+description = "Shared JSON-RPC protocol types and backend traits for erythro"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true

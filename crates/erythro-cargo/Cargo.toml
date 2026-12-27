@@ -1,9 +1,11 @@
 [package]
 name = "erythro-cargo"
+description = "Cargo L2/L3/L4 execution, artifact lane isolation, and affected-crate pruning for erythro"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true

@@ -72,7 +72,7 @@ rustup component add rust-analyzer clippy
 erythro doctor --pretty
 ```
 
-Recommended test runner: `cargo install --locked cargo-nextest`.
+Prebuilt Linux binaries (`x86_64` and `aarch64`) are also available on [GitHub Releases](https://github.com/stalkerg/erythro/releases). Recommended test runner: `cargo install --locked cargo-nextest`.
 
 Inside any Rust workspace, grant trust once and run your first check (the daemon starts automatically on demand and never builds untrusted repos):
 
