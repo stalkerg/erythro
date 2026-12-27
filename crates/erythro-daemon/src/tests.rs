@@ -2065,6 +2065,9 @@ async fn rename_previews_then_atomically_replaces_and_tracks_all_edited_files() 
     assert!(fixture.mock.scans.lock().unwrap().is_empty());
 
     c.trust().await;
+    // Establish a baseline snapshot and retire any pre-trust writes that macOS
+    // FSEvents may replay when the watcher starts.
+    c.call("tests.run", json!({"mode":"workspace"})).await;
     let mut expected = json!({
         "revision_id":1, "old_name":"old", "new_name":"renamed",
         "applied":false, "files_changed":2, "edits":edits

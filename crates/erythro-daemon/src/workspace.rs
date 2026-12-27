@@ -91,12 +91,6 @@ impl Workspace {
         let watcher_dirty = self.changes.drain();
         let mut dirty = watcher_dirty.clone();
         dirty.extend(touched.iter().cloned());
-        // Invalidate under the scan lock so no later docs pull can overtake
-        // the notification. Query inputs and job revalidation are not edits.
-        let changed_paths = docs_paths(&self.root, &dirty);
-        if !changed_paths.is_empty() {
-            self.docs.invalidate_paths(&self.root, &changed_paths).await;
-        }
         dirty.extend(inputs.iter().cloned());
         let paths: Vec<_> = files.observed.union(&dirty).cloned().collect();
         let previous = files.snapshot.as_ref();
@@ -110,11 +104,20 @@ impl Workspace {
             )
             .await?;
         let content_changed = prev_digest.as_deref() != Some(snapshot.content_digest.as_str());
-        if content_changed
-            && prev_digest.is_some()
-            && watcher_dirty.is_empty()
-            && touched.is_empty()
-        {
+        let observed_edit = prev_digest.is_some() && content_changed;
+        // Invalidate under the scan lock so no later docs pull can overtake
+        // the notification. Query inputs and job revalidation are not edits,
+        // and macOS FSEvents replays of pre-watch writes must not invalidate
+        // docs when no prior snapshot changed.
+        let mut docs_dirty = BTreeSet::new();
+        if observed_edit {
+            docs_dirty.extend(watcher_dirty.iter().cloned());
+        }
+        docs_dirty.extend(touched.iter().cloned());
+        let changed_paths = docs_paths(&self.root, &docs_dirty);
+        if !changed_paths.is_empty() {
+            self.docs.invalidate_paths(&self.root, &changed_paths).await;
+        } else if observed_edit && watcher_dirty.is_empty() && touched.is_empty() {
             // A pull may beat the watcher, or events may have been lost. An
             // empty path list requests revalidation of the workspace index.
             self.docs.invalidate_paths(&self.root, &[]).await;
