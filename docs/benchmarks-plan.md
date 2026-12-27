@@ -1,124 +1,123 @@
-# План бенчмарков и тестов AI-workflow (`erythro`)
+# Benchmark and AI-Workflow Test Plan (`erythro`)
 
-Этот документ задаёт:
-1. **Программу Шага 0** — технические замеры на реальных Rust-проектах с жёсткими критериями отказа от гипотез.
-2. **Набор тестов типичных AI-workflow (`WF-1`…`WF-6`)** — воспроизводимый способ проверять на каждом этапе (P0 → P1 → P2), что `erythro` действительно ускоряет разработку с ИИ-агентом, экономит токены и не даёт ложнозелёных проверок.
+This document defines:
+1. **Step 0 Program** — technical measurements on real Rust projects with strict hypothesis falsification criteria.
+2. **AI-Workflow Test Suite (`WF-1`…`WF-6`)** — a reproducible way to verify at every milestone (P0 → P1 → P2) that `erythro` genuinely accelerates AI-assisted Rust development, reduces context tokens, and produces zero false greens.
 
 ---
 
-## Часть 1. Шаг 0: технические бенчмарки и критерии отказа
+## Part 1. Step 0: Technical Benchmarks and Falsification Criteria
 
-### Корпус тестовых репозиториев
-Замеры проводятся минимум на 3 реальных Rust-проектах разного профиля:
-1. **Малый однокрейтовый проект** (быстрая итерация, базовая линия накладных расходов демона).
-2. **Средний/крупный multi-crate workspace** (базовые + листовые крейты, десятки integration tests, разные features).
-3. **Проект с proc-макросами и `build.rs`** (например, `serde`/`tokio`/`sqlx`/генерация кода — проверка реальной инвалидации и bootstrap `rust-analyzer`).
+### Target Repository Corpus
+Benchmarks target at least 3 Rust repositories of distinct profiles:
+1. **Small crate / minimal workspace** (fast iteration, baseline daemon overhead).
+2. **Medium/large multi-crate workspace** (base + leaf crates, multiple integration targets, features).
+3. **Project with proc-macros and `build.rs`** (realistic invalidation and `rust-analyzer` bootstrap).
 
-Все временные артефакты и отдельные `target`-директории бенчмарков размещаются на дисковой ФС (не в tmpfs `/tmp`).
+All temporary build artifacts and isolated target directories are placed on a disk-backed filesystem (never tmpfs `/tmp`).
 
-### Эксперимент A. Реальная стоимость `edit → result` и критический путь
-- **Матрица команд:** `cargo check -p`, `cargo check --workspace`, `cargo check --workspace --all-targets`, соответствующие `cargo clippy`, `cargo test`, `cargo nextest`, переходы `check → clippy → check` при общем и раздельном `ArtifactLane`.
-- **Матрица правок:**
-  - тело приватной функции в листовом крейте;
-  - публичная сигнатура / поле структуры в базовом крейте (с потребителями);
-  - blanket `impl` / generic-функция;
-  - proc-macro / `build.rs` / входной файл `rerun-if-changed` / fixture;
-  - `Cargo.toml` (feature) и `Cargo.lock`.
-- **Режимы:** cold build, warm no-op, warm incremental после реальной правки.
-- **Разбивка критического пути:** discovery, компиляция frontend/codegen, линковка, запуск тестовых процессов, время до первой ошибки и до окончательного вердикта.
-  - Измерять критический путь через linker wrapper или nightly `-Zsection-timings`.
-  - **Важно:** основные замеры блокировок Cargo проводить **без `--timings`** (он меняет режим lock-файлов).
-- **Сравнение тулчейнов L3:** LLVM + LLD (baseline Rust 1.90+), LLVM + `mold`, LLVM + `wild`, nightly + `rustc_codegen_cranelift` (включая проверку совместимости со `stable`-проектами, `#[should_panic]`, SIMD).
+### Experiment A. Real `edit -> result` Cost and Critical Path
+- **Command matrix:** `cargo check -p`, `cargo check --workspace`, `cargo check --workspace --all-targets`, corresponding `cargo clippy`, `cargo test`, `cargo nextest`, and `check -> clippy -> check` transitions across shared vs separate `ArtifactLane` layouts.
+- **Edit matrix:**
+  - private function body in a leaf crate;
+  - public signature / struct field in a base crate (with reverse dependencies);
+  - blanket `impl` / generic function;
+  - proc-macro / `build.rs` / `rerun-if-changed` input / fixture;
+  - `Cargo.toml` feature edit and `Cargo.lock` edit.
+- **States:** cold build, warm no-op, warm incremental after a real edit.
+- **Critical-path breakdown:** discovery, non-link compile (frontend/codegen), link time (sum and interval union via linker wrapper or nightly `-Zsection-timings`), test process execution, time to first error, and time to final verdict.
+  - **Important:** run primary Cargo lock measurements **without `--timings`** (it alters Cargo's locking behavior).
+- **L3 toolchain comparison:** LLVM + `rust-lld` (Rust 1.90+ Linux x86_64 default), GNU `ld` (`bfd`), plus `mold`, `wild`, and nightly `rustc_codegen_cranelift` where installed (including compatibility checks against `stable` projects, `#[should_panic]`, and SIMD).
 
-### Эксперимент B. Стоимость и окупаемость per-test coverage (L3)
-- Сравнить собственный сборщик на `nextest` + `LLVM_PROFILE_FILE` (с немедленным удалением `.profraw`) и существующий прототип **`cargo-affected`** (`max-sixty/cargo-affected`).
-- Замерить: холодное построение карты, обновление после правки, CPU/wall time постобработки (`llvm-profdata`/`llvm-cov`), количество и суммарный размер `profraw`, пиковый диск, размер постоянного индекса и частоту устаревания.
-- Оценить долю времени *исполнения* чистых unit-тестов относительно компиляции и линковки.
-- Посчитать точку окупаемости:
+### Experiment B. Per-Test LLVM Coverage Cost and Break-Even (L3)
+- Compare an isolated per-test `nextest`/libtest collector using `LLVM_PROFILE_FILE` (deleting `.profraw` immediately after merging) against `cargo-affected` (`max-sixty/cargo-affected`) when installed.
+- Measure: cold map build time, incremental update cost after an edit, post-processing CPU/wall time (`llvm-profdata`/`llvm-cov`), total and peak `.profraw` bytes, final SQLite index size, and map staleness frequency.
+- Measure pure unit-test execution share relative to L3 compilation and linking.
+- Compute break-even iterations:
   ```text
-  N_break_even = стоимость построения карты / средняя чистая экономия на одной итерации
+  N_break_even = map_build_cost / avg_net_iteration_savings
   ```
-  (с учётом стоимости перестроения/обновления карты).
+  (including incremental map update cost).
 
-### Эксперимент C. Корректность селектора тестов и L2 (на мутациях и регрессиях)
-Обычные зелёные коммиты не доказывают корректность. Прогоняем набор **исторических правок и намеренно внесённых мутаций** с известными падающими проверками/тестами и сравниваем с полным эталонным прогоном без кеша:
-- пропущенные реально падающие тесты (false negatives);
-- ложные «зелёные» на гонке ревизий, `cfg(test)`, `cfg(clippy)`, унификации `dev-dependencies`, смене features/toolchain, падении `build.rs`;
-- расхождения результатов LLVM vs Cranelift и `cargo test` vs `nextest` (включая `OnceLock` и doctests);
-- долю выбранных бинарников/тестов и частоту расширения до полного прогона.
+### Experiment C. Correctness of L2 and Test Selection (Mutations and Regressions)
+Green commits alone do not prove correctness. Run historical changes and controlled mutations with known failing checks/tests and compare against a full uncached baseline:
+- missed genuinely failing tests (false negatives);
+- false greens on revision races, `cfg(test)`, `cfg(clippy)`, `dev-dependencies` feature unification, feature/toolchain changes, `build.rs` failures, and shared vs isolated worktree target dirs;
+- behavior differences between LLVM vs Cranelift and `cargo test` vs `nextest` (including `OnceLock` and doctests);
+- selected binary/test ratio and fallback-to-full frequency.
 
-### Эксперимент D. A/B слоя L1 и работа демона под нагрузкой
-- **L1 A/B:** приватный `rust-analyzer` (LSP) против отдельного embedded `ra_ap_*` worker на одной версии RA и одинаковых конфигурациях (cold start, готовность после `BuildData`, warm edit, RAM/PSS, стоимость сборки worker'а).
-- **Конкуренция:** серия из 20 быстрых правок подряд, правка посередине длинной компиляции, одновременный L2 + L3, два параллельных git worktree (в т.ч. с разными toolchain), соседство с IDE и ручным `cargo`.
-- **Метрики:** p50/p95 времени от `diagnostics.get` до достоверного результата, суммарный PSS дерева процессов, пиковый и установившийся диск, доля CPU, потраченная на отменённые ревизии.
+### Experiment D. Layer L1 A/B and Multi-Worktree Contention
+- **L1 A/B:** private `rust-analyzer` LSP vs a separate embedded `ra_ap_*` worker at matching RA version and config (cold start, `BuildData` ready time, warm edit latency, navigation queries, tree PSS, and worker build cost).
+- **Contention:** 20 rapid sequential edits, mid-build edit cancellation via process group (`killpg`), concurrent L2 + L3, two parallel git worktrees (including distinct toolchains), coexistence with IDE and manual `cargo`.
+- **Metrics:** p50/p95 `diagnostics.get` latency, lock wait, full process-tree PSS, peak/steady disk usage, and CPU wasted on cancelled revisions.
 
-### Критерии отказа от гипотез (Go / No-Go)
+### Hypothesis Falsification Criteria (Go / No-Go)
 
-| Гипотеза | Критерий отказа / корректировки |
+| Hypothesis | Rejection / Adjustment Criterion |
 |---|---|
-| **L2 корректность (допуск к P0)** | **Ноль** ложнозелёных результатов на матрице Эксперимента C. Пока есть хоть один — оптимизации откладываются. |
-| **L3 бюджет 0.5–5 с** | Если один только warm build + discovery превышает 5 с, per-test selection не решает бюджет для этого сценария — приоритет у раннего отбора Cargo targets. |
-| **Per-test coverage в P1** | Если `N_break_even` превышает типичную серию итераций (или пиковый диск/время обновления мешают локальной работе) — вынести collector в фон/CI или убрать из P1. |
-| **Cranelift в L3** | Если нет заметного выигрыша end-to-end или есть расхождения с эталонным toolchain — не включать по умолчанию. |
-| **Кеш результатов чистых тестов** | Если исполнение чистых unit-тестов занимает <5–10% времени L3 или есть воспроизводимый ложный cache hit — не включать в P1. |
-| **Встроенный `ra_ap_*` worker** | Оставлять приватный LSP, если embedded worker не даёт критического выигрыша, оправдывающего цену обновлений `0.0.x`. |
+| **L2 correctness (P0 entry gate)** | **Zero** false-green results across the Experiment C matrix. Any reproducible false green blocks optimization work. |
+| **L3 0.5–5 s budget** | If warm build + discovery alone exceeds 5 s, per-test filtering cannot hit the budget on its own — prioritize Stage-1 Cargo target pruning. |
+| **Per-test coverage in P1** | If `N_break_even` exceeds a typical edit session (or disk/update cost hurts the local loop), move collection to background/CI or drop from P1. |
+| **Cranelift in L3** | Do not enable by default if end-to-end speedup is marginal or test results diverge from the native toolchain. |
+| **Pure unit-test result cache** | Exclude from P1 if pure unit-test execution is <5–10% of L3 time or any false cache hit is reproducible. |
+| **Embedded `ra_ap_*` worker** | Keep private LSP unless an embedded worker delivers critical gains justifying `0.0.x` upgrade churn. |
 
 ---
 
-## Часть 2. Тесты типичных AI-workflow
+## Part 2. Typical AI-Workflow Benchmarks
 
-Чтобы проверять реальную пользу `erythro` (а не синтетическую скорость одной команды), вводим **два уровня прогона** поверх одного и того же набора из 6 сценариев.
+To verify real-world value for coding agents (not just single-command micro-speedups), we use **two evaluation modes** over the same 6 workflows.
 
-### Два режима тестирования AI-workflow
+### Two Evaluation Modes
 
-#### Режим 1: Deterministic Replay Harness (быстрый, воспроизводимый, для CI и каждой фичи)
-Скриптованное воспроизведение типичных цепочек действий ИИ-агента **с моделированием времени размышления LLM** между шагами (например, паузы `1.5 с`, `4 с`, `8 с` между записью файла и запросом `diagnostics.get` / `tests.run`).
+#### Mode 1: Deterministic Replay Harness (Fast, Reproducible, CI-Friendly)
+Scripted replay of realistic AI-agent tool chains **with simulated LLM think-time pauses** between steps (e.g. `1.5 s`, `4.0 s`, `8.0 s` between a file edit and `diagnostics.get` / `tests.run`).
 
-Моделирование пауз LLM принципиально важно: главный выигрыш спекулятивного L2 проявляется именно тогда, когда демон успевает отработать, пока модель генерирует следующий шаг.
+Modeling LLM think time is essential: speculative background execution delivers its primary latency win when the daemon finishes work while the model generates its next turn.
 
-**Что сравниваем:** `Baseline` (прямые вызовы `cargo check` / `clippy` / `test` + `rg` + чтение файлов) против `erythro` (демон + MCP/CLI).
+**Comparison:** `Baseline` (raw `cargo check` / `clippy` / `test` + `rg` + file reads) vs `erythro` (daemon + MCP/CLI).
 
-**Метрики Replay Harness:**
-- `agent_wait_ms` (p50, p95, сумма за сценарий) — время, которое агент реально *ждёт* ответов инструментов;
-- `total_wall_ms` — полное время сценария от первой правки до финального зелёного вердикта;
-- `payload_bytes` и `estimated_tokens` — объём текста, попадающего в контекст агента;
-- `false_green_count` — число ложнозелёных ответов (строго `0`);
-- `missed_regression_count` — число пропущенных намеренных поломок;
+**Replay Harness Metrics:**
+- `agent_wait_ms` (p50, p95, total per workflow) — time the agent is actually blocked waiting for tools;
+- `total_wall_ms` — end-to-end workflow time from first edit to final green verdict;
+- `payload_bytes` and `estimated_tokens` — output volume entering the agent context;
+- `false_green_count` — must be strictly `0`;
+- `missed_regression_count` — missed intentional regressions;
 - `peak_pss_mb`, `disk_delta_mb`, `cancelled_cpu_ratio`.
 
-#### Режим 2: Live Agent A/B Eval (на ключевых вехах P0 / P1 / P2)
-Прогон фиксированного набора из 6–10 самодостаточных задач на Rust одной и той же моделью и агентным раннером в двух конфигурациях:
-- **Control:** стандартные инструменты агента (`bash` с `cargo`, `rg`, чтение/правка файлов).
-- **Treatment:** те же файловые инструменты + `erythro` MCP/CLI + agent skill.
+#### Mode 2: Live Agent A/B Eval (Milestone Validation at P0 / P1 / P2)
+Run a fixed corpus of 6–10 self-contained Rust tasks using the same coding agent, model, and prompt under two setups:
+- **Control:** standard agent tools (`bash` with `cargo`, `rg`, file read/edit).
+- **Treatment:** same file tools + `erythro` MCP/CLI + agent skill.
 
-**Метрики Live A/B:**
-- процент успешно решённых задач (`pass@1`, все эталонные тесты зелёные);
-- полное wall-clock время решения задачи;
-- количество ходов LLM (`turns`) и вызовов инструментов (`tool_calls`);
-- суммарный расход input/output токенов;
-- **частота отката к bash `cargo`** (`fallback_rate`) — показывает, действительно ли агенту удобно работать через `erythro` и работает ли skill.
+**Live A/B Metrics:**
+- task completion rate (`pass@1`, all authoritative tests green);
+- total wall-clock time to solution;
+- LLM turn count (`turns`) and tool call count (`tool_calls`);
+- total input/output token consumption;
+- **bash `cargo` fallback rate (`fallback_rate`)** — measures real agent adoption and skill clarity.
 
 ---
 
-### Шесть эталонных сценариев (`WF-1` … `WF-6`)
+### Six Reference Workflows (`WF-1` … `WF-6`)
 
-| ID | Типичный AI-workflow | Последовательность шагов агента | Что именно проверяет у `erythro` |
+| ID | Typical AI Workflow | Agent Action Sequence | What It Tests in `erythro` |
 |---|---|---|---|
-| **WF-1** | **Локальный багфикс в листовом крейте** | Прочитать функцию → поправить тело → проверить компиляцию → запустить 1–3 целевых теста → доправить → пройти тесты. | Выигрыш спекулятивного L2 на паузах LLM, `fs-sync barrier` (нет гонки после `edit_file`), компактность `tests.run --filter`. |
-| **WF-2** | **Межкрейтовый рефакторинг сигнатуры/трейта** | Найти все вызовы и реализации трейта → последовательно отредактировать 4–8 файлов → проверить workspace → дочинить каскадные ошибки → прогнать тесты затронутых крейтов. | `context.references` / `implementations` против `rg`, coalesce-debounce без шторма сборок, `diff_from_revision` + `limit` (без потопа из 200 ошибок), проверка потребителей (`L2-workspace`), 2-этапный отбор L3 (P1). |
-| **WF-3** | **Отладка borrow checker и async `!Send`** | Написать код с `E0382`/`E0502`/`E0597` или `!Send` через `.await` → посмотреть диагностику и определения типов/методов → исправить за минимальное число итераций. | Экономия токенов на `rustc --message-format=json`, в P1 — сокращение числа LLM-ходов за счёт L1-обогащения (поля структур, сигнатуры методов, точки `.await`). |
-| **WF-4** | **Фича с внешними зависимостями и proc-макросами** | Подобрать корректные методы/трейты крейта из `Cargo.lock` (`tokio`/`axum`/`serde`/`sqlx`) → исправить ошибку в `#[derive]` / макросе → проверить сборку. | `context.search_api` (по `Cargo.lock`), `context.trait_impls`, `context.expand_macro` — снижение числа циклов на галлюцинациях API и непрозрачных макросах. |
-| **WF-5** | **Итеративный TDD и ловля регрессий** | Написать тест (красный) → реализовать фичу (зелёный) → внести контролируемую регрессию в соседнюю ветку/импл → убедиться, что проверка её поймала + проверить doctests. | Отсутствие ложнозелёных и пропущенных регрессий в `L3-fast` vs `L3-full`, поддержка `--doc`, в P2 — `cargo-mutants` для оценки качества тестов. |
-| **WF-6** | **Сложное окружение и параллельные worktree** | Два агента одновременно правят два worktree (разные фичи/тулчейны, проект с `direnv`/`env`, намеренная поломка `build.rs` и ловушка `#[cfg(clippy)]` / `dev-dependencies`). | Изоляция worktree, проброс `env`, `build.logs`, `--locked` (не трогает `Cargo.lock`), отсутствие ложной дедупликации `check`/`clippy`, глобальный CPU-бюджет и PSS/диск. |
+| **WF-1** | **Local bugfix in a leaf crate** | Read function → edit body → check compilation → run 1–3 targeted tests → fix → pass. | Speculative L2 hiding latency behind LLM pauses, `fs-sync barrier` (no race after `edit_file`), compact `tests.run --filter`. |
+| **WF-2** | **Cross-crate signature/trait refactor** | Find references & impls → edit 4–8 files sequentially → check workspace → fix cascading errors → run affected crate tests. | `context.references` / `implementations` vs `rg`, coalesce debounce without build storms, `diff_from_revision` + `limit`, consumer checking (`L2-workspace`), Stage-1 L3 pruning (P1). |
+| **WF-3** | **Borrow-checker & async `!Send` debugging** | Introduce `E0382`/`E0502`/`E0597` or `!Send` across `.await` → inspect diagnostics and type/method definitions → fix in minimal turns. | Token savings from `rustc --message-format=json`; in P1, fewer turns via L1 enrichment (struct fields, conflicting method signatures, `.await` points). |
+| **WF-4** | **Feature using external deps & proc-macros** | Discover exact methods/traits from `Cargo.lock` deps (`tokio`/`axum`/`serde`/`sqlx`) → debug `#[derive]` / macro error → verify build. | `context.search_api` (exact `Cargo.lock` deps), `context.trait_impls`, `context.expand_macro` — cutting API hallucination cycles. |
+| **WF-5** | **Iterative TDD & regression guard** | Write failing test → implement feature (green) → introduce controlled regression in sibling code/impl → verify detection + doctests. | Zero false greens and zero missed regressions across `L3-fast` vs `L3-full`, `--doc` handling, and P2 `cargo-mutants` test quality checks. |
+| **WF-6** | **Hostile env & parallel worktrees** | Two agents concurrently edit two worktrees (different features/toolchains, `direnv`/`env`, intentional `build.rs` failure, `#[cfg(clippy)]` / `dev-dependencies` traps). | Worktree isolation, client `env` propagation, `build.logs`, `--locked` (`Cargo.lock` untouched), no unsound `check`/`clippy` dedup, global CPU/PSS/disk budgets. |
 
 ---
 
-### Целевые пороги успеха `erythro`
+### Target Success Thresholds
 
-Изменение в `erythro` считается реально ускоряющим агентскую разработку, если на корпусе `WF-1`…`WF-6` выполняются все условия:
+An `erythro` milestone is considered a genuine win for AI-assisted Rust development when all conditions hold across `WF-1`…`WF-6`:
 
-1. **Корректность (жёсткий гейт):** `false_green_count == 0`, `pass@1` в Live A/B не ниже Control, `Cargo.lock` не мутируется фоновыми проверками.
-2. **Время ожидания инструментов (`agent_wait_ms`):** ускорение **≥ 2×** на тёплых итеративных правках (WF-1, WF-2, WF-5) в Replay Harness с реалистичными паузами LLM.
-3. **Контекстная экономия:** снижение объёма диагностического и навигационного вывода (байты/токены) **≥ 2–3×** по сравнению с сырым `cargo` + `rg`.
-4. **Живой эффект в A/B (на вехах P0/P1):** сокращение общего времени задачи и/или числа ходов LLM при частоте отката агента в bash `cargo` **< 15%** на покрытых операциях.
-5. **Накладные расходы:** суммарный PSS дерева процессов и объём артефактов на диске остаются в заданных квотах без деградации при 2+ параллельных worktree.
+1. **Correctness (hard gate):** `false_green_count == 0`, Live A/B `pass@1` at least matches Control, and `Cargo.lock` is never mutated by background checks.
+2. **Agent tool wait (`agent_wait_ms`):** **>= 2x speedup** on warm iterative edits (`WF-1`, `WF-2`, `WF-5`) on realistic medium/large workspaces in the Replay Harness with LLM think-time pauses.
+3. **Context efficiency:** **>= 2–3x reduction** in diagnostic and navigation payload volume (bytes/tokens) vs raw `cargo` + `rg`.
+4. **Live A/B impact (P0/P1 milestones):** lower end-to-end task time and/or fewer LLM turns, with bash `cargo` fallback rate **< 15%** on covered operations.
+5. **Resource discipline:** total process-tree PSS and disk footprint stay within configured quotas across 2+ concurrent worktrees.

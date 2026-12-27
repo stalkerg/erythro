@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/macros",
+    "crates/build-gen",
+    "crates/leaf-a",
+    "crates/leaf-b",
+]
+
+[workspace.dependencies]
+bench-core = { package = "core", path = "crates/core" }
+macros = { path = "crates/macros" }
+build-gen = { path = "crates/build-gen" }

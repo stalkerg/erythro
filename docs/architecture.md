@@ -1,50 +1,50 @@
-# Архитектура `erythro`
+# `erythro` Architecture
 
-## 1. Цель и позиционирование
+## 1. Vision and Positioning
 
-`erythro` — постоянный фоновый демон-оркестратор и слой семантического контекста для ИИ-агентов, работающих с Rust-проектами.
+`erythro` is a persistent background orchestrator daemon and semantic context layer for AI coding agents working on Rust projects.
 
-Проект вдохновлён агентскими свойствами языка **Blood** (`anomalyco/blood`), но переносит их в **обычный Rust** на уровне тулинга, протокола и статического анализа — без нового диалекта языка и без собственного форка `rustc`:
+The project is inspired by the agent-oriented properties of the **Blood** language (`anomalyco/blood`), bringing those benefits to **standard Rust** through tooling, protocol design, and static analysis — without inventing a new dialect or maintaining a custom `rustc` fork:
 
-1. **Минимальное время ожидания агента** — спекулятивный запуск проверок в фоне, пока LLM генерирует следующий шаг, плюс быстрый L1 для семантической навигации и ранней обратной связи.
-2. **Достоверность важнее скорости** — строгая модель `CheckSpec` и optimistic validation вместо ненадёжных сокращений. Ни одного ложного «зелёного» ответа.
-3. **Замкнутый агентский цикл с первого релиза** — проверка кода (`check`/`clippy`), запуск тестов (`tests.run`), семантическая навигация по проекту и зависимостям (`Cargo.lock`), компактный вывод и встроенный skill.
-4. **Прозрачность побочных эффектов (P1)** — выводимый best-effort `Effect Footprint` для контекста агента (без ненадёжной связки с авто-кешем тестов).
-5. **Измеримый эффект на реальных ИИ-сценариях** — каждое архитектурное решение проверяется бенчмарками Шага 0 и тестами типичных AI-workflow (подробно в [docs/benchmarks-plan.md](./benchmarks-plan.md)).
+1. **Minimal agent wait time** — speculative background checks run while the LLM generates its next turn, paired with a fast L1 layer for semantic navigation and early provisional feedback.
+2. **Correctness over speed** — a strict `CheckSpec` model and optimistic validation instead of unsound shortcuts. Zero false-green responses.
+3. **Closed agent loop from P0** — compilation checks (`check`/`clippy`), test execution (`tests.run`), semantic navigation across workspace crates and exact `Cargo.lock` dependencies, compact structured output, and a built-in agent skill.
+4. **Side-effect visibility (P1)** — inferred best-effort `Effect Footprint` for agent context (explicitly decoupled from automatic test caching).
+5. **Measured impact on real AI workflows** — every architectural hypothesis is validated by Step 0 benchmarks and typical AI-workflow tests (see [docs/benchmarks-plan.md](./benchmarks-plan.md) and [docs/benchmarks.md](./benchmarks.md)).
 
-### Архитектурная граница
+### Architectural Boundary
 
-`erythro` — это **оркестратор, планировщик и поставщик контекста**, а не новый компилятор и не конкурент `rustc`.
+`erythro` is an **orchestrator, scheduler, and context provider**, not a new compiler and not a competitor to `rustc`.
 
-- Мы **не строим** самописную единую Salsa-БД для объединения `rust-analyzer` и внешних процессов `cargo`/`rustc`.
-- Мы **не встраиваем** `ra_ap_*` в основной процесс демона в P0 — семантический анализ изолирован в управляемом дочернем процессе на worktree за интерфейсом `SemanticBackend`.
-- Мы **не пишем** собственный per-function codegen или линкер. Вместо этого опираемся на штатные инструменты экосистемы (`rust-analyzer`, `cargo`/`rustc`, `clippy`, `cargo-nextest`, `lld`/`mold`, опционально `cranelift`/`wild` после подтверждения замерами). Прогресс upstream Rust (*Incremental Systems Rethought*, `fine-grain-locking`, `shared-object-storage`) интегрируется через политику toolchain и artifact lanes, а не через «сменный компилятор».
+- We **do not build** a custom unified Salsa database wrapping both `rust-analyzer` and external `cargo`/`rustc` processes.
+- We **do not embed** `ra_ap_*` inside the main daemon process in P0 — semantic analysis is isolated in a managed child process per worktree behind a `SemanticBackend` interface.
+- We **do not write** a custom per-function codegen backend or linker. Instead we orchestrate standard ecosystem tools (`rust-analyzer`, `cargo`/`rustc`, `clippy`, `cargo-nextest`, `rust-lld`/`mold`, and optionally `cranelift`/`wild` if proven by benchmarks). Upstream Rust progress (*Incremental Systems Rethought*, `fine-grain-locking`, `shared-object-storage`) is integrated through toolchain and artifact-lane policies rather than a custom compiler backend.
 
 ---
 
-## 2. Двухслойная архитектура демона
+## 2. Two-Layer Daemon Architecture
 
-Демон разделён на **тонкий процесс-координатор** (роутинг, планировщик, глобальный бюджет CPU/RAM, жизненный цикл worktree) и **изолированные дочерние процессы** (семантические worker'ы и запуски Cargo/тестов).
+The daemon splits into a **thin coordinator process** (routing, scheduling, global CPU/PSS/disk budgets, worktree lifecycle) and **isolated child processes** (semantic workers and Cargo/test invocations).
 
 ```mermaid
 flowchart TD
     A[AI Agent / MCP / CLI] -->|stateless pull, query, test| B[erythro daemon coordinator]
 
-    subgraph SemanticLayer["Слой 1: SemanticBackend (отдельный процесс на worktree)"]
-        RA[Приватный rust-analyzer LSP\nчерез rustup toolchain worktree]
+    subgraph SemanticLayer["Layer 1: SemanticBackend (isolated child process per worktree)"]
+        RA[Private rust-analyzer LSP\nvia worktree rustup toolchain]
         NAV[overview, outline, search_api,\nreferences, implementations, expand_macro]
-        L1D[Локальные L1-диагностики\nprovisional]
-        HIR[P1 опционально: отдельный\nHIR worker для Effect Footprint]
+        L1D[Local L1 diagnostics\nprovisional]
+        HIR[P1 optional: separate\nHIR worker for Effect Footprint]
         RA --> NAV
         RA --> L1D
     end
 
-    subgraph OrchestrationLayer["Слой 2: Оркестратор задач и артефактов"]
+    subgraph OrchestrationLayer["Layer 2: Task and Artifact Orchestrator"]
         FS[fs-sync barrier +\ncoalesce debounce + watcher]
-        SCH[Планировщик: JobKey / CheckSpec\nArtifactLane / глобальный CPU-бюджет]
+        SCH[Scheduler: JobKey / CheckSpec\nArtifactLane / global CPU budget]
         BD[ProjectLoad -> BuildData\nbuild.rs / proc-macros]
         L2[L2: cargo check / clippy --locked\noptimistic validation]
-        L3[L3: nextest / cargo test\nP0: базовый прогон, P1: 2-этапный отбор]
+        L3[L3: nextest / cargo test\nP0: basic run, P1: 2-stage selection]
         L4[L4 P2: miri / sanitizers /\ncargo-mutants / harnesses]
         FS --> SCH
         SCH --> BD
@@ -58,167 +58,168 @@ flowchart TD
     BD -->|SemanticReady / Degraded| RA
     L2 -->|authoritative diagnostics @ rev| B
     L3 -->|structured test results @ rev| B
-    NAV -->|компактный контекст| B
+    NAV -->|compact context| B
 ```
 
-### Слой 1: `SemanticBackend` (изолированный процесс на worktree)
+### Layer 1: `SemanticBackend` (Isolated Process per Worktree)
 
-- **В P0:** приватный дочерний процесс `rust-analyzer` (LSP over stdio), запускаемый через toolchain конкретного worktree (`rustup` / `rust-toolchain.toml`).
-  - Не используем `lspmux` (буферы редактора пользователя и состояние диска для агента могут расходиться).
-  - Не используем константный `result_id = "rust-analyzer"` из `textDocument/diagnostic` в качестве ревизии; L1 через LSP даёт **диагностику конкретных файлов** и **ленивые запросы навигации**, а не «весь актуальный workspace после каждой правки».
-  - Idle-таймаут завершает дочерний процесс целиком → ОС гарантированно возвращает 100% RSS (решает проблему гигабайтной фрагментации `RootDatabase`), а падение одного worktree не роняет демон.
-- **Конфликт bootstrap с Cargo:** даже с `checkOnSave = false` `rust-analyzer` запускает Cargo для metadata, `build.rs` и сборки proc-macro dylibs (`--compile-time-deps` / `RUSTC_WRAPPER`). Поэтому в графе задач есть явная вершина `ProjectLoad → BuildData → SemanticReady | Degraded`, участвующая в общем бюджете ресурсов и блокировок. При несовместимости ABI `proc-macro-srv` worktree переводится в явный статус `degraded` без каскада ложных ошибок.
-- **В P1 (если понадобится прямой доступ к HIR для `Effect Footprint`):** отдельный управляемый `ra_ap_*` worker-процесс (современный `ra_ap_ide_db` поверх `salsa`, без устаревшего `ra_ap_salsa`), никогда не в основном процессе демона и **никогда не две семантические базы одновременно** для одного worktree. Решение о переходе на embedded worker принимается по итогам A/B-замера Шага 0.
+- **In P0:** a private child `rust-analyzer` process (LSP over stdio), launched using the worktree's own toolchain (`rustup` / `rust-toolchain.toml`).
+  - Do not use `lspmux` (unsaved editor buffers and on-disk files visible to an agent can diverge).
+  - Do not treat `textDocument/diagnostic`'s constant `result_id = "rust-analyzer"` as a revision token; LSP in P0 promises **per-file provisional diagnostics** and **on-demand navigation queries**, not full workspace diagnostics after every edit.
+  - Idle timeout kills the child process outright so the OS immediately reclaims 100% of RSS (eliminating multi-gigabyte `RootDatabase` heap fragmentation), and a crash/OOM in one worktree never affects other agents.
+- **Bootstrap contention with Cargo:** even with `checkOnSave = false`, `rust-analyzer` invokes Cargo for metadata, `build.rs`, and proc-macro dylibs (`--compile-time-deps` / `RUSTC_WRAPPER`). The task graph therefore includes an explicit `ProjectLoad -> BuildData -> SemanticReady | Degraded` stage governed by the shared resource/lock scheduler. On `proc-macro-srv` ABI mismatch, the worktree enters explicit `degraded` state instead of emitting cascading false errors.
+- **In P1 (if direct HIR access is needed for `Effect Footprint`):** a separate managed `ra_ap_*` worker process (using current `ra_ap_ide_db` on standard `salsa`, never deprecated `ra_ap_salsa`), never inside the main daemon and **never two semantic databases simultaneously** for one worktree.
 
-### Слой 2: Оркестратор задач, `CheckSpec` и `ArtifactLane`
+### Layer 2: Task Scheduler, `CheckSpec`, and `ArtifactLane`
 
-Идентичность результата и физическое размещение артефактов строго разделены:
+Result identity and physical artifact placement are strictly separated:
 
 ```text
 CheckSpec = {
   command,                // check | clippy | test | doctest
   cwd, manifest_path,
   packages, target_kinds, // --lib / --bins / --tests / --all-targets
-  target_triple,          // явный --target <triple> != отсутствие --target (влияет на host RUSTFLAGS)
+  target_triple,          // explicit --target <triple> != omitted (changes host RUSTFLAGS)
   profile, features, default_features,
-  toolchain_identity,     // разрешённые пути rustc/cargo/clippy, commit hash, host, sysroot (не строка "stable")
-  compiler_flags,         // RUSTFLAGS / extra args после -- / clippy config
+  toolchain_identity,     // resolved rustc/cargo/clippy paths, commit hash, host, sysroot (not "stable")
+  compiler_flags,         // RUSTFLAGS / extra args after -- / clippy config
   wrappers, config_digest,
-  environment_digest,     // снимок значимого env из клиентской сессии
-  lockfile_mode           // по умолчанию --locked в фоне
+  environment_digest,     // snapshot of relevant client session env
+  lockfile_mode           // --locked by default in background
 }
 
 JobKey       = (worktree_id, source_generation, check_spec_hash)
 ArtifactLane = (worktree_id, toolchain_identity, purpose)
 ```
 
-Ключевые правила корректности L2:
+Core L2 correctness rules:
 
-1. **Никакой ложной дедупликации `check` через `clippy`.** `cargo clippy --all-targets` не является надмножеством `cargo check` (из-за `--cfg clippy` и унификации features с `dev-dependencies` в Cargo resolver v2). В P0 объединяются только **идентичные** `CheckSpec`. Clippy может быть выбранной пользователем политикой проверки, но демон не выдаёт результат одного `CheckSpec` за другой.
-2. **Optimistic validation вместо иллюзии snapshot isolation.** Внешний `cargo` не читает атомарный снимок ФС: если файлы меняются в процессе сборки, возможен смешанный результат. Поэтому демон:
-   - фиксирует поколения всех наблюдаемых входов на старте запуска;
-   - при любом пересекающемся изменении помечает запуск `superseded`;
-   - перед публикацией перепроверяет входы и **никогда** не присваивает старому/смешанному результату новый `revision_id`.
-3. **Актуальная изоляция Cargo без взрыва диска.** Учитываются все механизмы блокировок и каталогов Cargo: `.cargo-build-lock`, `.cargo-artifact-lock`, `CARGO_TARGET_DIR` и `CARGO_BUILD_BUILD_DIR` (`build.build-dir`). Поскольку Cargo сам разделяет артефакты `clippy` и `check` через хэш `RUSTC_WORKSPACE_WRAPPER`:
-   - стартовая политика — **один долговечный L2-lane на `(worktree, toolchain)`** (последовательные `check` и `clippy`), не трогая пользовательский `target/`;
-   - отдельный L3-lane создаётся только при отличающихся backend/flags (например, `cranelift` или instrumentation);
-   - фоновый L2 всегда работает с `--locked` (без тихой мутации `Cargo.lock` и зацикливания watcher); при устаревшем lockfile возвращается явный статус `lockfile_out_of_date`;
-   - общие `$CARGO_HOME` package/index locks не считаются устранёнными и учитываются в планировщике.
-4. **Anti-starvation при отмене:** на каждый lane максимум **одна выполняющаяся и одна последняя ожидающая** задача; при отмене убивается всё дерево процессов Cargo/`rustc` с ожиданием освобождения ресурсов; явный запрос `diagnostics.get` имеет приоритет над спекулятивным фоном. Ошибка `build.rs`, отмена или обрыв JSON-потока никогда не превращаются в пустой «зелёный» результат.
+1. **No unsound `check` deduplication via `clippy`.** `cargo clippy --all-targets` is **not** a superset of `cargo check` (`clippy-driver` injects `--cfg clippy`, and `--all-targets` alters feature unification via `dev-dependencies` under Cargo resolver v2). In P0, only **identical** `CheckSpec`s are deduplicated. Clippy can be a user-chosen check policy, but the daemon never substitutes one `CheckSpec` result for another.
+2. **Optimistic validation instead of fake snapshot isolation.** External `cargo` does not read an atomic filesystem snapshot: concurrent edits can produce a mixed-revision build. The daemon therefore:
+   - records input generations when a job starts;
+   - marks the running job `superseded` on any overlapping edit;
+   - re-validates inputs before publishing results and **never** stamps an old/mixed result with a newer `revision_id`.
+3. **Modern Cargo isolation without disk blowup.** Handles `.cargo-build-lock`, `.cargo-artifact-lock`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` (`build.build-dir`). Because Cargo separates `clippy` and `check` artifacts via the `RUSTC_WORKSPACE_WRAPPER` hash:
+   - default policy is **one persistent L2 lane per `(worktree, toolchain)`** running `check` and `clippy` sequentially inside the lane without touching the user's `target/`;
+   - a separate L3 lane is created only when backend/flags differ;
+   - background L2 always runs with `--locked` (preventing silent `Cargo.lock` mutation and watcher loops), returning explicit `lockfile_out_of_date` when updating the lockfile is required;
+   - shared `$CARGO_HOME` package/index locks remain accounted for by the scheduler.
+4. **Anti-starvation cancellation:** at most **one active and one latest pending** job per lane; cancellation kills the entire Cargo/`rustc` process group (`killpg`) and waits for resource release; explicit `diagnostics.get` takes priority over speculative background runs. Build-script failures, cancellations, or truncated JSON streams never become empty green diagnostics.
 
 ---
 
-## 3. Четырёхуровневый конвейер проверок
+## 3. Four-Tier Verification Pipeline
 
-| Уровень | Механизм | Роль и достоверность | Инженерный бюджет на прогретом состоянии *(гипотеза для Шага 0)* | Приоритет |
+| Tier | Mechanism | Role and Authority | Warm Engineering Budget *(calibrated in Step 0)* | Priority |
 |---|---|---|---|---|
-| **L1** | Приватный `rust-analyzer` LSP | Навигация (`overview`, `outline`, `search_api`, `references`, `implementations`, `expand_macro`) и быстрые локальные диагностики (`provisional: true`) | Синтаксис файла: 10–50 мс; локальная семантика: 50–200 мс; сигнатуры/трейты/макросы: 200 мс – несколько с | P0 |
-| **L2** | Фоновый `cargo check` / `clippy --message-format=json --locked` | Авторитетный borrow checker, типы, макросы, clippy (`authoritative: true`) | `L2-fast` (листовой пакет): 0.2–2 с; `L2-workspace` (базовый крейт + потребители): секунды, хвост в десятки с | P0 |
-| **L3** | `cargo-nextest` + `cargo test --doc` (P1: 2-этапный отбор; `cranelift`/`mold`/`wild` только по итогам Шага 0) | P0: быстрый структурированный запуск по фильтру/пакету; P1: `L3-fast` (affected) + обязательный `L3-full` | 0.5–5 с для малого warm-сценария (проверяется на критическом пути в Шаге 0) | P0 (база) / P1 (отбор) |
-| **L4** | Zero-harness (`miri`, `ASan`/`TSan`, `cargo-mutants`) + harness-based (`proptest`, `loom`, `kani`) | Глубокая проверка `unsafe`/UB, качества агентских тестов, инвариантов и конкурентности | Секунды–минуты, точечный запуск по запросу | P2 |
+| **L1** | Private `rust-analyzer` LSP | Navigation (`overview`, `outline`, `search_api`, `references`, `implementations`, `expand_macro`) + fast local diagnostics (`provisional: true`) | File syntax/body/signature: ~3–40 ms; navigation: ~1–10 ms (`search_api` ~300 ms on 12-crate workspace) | P0 |
+| **L2** | Background `cargo check` / `clippy --message-format=json --locked` | Authoritative borrow checker, types, macros, clippy lints (`authoritative: true`) | `L2-fast` (leaf): 0.03–0.7 s; `L2-workspace` (base crate + consumers): 0.05–2.0 s (feature edits ~3.5–4 s on 12-crate workspace) | P0 |
+| **L3** | `cargo-nextest` + optional `cargo test --doc` (P1: 2-stage selection) | P0: structured filtered/crate/workspace runs; P1: `L3-fast` (Cargo target pruning + `nextest -E`) + authoritative `L3-full` | Warm `nextest` ~0.15–6.8 s (leaf) / ~10.5 s (base crate without target pruning on 12-crate workspace) | P0 (base) / P1 (selection) |
+| **L4** | Zero-harness (`miri`, `ASan`/`TSan`, `cargo-mutants`) + harness-based (`proptest`, `loom`, `kani`) | Deep verification of `unsafe`/UB, agent test quality, invariants, and concurrency | Seconds–minutes, targeted on demand | P2 |
 
-**Политика конфликтов L1 vs L2:**
-- `diagnostics.get` по умолчанию запрашивает **авторитетный `L2`** (`min_level = "L2"`) с разумным `wait_ms`.
-- Если возвращён только `L1` (явный запрос `min_level = "L1"` или таймаут ожидания L2), ответ обязан содержать `authoritative: false` (и для type/trait-ошибок `provisional: true`), чтобы агент не ломал валидный код из-за расхождений `rust-analyzer` с `rustc`.
-- `cargo check -p core` **не проверяет потребителей** `core`: в ответе всегда явно возвращается `scope` и `completeness` (`partial_package` vs `workspace`).
-
----
-
-## 4. Перенос свойств Blood в Rust (без ложных гарантий)
-
-### 4.1. Семантический контекст и индекс зависимостей (P0 — высокий ROI)
-
-Вместо чтения десятков файлов и галлюцинаций по версиям крейтов агент получает компактный доступ к API проекта **и внешних зависимостей точной версии из `Cargo.lock`**:
-- `workspace.overview` — граф крейтов, targets, features, toolchain.
-- `context.outline` — компактный скелет модуля/крейта (сигнатуры и doc-комментарии).
-- `context.search_api` — поиск символов в workspace и зависимостях.
-- `context.references` и `context.implementations` — реальные `file:line` call sites и реализации трейтов (не только счётчики).
-- `context.expand_macro` — раскрытие proc-макросов и `#[derive]` в точке (аналог прозрачности макросов в Blood).
-
-### 4.2. Выводимый `Effect Footprint` (P1 — строго для контекста, НЕ для кеша тестов)
-
-Демон строит best-effort профиль побочных эффектов для навигации и ревью агентом, **не пытаясь использовать его как доказательство герметичности тестов**:
-- **Граница обхода:** анализ тел выполняется **строго внутри workspace-крейтов**; на границах `std` и внешних крейтов используется настраиваемая таблица аннотаций (никакого спуска в тела зависимостей в HIR — иначе разрушаются бюджеты RAM и L1).
-- **Два ортогональных класса тегов:**
-  - *внешние/средовые эффекты:* `fs`, `net`, `env`, `clock`, `process`, `ffi`, `global_state`, `rand`, `spawn`, `stdio`;
-  - *локальные маркеры аудита:* `direct_unsafe` (только явные `unsafe`-блоки в workspace/недоверенных крейтах, без транзитивного взрыва через `std`). Тег `panic` исключён как шумный — эту задачу решает `clippy`.
-- **Честные флаги неполноты:** вместо бинарного `exact`/`unknown` возвращаются конкретные причины неполноты (`exact_within_workspace`, `generic_param`, `dynamic_dispatch`, `unlisted_dep`, `drop_not_tracked`).
-
-### 4.3. Умный L3: двухэтапный отбор тестов (P1) и честный статус кеширования
-
-Отбор тестов и кеширование результатов разделены как независимые механизмы с разными требованиями корректности:
-
-1. **Двухэтапный отбор (`L3-fast`, оптимистичный эвристический режим):**
-   - *Этап 1 (до сборки):* выбор затронутых Cargo packages/targets (`-p`, `--lib`, `--test`, `--bin`) с контролем унификации features — это единственный этап, реально экономящий компиляцию и линковку.
-   - *Этап 2 (после сборки):* выбор конкретных тестов внутри собранных бинарников через `nextest -E`.
-   - *Гибридный impact-граф (если окупится в Шаге 0):* **объединение** (не пересечение!) статического графа и опциональной per-test coverage map (в Шаге 0 сравниваем с `cargo-affected`). Поскольку `rustc_codegen_cranelift` несовместим с `-C instrument-coverage` (фатальная ошибка в бэкенде), сбор coverage всегда живёт в отдельном LLVM-контуре; карта версионируется по ревизии и при устаревании/аварии процесса расширяет выборку до target/пакета/workspace.
-   - В ответе `tests.run` всегда явно возвращаются `selection_reason`, `coverage_revision`, `backend`, `fallback_reason`, `complete`; статус `skipped_unaffected` никогда не выдаётся за подтверждённый прогон.
-2. **Эталонный `L3-full`:** штатный прогон проекта на родном toolchain без пропусков по impact-map и без result cache, плюс отдельный прогон doctests (`cargo test --doc`, так как `nextest` их не запускает).
-3. **Кеширование результатов тестов (отложено из обязательного P1 в R&D / opt-in):**
-   - Не строится на HIR `Effect Footprint` (не закрывает `include_bytes!`, `build.rs`/`OUT_DIR`, `Cargo.lock`, `OnceLock`, `HashMap`, фикстуры и расхождения runner'ов `libtest` vs `nextest`).
-   - Рассматривается только если Шаг 0 покажет существенную долю времени исполнения чистых тестов — через явный opt-in с ключом по digest бинаря + runtime inputs, либо через OS-уровень герметичности на per-test процессах `nextest` (Landlock/seccomp/namespaces + аудит открытых файлов и env).
-4. **Ускорители сборки L3:** базовый ориентир — штатный LLVM + LLD (дефолт Rust 1.90+ на Linux x86_64) или `mold`. `cranelift` (nightly, ограничения по unwinding/SIMD/intrinsics) и `wild` (инкрементальная линковка пока не реализована) включаются только опционально, если подтвердят чистый выигрыш end-to-end и отсутствие расхождений в Шаге 0.
-
-### 4.4. Обогащение ошибок borrow checker и async (P1)
-
-Спаны заимствований, move и `suggested_replacement` берутся напрямую из `rustc --message-format=json` (L2). Семантический слой L1 добавляет то, чего `rustc` не показывает в одном экране:
-- определения затронутых `struct`/`enum` и их полей (видно возможность split-borrow и причины `!Copy`/`!Clone`/`!Send`);
-- сигнатуры конфликтующих методов (`&self` vs `&mut self`);
-- конкретные точки `.await` для async-ошибок (`future cannot be sent between threads safely`, `E0597` в `tokio::spawn`);
-- `callers_count` / blast radius, если исправление требует сменить сигнатуру функции.
-
-### 4.5. Глубокая верификация L4 (P2)
-
-L4 делится на два класса с разными контрактами:
-- **Zero-harness (по существующим `#[test]` и изменённым функциям):**
-  - `verify.miri` — автоматический отбор тестов без FFI (под nightly);
-  - `verify.sanitizer` (`ASan`/`TSan`) — проверка памяти/гонок там, где `miri` падает на FFI;
-  - `verify.mutants` (`cargo-mutants` по изменённым функциям) — проверка того, что написанные агентом тесты реально ловят поломки.
-- **Harness-based (обнаружение и точечный запуск существующих харнесов):** `verify.harness` для `proptest`, `loom` (`#[cfg(loom)]`), `kani` (`#[kani::proof]`) с возвратом минимального контрпримера / seed.
+**L1 vs L2 conflict policy:**
+- `diagnostics.get` defaults to **authoritative `L2`** (`min_level = "L2"`) with a bounded `wait_ms`.
+- Returning `L1` only (explicit `min_level = "L1"` or L2 timeout) must set `authoritative: false` (and `provisional: true` on type/trait diagnostics) so agents do not break valid code chasing `rust-analyzer` false positives.
+- `diagnostics.get` never blocks on LSP if an authoritative L2 result for the current revision is already ready.
+- `cargo check -p core` does **not** check downstream consumers of `core`: every response explicitly reports `scope` and `completeness` (`partial_package` vs `workspace`).
 
 ---
 
-## 5. Модель взаимодействия для ИИ-агентов
+## 4. Translating Blood's Agent Properties to Rust
 
-Реальные агенты (Claude Code, Codex, OpenCode, Antigravity, T3 Code) редактируют файлы своими встроенными инструментами (`edit_file`, `apply_patch`, shell), а не через транзакции стороннего MCP, и работают пошагово (turn-based).
+### 4.1. Semantic Context and Dependency Index (P0 — High ROI)
 
-1. **Никаких `edit.batch_begin`/`edit.batch_commit` и обязательного stateful `workspace.open`.**
-   - Все запросы принимают опциональный `root`/`path` (или резолвят через MCP `roots` / `cwd`) с ленивым авто-открытием workspace — устойчиво к компактизации контекста агента.
-2. **Каузальная согласованность через `fs-sync barrier`.**
-   - Перед каждым pull-вызовом (`diagnostics.get`, `tests.run`, `context.*`) демон синхронно дренирует очередь watcher и проверяет stat/mtime/size/hash dirty-файлов (или явно переданных `touched_paths`). Это полностью исключает гонку, когда агент только что отредактировал файл и получил устаревший «зелёный» кеш.
-   - Для защиты от шторма внешних правок (`git checkout`, `cargo fmt`) работает короткий coalesce-debounce (200–400 мс) с проверкой отсутствия `.git/index.lock`. Явный pull-вызов немедленно прерывает debounce.
-3. **Спекулятивный фон + синхронный pull.**
-   - Как только watcher/barrier фиксирует изменение, демон запускает L2 в фоне, пока LLM формирует следующий шаг. На следующем ходе `diagnostics.get` забирает уже готовый (или почти готовый) результат.
-4. **Два интерфейса поверх одного ядра:**
-   - **Компактный MCP-фасад:** 4–5 самоочевидных stateless-инструментов (`rust_workspace`, `rust_check`, `rust_test`, `rust_context`, `rust_logs`), а не россыпь из 10+ низкоуровневых RPC.
-   - **Автостартующий CLI (`erythro check`, `erythro test`, `erythro context ...`):** прозрачно поднимает демон и выдаёт компактный вывод для агентов в чистом shell.
-   - **Agent skill с таблицей маршрутизации:** чётко задаёт, что идёт через `erythro` (`check`, `clippy`, `test`, навигация по символам/имплам/зависимостям), что остаётся в bash (`cargo fmt`, `cargo add`, `cargo run`, `git`, `xtask`), и правило фоллбэка при `daemon_unavailable`.
+Agents get compact, token-efficient access to workspace APIs **and exact dependency versions resolved in `Cargo.lock`**:
+- `workspace.overview` — crate graph, targets, features, resolved toolchain identity.
+- `context.outline` — compact module/crate skeleton (signatures and doc comments).
+- `context.search_api` — symbol search across workspace and dependencies.
+- `context.references` and `context.implementations` — concrete `file:line` call sites and trait impls (not just counts).
+- `context.expand_macro` — proc-macro and `#[derive]` expansion at position.
+
+### 4.2. Inferred `Effect Footprint` (P1 — Navigation Context Only, NOT Test Caching)
+
+The daemon computes a best-effort side-effect summary for agent context and review, **strictly decoupled from test result caching**:
+- **Analysis boundary:** body traversal stays **strictly within workspace crates**; `std` and external crates are annotated via a configurable boundary rule table (never descending into external dependency bodies in HIR, which would blow RAM and L1 budgets).
+- **Two orthogonal tag classes:**
+  - *external/environment effects:* `fs`, `net`, `env`, `clock`, `process`, `ffi`, `global_state`, `rand`, `spawn`, `stdio`;
+  - *local audit markers:* `direct_unsafe` (explicit `unsafe` blocks inside workspace/untrusted crates only, avoiding transitive explosion through `std`). No `panic` effect tag — `clippy` owns panic lints.
+- **Explicit incompleteness flags:** `exact_within_workspace`, `generic_param`, `dynamic_dispatch`, `unlisted_dep`, `drop_not_tracked`.
+
+### 4.3. Smart L3: Two-Stage Test Selection (P1) and Honest Caching Status
+
+Test selection and result caching are separate mechanisms with different correctness requirements:
+
+1. **Two-stage selection (`L3-fast`, optimistic heuristic mode):**
+   - *Stage 1 (before build):* select affected Cargo packages/targets (`-p`, `--lib`, `--test`, `--bin`) while respecting feature unification — this is the stage that actually cuts compilation and linking time (which Step 0 showed is 60–82% of warm `no_run`).
+   - *Stage 2 (after build):* filter individual tests inside built binaries via `nextest -E`.
+   - *Per-test LLVM coverage status (from [Step 0](./benchmarks.md)):* local synchronous per-test coverage collection/updating is **NO-GO** for the P1 hot path (negative net savings across all 3 repos, `N_break_even = inf`, +12.6 GiB disk and ~15 min full map build on `baryon`; additionally `rustc_codegen_cranelift` fatally errors on `-C instrument-coverage`). P1 selection therefore relies on **L1 static graph + Stage-1 Cargo target pruning + `nextest -E`**, while coverage maps are deferred to P2 strictly as an optional external/CI artifact.
+   - `tests.run` always returns `selection_reason`, `backend`, `fallback_reason`, and `complete`; `skipped_unaffected` is never presented as a verified pass.
+2. **Authoritative `L3-full`:** standard workspace test run on the native toolchain without impact skips or result caching, plus explicit `cargo test --doc` (since `nextest` does not run doctests).
+3. **Test result caching (deferred to P2 / opt-in R&D):**
+   - Never driven by HIR `Effect Footprint` (cannot cover `include_bytes!`, `build.rs`/`OUT_DIR`, `Cargo.lock`, `OnceLock`, `HashMap`, fixtures, or `libtest` vs `nextest` runner differences).
+   - Considered in P2 only via explicit opt-in binary-digest keys or OS-level sandboxing/syscall auditing on per-test `nextest` processes (Landlock/seccomp/namespaces).
+4. **L3 build accelerators:** baseline is native LLVM + `rust-lld` (default on Linux x86_64 since Rust 1.90, 4–7× faster linking than GNU `ld` in Step 0). `mold`, `wild` (incremental linking not yet implemented upstream), and `cranelift` (nightly, unwinding/SIMD/intrinsics caveats) remain optional accelerators subject to measurement.
+
+### 4.4. Borrow-Checker and Async Error Enrichment (P1)
+
+Borrow/move spans and `suggested_replacement` come directly from `rustc --message-format=json` (L2). L1 adds the surrounding context `rustc` omits from a single screen:
+- definitions and fields of involved `struct`/`enum` types (exposing split-borrow opportunities and `!Copy`/`!Clone`/`!Send` causes);
+- conflicting method signatures (`&self` vs `&mut self`);
+- specific `.await` points for `!Send` / `tokio::spawn` async errors;
+- `callers_count` / blast radius when a fix requires changing a function signature.
+
+### 4.5. Deep Verification L4 (P2)
+
+Split into two distinct contracts:
+- **Zero-harness (over existing `#[test]` and changed functions):**
+  - `verify.miri` — automatic selection of non-FFI tests (under nightly);
+  - `verify.sanitizer` (`ASan`/`TSan`) — memory/data-race checks where `miri` fails on FFI;
+  - `verify.mutants` (`cargo-mutants` scoped to edited functions) — verifies agent-authored tests actually catch regressions.
+- **Harness-based (discover & run existing harnesses):** `verify.harness` for `proptest`, `loom` (`#[cfg(loom)]`), and `kani` (`#[kani::proof]`), returning minimized counterexamples/seeds.
 
 ---
 
-## 6. Мульти-ворктри, окружение, безопасность и ресурсы
+## 5. Agent Interaction Model
 
-- **Один тонкий демон на пользователя** (`$XDG_RUNTIME_DIR/erythro.sock`), обслуживающий несколько workspace/worktree.
-- **Проброс клиентского окружения (`env`):** при вызове CLI/MCP клиент передаёт снимок значимого окружения сессии (`nix develop`, `direnv`, `DATABASE_URL`, `SQLX_OFFLINE`, `PKG_CONFIG_PATH`, `OPENSSL_DIR`, `PROTOC`, `LIBCLANG_PATH`, `CC`/`CXX`, `RUSTFLAGS`, `CARGO_NET_OFFLINE`, `RUSTUP_TOOLCHAIN`). Окружение входит в `CheckSpec.environment_digest`.
-- **Явное доверие workspace (Trust Model):** до явного подтверждения/доверия корню проекта демон не запускает автоматически `build.rs` и proc-macros в фоне.
-- **Глобальный бюджет ресурсов:**
-  - глобальный бюджет ядер CPU (общий jobserver или динамический `CARGO_BUILD_JOBS`), а не просто лимит числа задач;
-  - измерение и ограничение суммарного **PSS** всего дерева процессов (`rust-analyzer`, `proc-macro-srv`, `cargo`, `rustc`), лимит активных семантических worker'ов и idle-уничтожение процессов;
-  - размещение `erythro` artifact lanes на дисковой ФС (не в tmpfs `/tmp`), минимизация числа каталогов `target/`, очистка неактивных каталогов целиком по lease-механизму (без вмешательства во внутренние fingerprints Cargo);
-  - `sccache` не рассматривается как основа кеширования L2 (он не кеширует `CARGO_INCREMENTAL=1` и metadata-only проверки); при желании используется только опционально для холодных внешних зависимостей.
-- **Полная инвалидация `build.rs` и proc-macros:** демон читает структурированный поток Cargo JSON (`compiler-artifact`, `build-script-executed`, `compiler-message`, `build-finished`), отслеживая `rerun-if-changed` (включая пути вне workspace), `rerun-if-env-changed`, path-зависимости, `.proto`/SQL/C-заголовки, `include!`/`include_bytes!` и смену toolchain.
+Real coding agents (Claude Code, Codex, OpenCode, Antigravity, T3 Code) edit files with their own native tools (`edit_file`, `apply_patch`, shell) and operate turn-by-turn rather than via live push streams.
+
+1. **No `edit.batch_begin`/`edit.batch_commit` and no mandatory stateful `workspace.open`.**
+   - Every request accepts an optional `root`/`path` (or resolves via MCP `roots` / `cwd`) with lazy auto-open, remaining resilient across agent context compaction.
+2. **Causal consistency via `fs-sync barrier`.**
+   - Every pull call (`diagnostics.get`, `tests.run`, `context.*`) synchronously drains the watcher queue and verifies stat/mtime/size/hash of dirty files (plus any caller-provided `touched_paths`), eliminating the watcher race where an agent edits a file and immediately reads a stale green cache.
+   - Short coalesce debounce (200–400 ms, checking `.git/index.lock` absence) absorbs burst writes (`git checkout`, `cargo fmt`); an explicit pull cancels debounce immediately.
+3. **Speculative background + synchronous pull.**
+   - As soon as edits settle, the daemon starts speculative L2 in the background while the LLM generates its next turn. On the next tool call, `diagnostics.get` collects the already-completed (or in-progress) result.
+4. **Two surfaces over one core:**
+   - **Compact MCP facade:** 4–5 self-explanatory stateless tools (`rust_workspace`, `rust_check`, `rust_test`, `rust_context`, `rust_logs`) instead of exposing 12+ raw RPC endpoints.
+   - **Auto-starting CLI (`erythro check`, `erythro test`, `erythro context ...`):** transparently starts the daemon and prints compact agent-friendly output for shell-based agents.
+   - **Agent skill with routing table:** explicitly maps what goes through `erythro` (`check`, `clippy`, `test`, symbol/impl/dependency navigation), what stays in bash (`cargo fmt`, `cargo add`, `cargo run`, `git`, `xtask`), and fallback rules on `daemon_unavailable`.
 
 ---
 
-## 7. Черновик контракта протокола
+## 6. Multi-Worktree, Environment, Trust, and Resource Budgets
 
-Внутренний JSON-RPC протокол демона (поверх него строится компактный MCP-фасад из 4–5 инструментов и CLI):
+- **One thin user-level daemon** (`$XDG_RUNTIME_DIR/erythro.sock`) serving multiple workspaces/worktrees.
+- **Client environment propagation (`env`):** CLI/MCP clients pass a snapshot of build-relevant session env (`nix develop`, `direnv`, `DATABASE_URL`, `SQLX_OFFLINE`, `PKG_CONFIG_PATH`, `OPENSSL_DIR`, `PROTOC`, `LIBCLANG_PATH`, `CC`/`CXX`, `RUSTFLAGS`, `CARGO_NET_OFFLINE`, `RUSTUP_TOOLCHAIN`), hashed into `CheckSpec.environment_digest`.
+- **Explicit workspace trust:** the daemon does not auto-run `build.rs` or proc-macros in the background until a workspace root is explicitly trusted.
+- **Global resource budgets (anchored by Step 0):**
+  - global CPU core budget (shared jobserver or dynamic `CARGO_BUILD_JOBS`), not just a job count cap;
+  - total process-tree **PSS** tracking and limits across `rust-analyzer`, `proc-macro-srv`, `cargo`, and `rustc`, with an active semantic-worker cap and idle process termination (Step 0 measured ~6 GiB PSS per active `rust-analyzer` on `baryon`, ~13.2 GiB PSS and ~29.4 GiB disk under 2 concurrent worktrees);
+  - artifact lanes live on disk (never tmpfs `/tmp`), minimizing `target/` count and garbage-collecting inactive lane directories whole under a lease mechanism (never mutating internal Cargo fingerprints);
+  - `sccache` is not relied on for L2 (incompatible with `CARGO_INCREMENTAL=1` and metadata-only checks).
+- **Full `build.rs` and proc-macro invalidation:** consumes Cargo JSON messages (`compiler-artifact`, `build-script-executed`, `compiler-message`, `build-finished`) and tracks `rerun-if-changed` (including paths outside the workspace), `rerun-if-env-changed`, path dependencies, `.proto`/SQL/C headers, `include!`/`include_bytes!`, and toolchain changes.
+
+---
+
+## 7. Protocol Contract Draft
+
+Internal daemon JSON-RPC protocol (wrapped by a compact 4–5 tool MCP facade and CLI):
 
 - `workspace.overview { root? } -> { worktree_id, revision_id, toolchain_identity, semantic_state: "loading"|"ready"|"degraded", crates, targets, features }`
 - `workspace.status { root? } -> { revision_id, semantic_state, active_jobs, lane_states, total_pss_mb, disk_mb }`
 - `diagnostics.get { root?, touched_paths?, command?: "check"|"clippy", scope?, features?, all_targets?, target_triple?, min_level?: "L2"|"L1", wait_ms?, severity?, limit?, diff_from_revision?, force_refresh? } -> { check_spec_id, requested_revision, current_revision, scope, completeness, source, authoritative, status: "ok"|"superseded"|"build_error"|"lockfile_out_of_date"|"timeout", summary, diagnostics: [{ file, span, code, severity, message, provisional?, suggested_fixes?, related_spans?, semantic_context? }], build_error? }`
 - `build.logs { root?, job_id?, tail_lines? } -> { job_id, exit_code, stderr_tail, stdout_tail }`
-- `tests.run { root?, touched_paths?, mode?: "filter"|"crate"|"workspace"|"affected", filter?, packages?, include_doctests?, features?, timeout_ms? } -> { revision_id, check_spec_id, backend, complete, selection_reason?, coverage_revision?, fallback_reason?, summary, tests: [{ binary_id, name, status: "passed"|"failed"|"timed_out"|"skipped_unaffected", duration_ms, failure_tail? }] }`
+- `tests.run { root?, touched_paths?, mode?: "filter"|"crate"|"workspace"|"affected", filter?, packages?, include_doctests?, features?, timeout_ms? } -> { revision_id, check_spec_id, backend, complete, selection_reason?, fallback_reason?, summary, tests: [{ binary_id, name, status: "passed"|"failed"|"timed_out"|"skipped_unaffected", duration_ms, failure_tail? }] }`
 - `context.outline { root?, path_or_crate } -> { revision_id, items }`
 - `context.search_api { root?, query, include_deps?, limit? } -> { revision_id, matches }`
 - `context.symbol { root?, symbol_or_pos } -> { revision_id, signature, docs, definition_span, callers_count }`
@@ -231,29 +232,27 @@ L4 делится на два класса с разными контракта�
 
 ---
 
-## 8. Дорожная карта и критерии приёмки
+## 8. Roadmap and Acceptance Gates
 
-### Шаг 0 — Бенчмарки, эксперименты и тесты AI-workflow (до старта P0)
-Полная программа замеров, критерии отказа от гипотез и спецификация тестов типичных ИИ-сценариев вынесены в [docs/benchmarks-plan.md](./benchmarks-plan.md).
+### Step 0 — Benchmarks, Experiments, and AI-Workflow Baseline *(completed)*
+Benchmark specification is in [docs/benchmarks-plan.md](./benchmarks-plan.md); empirical results and Go/No-Go decisions are recorded in [docs/benchmarks.md](./benchmarks.md). P0 entry gate passed (`36/36` correctness probes, `0` false greens).
 
-**Ключевой критерий допуска к P0:** ноль ложных «зелёных» результатов на проверках смены ревизии, `cfg(test)`, `cfg(clippy)`, смены features, toolchain и падений `build.rs`.
+### P0 — Closed MVP ("Fast, Trustworthy Agent Loop")
+- Thin user-level daemon coordinator: auto-start, per-worktree isolation, client `env` propagation, trust model, global CPU budget, strict PSS/disk quotas (anchored by Step 0: ~6 GiB PSS per active `rust-analyzer` on a 12-crate workspace, ~12 GiB disk per L3 lane).
+- `SemanticBackend` over private child `rust-analyzer` LSP: `workspace.overview`, `context.outline`, `context.search_api`, `context.symbol`, `context.references`, `context.implementations`, `context.expand_macro`, local provisional L1 diagnostics, explicit `ProjectLoad -> BuildData -> Ready | Degraded` phase, idle process kill (100% RSS reclamation).
+- Speculative L2 orchestrator (`cargo check`/`clippy --message-format=json --locked`): 1 shared L2 lane per `(worktree, toolchain)` with sequential execution inside the lane, `fs-sync barrier`, optimistic validation, `CheckSpec`/`ArtifactLane`, process-group cancellation, diagnostic diffing, `build.logs` (never blocking `diagnostics.get` on LSP when L2 is ready).
+- Basic `tests.run` over `cargo-nextest` (with `cargo test` fallback) and optional `cargo test --doc` (filters, timeouts, compact failure output).
+- Compact 4–5 tool MCP facade + auto-starting CLI + routing agent skill.
+- Automated **Deterministic Replay Harness** (`WF-1`…`WF-6`): `erythro-bench-ws` as the correctness & token-efficiency CI gate + a real medium workspace profile (e.g. `baryon`) as the `agent_wait_ms >= 2x` speedup gate.
 
-### P0 — Замкнутый MVP («Быстрый и достоверный агентский цикл»)
-- Тонкий user-level демон-координатор: автостарт, per-worktree изоляция, проброс `env`, trust-модель, глобальный CPU-бюджет, PSS/диск-мониторинг.
-- `SemanticBackend` на приватном дочернем `rust-analyzer` (LSP): `workspace.overview`, `context.outline`, `context.search_api`, `context.symbol`, `context.references`, `context.implementations`, `context.expand_macro`, локальные L1-диагностики (`provisional`), idle-выгрузка процесса.
-- Спекулятивный L2-оркестратор (`cargo check`/`clippy --message-format=json --locked`): `fs-sync barrier`, optimistic validation, `CheckSpec`/`ArtifactLane`, отмена дерева процессов, diff диагностик, `build.logs`.
-- Базовый `tests.run` поверх `cargo-nextest` и `cargo test --doc` (фильтры, таймауты, компактный вывод падений — без coverage impact-map и кеша).
-- Компактный MCP-фасад + автостартующий CLI + agent skill с таблицей маршрутизации.
-- Автоматизированный **deterministic replay harness** типичных ИИ-workflow (WF-1…WF-6 из [docs/benchmarks-plan.md](./benchmarks-plan.md)) для регрессионного контроля ускорения.
+### P1 — "Smart L3 and Blood-Inspired Context"
+- Two-stage test selection: Stage-1 Cargo target pruning (`-p`/`--lib`/`--test`) via L1 static graph + Stage-2 `nextest -E` *(local synchronous per-test LLVM coverage removed from P1 per Step 0)*.
+- Optional evaluation of `mold`/`wild`/`cranelift` as pluggable L3 accelerators once installed in the test environment.
+- Inferred `Effect Footprint` strictly within workspace crate bodies + external boundary rules (via a separate HIR worker if needed).
+- L1 enrichment of borrow-checker and async (`!Send`) diagnostics.
+- Live Agent A/B evaluation (Control `bash+cargo` vs Treatment `erythro`).
 
-### P1 — «Умный L3 и свойства Blood для контекста»
-- Двухэтапный отбор тестов: ранний выбор Cargo targets (`-p`/`--lib`/`--test`) + `nextest -E`.
-- Подключение per-test coverage map (сравнение с `cargo-affected`) и/или `cranelift`/`mold`/`wild` — **только если прошли критерии окупаемости и корректности в Шаге 0**.
-- Выводимый `Effect Footprint` строго в пределах workspace + аннотации на границах крейтов (при необходимости через отдельный HIR-worker).
-- Обогащение borrow-check и async (`!Send`) диагностик контекстом из L1.
-- Живой A/B-прогон AI-workflow (Control `bash+cargo` vs Treatment `erythro`).
-
-### P2 — «Глубокая верификация L4 и R&D»
-- L4: `verify.miri`, `verify.sanitizer`, `verify.mutants` (`cargo-mutants`) и `verify.harness` (`proptest`, `loom`, `kani`).
-- Экспериментальный герметичный кеш тестов (opt-in по digest бинаря или OS-песочница поверх per-test процессов `nextest`), если подтвердится экономика.
-- Адаптация политик `ArtifactLane` под upstream Rust (*Incremental Systems Rethought*, `fine-grain-locking`, `shared-object-storage`) и отслеживание зрелости `rustd`.
+### P2 — "Deep Verification L4 and R&D"
+- L4: `verify.miri`, `verify.sanitizer`, `verify.mutants` (`cargo-mutants`), and `verify.harness` (`proptest`, `loom`, `kani`).
+- External/CI per-test coverage collector and experimental hermetic test caching (opt-in binary-digest or OS sandbox over per-test `nextest` processes).
+- `ArtifactLane` policy updates for upstream Rust (*Incremental Systems Rethought*, `fine-grain-locking`, `shared-object-storage`) and tracking `rustd` maturity.

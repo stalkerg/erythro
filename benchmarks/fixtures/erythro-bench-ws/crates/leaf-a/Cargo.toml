@@ -1,0 +1,18 @@
+[package]
+name = "leaf-a"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bench-core.workspace = true
+macros.workspace = true
+build-gen.workspace = true
+
+[dev-dependencies]
+bench-core = { workspace = true, features = ["dev-helper"] }
+
+[features]
+extra = []
+clippy-trap = []
+dev-trap = []

@@ -1,0 +1,13 @@
+[package]
+name = "leaf-b"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bench-core.workspace = true
+macros.workspace = true
+build-gen.workspace = true
+
+[features]
+extra = []
