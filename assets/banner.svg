@@ -1,13 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="240" viewBox="0 0 1100 240"
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="248" viewBox="0 0 1100 248"
      role="img" aria-labelledby="name tagline capabilities">
   <title id="name">erythro</title>
-  <g transform="translate(16 44) scale(0.296875)">
+  <rect x="0.5" y="0.5" width="1099" height="247" rx="16" fill="#0D1117" stroke="#30363D"/>
+  <g transform="translate(44 48) scale(0.296875)">
     <path fill="#FF2652" d="M174 64H456L392 160H224L104 448H54Z M256 208H396L332 304H216Z M196 352H440L376 448H156Z"/>
     <path fill="#CC1037" d="M224 160L456 64L392 160Z M174 64L224 160L104 448H80L174 200Z M216 304L396 208L332 304Z M156 448L440 352L376 448Z"/>
     <path fill="#9E0D2C" d="M174 64L224 160L194 184L80 448L174 200Z"/>
   </g>
 
-  <g transform="translate(204 35) scale(0.95)" fill="#161B22" fill-rule="evenodd">
+  <g transform="translate(232 39) scale(0.95)" fill="#F0F6FC" fill-rule="evenodd">
     <path
           d="M59.5 55.5H16C17.7 63.4 23.3 67.8 32 67.8C37.8 67.8 42.4 65.6 45.7 61.3L57.5 68.4
              C52.3 76.6 43.4 81.5 31.5 81.5C12.5 81.5 0 68.3 0 50C0 32.2 12.8 18.5 30.5 18.5
@@ -31,8 +32,8 @@
              M31.9 66.3C41 66.3 47.6 59.2 47.6 50S41 33.7 31.9 33.7S16.2 40.8 16.2 50S22.8 66.3 31.9 66.3Z"/>
   </g>
 
-  <text id="tagline" x="204" y="164" fill="#32383F"
+  <text id="tagline" x="232" y="168" fill="#C9D1D9"
         font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="500">Rust feedback at agent speed.</text>
-  <text id="capabilities" x="204" y="198" fill="#57606A"
-        font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14"><tspan fill="#24292F" font-weight="600">Navigate</tspan> rust-analyzer<tspan dx="9" fill="#CC1037">•</tspan><tspan dx="9" fill="#24292F" font-weight="600">Check</tspan> cargo<tspan dx="9" fill="#CC1037">•</tspan><tspan dx="9" fill="#24292F" font-weight="600">Test</tspan> nextest<tspan dx="9" fill="#CC1037">•</tspan><tspan dx="9" fill="#24292F" font-weight="600">Verify</tspan> miri/mutants<tspan dx="9" fill="#CC1037">•</tspan><tspan dx="9">MCP &amp; CLI</tspan></text>
+  <text id="capabilities" x="232" y="202" fill="#8B949E"
+        font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14"><tspan fill="#C9D1D9" font-weight="600">Navigate</tspan> rust-analyzer<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9" fill="#C9D1D9" font-weight="600">Check</tspan> cargo<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9" fill="#C9D1D9" font-weight="600">Test</tspan> nextest<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9" fill="#C9D1D9" font-weight="600">Verify</tspan> miri/mutants<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9">MCP &amp; CLI</tspan></text>
 </svg>

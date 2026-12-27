@@ -1,9 +1,6 @@
-<h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
-    <img src="assets/banner-light.svg" alt="erythro" width="100%">
-  </picture>
-</h1>
+<p align="center">
+  <img src="assets/banner.svg" alt="erythro — Rust feedback at agent speed" width="100%">
+</p>
 
 **Your agent thinks. Cargo checks.**
 
