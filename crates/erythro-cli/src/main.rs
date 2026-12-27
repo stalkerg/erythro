@@ -1,0 +1,585 @@
+//! `erythro` CLI and MCP stdio facade.
+mod client;
+mod mcp;
+mod output;
+
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use anyhow::Result;
+use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::{Args, Parser, Subcommand};
+use erythro_cargo::{CargoBackendConfig, RealCargoBackend};
+use erythro_daemon::{DaemonConfig, DaemonServer};
+use erythro_lsp::{LspBackendConfig, RustAnalyzerBackend};
+use erythro_protocol::*;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use client::{capture_client_context, request};
+
+#[derive(Parser)]
+#[command(
+    name = "erythro",
+    version,
+    about = "Rust workspace checks, tests and semantic navigation"
+)]
+struct Cli {
+    /// Unix socket (default: ERYTHRO_SOCKET or the user runtime directory).
+    #[arg(long, global = true, value_name = "PATH")]
+    socket: Option<PathBuf>,
+    /// Workspace root (default: discover from the current directory).
+    #[arg(long, global = true, value_name = "PATH")]
+    root: Option<PathBuf>,
+    /// Print compact JSON (default).
+    #[arg(long, global = true, conflicts_with = "pretty")]
+    json: bool,
+    /// Print human-readable summaries and formatted results.
+    #[arg(long, global = true)]
+    pretty: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Allow build scripts and proc macros for this workspace, or revoke trust.
+    Trust {
+        #[arg(long)]
+        untrust: bool,
+    },
+    /// Show the crate graph, toolchain and semantic state.
+    Overview,
+    /// Inspect this worktree's active jobs and resource usage.
+    Status,
+    /// Pull current diagnostics (authoritative L2 by default).
+    Check(Check),
+    /// Run filtered, crate or workspace tests.
+    Test(Test),
+    /// Fetch the output of a job (default: the latest).
+    Logs {
+        #[arg(long)]
+        job_id: Option<JobId>,
+        #[arg(long)]
+        tail: Option<usize>,
+    },
+    /// Query Rust symbols using 1-based line and column numbers.
+    #[command(subcommand)]
+    Context(Context),
+    /// Cancel a job or all active jobs in this worktree.
+    Cancel {
+        #[arg(long)]
+        job_id: Option<JobId>,
+    },
+    /// Manage the user-level coordinator.
+    #[command(subcommand)]
+    Daemon(Daemon),
+    /// Serve MCP over stdin/stdout.
+    Mcp,
+}
+
+#[derive(Args)]
+struct Build {
+    /// Select one or more packages (repeatable).
+    #[arg(short = 'p', long = "package", value_name = "NAME")]
+    packages: Vec<String>,
+    /// Enable features (repeatable or comma-separated).
+    #[arg(long, value_delimiter = ',')]
+    features: Vec<String>,
+    #[arg(long)]
+    all_features: bool,
+    #[arg(long)]
+    no_default_features: bool,
+    /// Verify files just edited outside the daemon (repeatable).
+    #[arg(long = "touched", value_name = "PATH")]
+    touched_paths: Vec<PathBuf>,
+}
+
+// Reuse protocol enum spellings while still advertising clap's possible values.
+fn choices<T: DeserializeOwned + Clone + Send + Sync + 'static>(
+    names: &'static [&'static str],
+) -> impl TypedValueParser<Value = T> {
+    PossibleValuesParser::new(names.iter().copied())
+        .try_map(|name| serde_json::from_value(Value::String(name)))
+}
+
+#[derive(Args)]
+struct Check {
+    #[command(flatten)]
+    build: Build,
+    /// Run clippy rather than cargo check.
+    #[arg(long)]
+    clippy: bool,
+    #[arg(long, conflicts_with = "packages")]
+    workspace: bool,
+    #[arg(long, group = "targets")]
+    all_targets: bool,
+    #[arg(long, group = "targets")]
+    lib: bool,
+    #[arg(long, group = "targets")]
+    bins: bool,
+    #[arg(long, group = "targets")]
+    tests: bool,
+    /// Explicit target triple; omit to use Cargo's default.
+    #[arg(long)]
+    target: Option<String>,
+    /// L1 is provisional and cannot certify a build.
+    #[arg(long, value_parser = ["l1", "l2"], ignore_case = true)]
+    min_level: Option<String>,
+    #[arg(long)]
+    wait_ms: Option<u64>,
+    #[arg(long, value_parser = choices::<DiagnosticSeverity>(&["error","warning","note","help"]))]
+    severity: Option<DiagnosticSeverity>,
+    #[arg(long)]
+    limit: Option<usize>,
+    #[arg(long, value_name = "REV")]
+    diff_from: Option<RevisionId>,
+    #[arg(long)]
+    force_refresh: bool,
+    /// Permit Cargo to update the lockfile for this explicit request.
+    #[arg(long)]
+    unlocked: bool,
+}
+
+impl Check {
+    fn params(self, ctx: ClientContext) -> DiagnosticsGetParams {
+        let build = self.build;
+        DiagnosticsGetParams {
+            ctx,
+            command: Some(if self.clippy {
+                CheckCommand::Clippy
+            } else {
+                CheckCommand::Check
+            }),
+            workspace: self.workspace.then_some(true),
+            packages: build.packages,
+            features: build.features,
+            all_features: build.all_features,
+            no_default_features: build.no_default_features,
+            touched_paths: build.touched_paths,
+            all_targets: self.all_targets,
+            target_kinds: if self.lib {
+                Some(TargetKindScope::Lib)
+            } else if self.bins {
+                Some(TargetKindScope::Bins)
+            } else if self.tests {
+                Some(TargetKindScope::Tests)
+            } else {
+                None
+            },
+            target_triple: self.target,
+            min_level: self.min_level.map(|s| {
+                if s.eq_ignore_ascii_case("l1") {
+                    CheckLevel::L1
+                } else {
+                    CheckLevel::L2
+                }
+            }),
+            wait_ms: self.wait_ms,
+            severity: self.severity,
+            limit: self.limit,
+            diff_from_revision: self.diff_from,
+            force_refresh: self.force_refresh,
+            lockfile_mode: self.unlocked.then_some(LockfileMode::Unlocked),
+        }
+    }
+}
+
+#[derive(Args)]
+struct Test {
+    #[command(flatten)]
+    build: Build,
+    #[arg(long, value_parser = choices::<TestRunMode>(&["filter","crate","workspace"]))]
+    mode: Option<TestRunMode>,
+    /// Run tests matching this name.
+    #[arg(long)]
+    filter: Option<String>,
+    /// Also run Cargo doctests.
+    #[arg(long)]
+    doctests: bool,
+    #[arg(long)]
+    timeout_ms: Option<u64>,
+}
+
+impl Test {
+    fn params(self, ctx: ClientContext) -> TestsRunParams {
+        let build = self.build;
+        TestsRunParams {
+            ctx,
+            mode: self.mode,
+            filter: self.filter,
+            packages: build.packages,
+            include_doctests: self.doctests,
+            features: build.features,
+            all_features: build.all_features,
+            no_default_features: build.no_default_features,
+            touched_paths: build.touched_paths,
+            timeout_ms: self.timeout_ms,
+            lockfile_mode: None,
+        }
+    }
+}
+
+#[derive(Args, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Position {
+    file: PathBuf,
+    /// 1-based line.
+    line: NonZeroU32,
+    /// 1-based column.
+    col: NonZeroU32,
+}
+
+#[derive(Args, Deserialize)]
+struct Locations {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pos: Position,
+    #[arg(long)]
+    limit: Option<usize>,
+}
+
+#[derive(Subcommand, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Context {
+    /// List declarations in a Rust source file.
+    Outline { path: PathBuf },
+    /// Search symbols, including locked dependencies by default.
+    #[command(name = "search")]
+    SearchApi {
+        query: String,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+        include_deps: Option<bool>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Look up a signature, documentation and definition.
+    Symbol(Position),
+    /// Find references to a symbol.
+    #[command(name = "refs")]
+    References(Locations),
+    /// Find implementations of a trait.
+    #[command(name = "impls")]
+    Implementations(Locations),
+    /// Expand a macro at a source position.
+    #[command(name = "expand")]
+    ExpandMacro(Position),
+}
+
+impl Context {
+    fn request(self, ctx: ClientContext) -> Result<RpcRequest> {
+        match self {
+            Self::Outline { path } => {
+                request("context.outline", ContextOutlineParams { ctx, path })
+            }
+            Self::SearchApi {
+                query,
+                include_deps,
+                limit,
+            } => request(
+                "context.search_api",
+                ContextSearchApiParams {
+                    ctx,
+                    query,
+                    include_deps: include_deps.unwrap_or(true),
+                    limit,
+                },
+            ),
+            Self::Symbol(p) => request(
+                "context.symbol",
+                ContextSymbolParams {
+                    ctx,
+                    file: p.file,
+                    line: p.line.get(),
+                    col: p.col.get(),
+                },
+            ),
+            Self::References(l) => request("context.references", l.params(ctx)),
+            Self::Implementations(l) => request("context.implementations", l.params(ctx)),
+            Self::ExpandMacro(p) => request(
+                "context.expand_macro",
+                ContextExpandMacroParams {
+                    ctx,
+                    file: p.file,
+                    line: p.line.get(),
+                    col: p.col.get(),
+                },
+            ),
+        }
+    }
+}
+
+impl Locations {
+    fn params(self, ctx: ClientContext) -> ContextLocationsParams {
+        ContextLocationsParams {
+            ctx,
+            file: self.pos.file,
+            line: self.pos.line.get(),
+            col: self.pos.col.get(),
+            limit: self.limit,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Daemon {
+    /// Run the coordinator in the foreground.
+    Start {
+        #[arg(long)]
+        lanes_dir: Option<PathBuf>,
+        #[arg(long)]
+        trust_file: Option<PathBuf>,
+        #[arg(long)]
+        debounce_ms: Option<u64>,
+        /// Global CPU budget across worktrees.
+        #[arg(long)]
+        jobs: Option<NonZeroUsize>,
+    },
+    /// Shut down the running daemon without starting a new one.
+    Stop,
+    /// Ping the running daemon without starting a new one.
+    Status,
+}
+
+impl Command {
+    fn request(self, ctx: ClientContext) -> Result<RpcRequest> {
+        match self {
+            Self::Trust { untrust } => request(
+                "workspace.trust",
+                WorkspaceTrustParams {
+                    ctx,
+                    trusted: !untrust,
+                },
+            ),
+            Self::Overview => request("workspace.overview", WorkspaceOverviewParams { ctx }),
+            Self::Status => request("workspace.status", WorkspaceStatusParams { ctx }),
+            Self::Check(check) => request("diagnostics.get", check.params(ctx)),
+            Self::Test(test) => request("tests.run", test.params(ctx)),
+            Self::Logs { job_id, tail } => request(
+                "build.logs",
+                BuildLogsParams {
+                    ctx,
+                    job_id,
+                    tail_lines: tail,
+                },
+            ),
+            Self::Cancel { job_id } => request("job.cancel", JobCancelParams { ctx, job_id }),
+            Self::Context(context) => context.request(ctx),
+            Self::Daemon(Daemon::Stop) => request("daemon.shutdown", json!({})),
+            Self::Daemon(Daemon::Status) => request("daemon.ping", json!({})),
+            Self::Daemon(Daemon::Start { .. }) | Self::Mcp => {
+                unreachable!("servers do not send RPCs")
+            }
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<ExitCode> {
+    let socket = cli.socket.unwrap_or_else(default_socket_path);
+    let command = match cli.command {
+        Command::Mcp => {
+            mcp::serve(&socket, cli.root).await?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Daemon(Daemon::Start {
+            lanes_dir,
+            trust_file,
+            debounce_ms,
+            jobs,
+        }) => {
+            let mut config = DaemonConfig {
+                socket_path: socket,
+                ..Default::default()
+            };
+            if let Some(file) = trust_file {
+                config.trust_file = file;
+            }
+            if let Some(ms) = debounce_ms {
+                config.debounce_ms = ms;
+            }
+            if let Some(jobs) = jobs {
+                config.global_cpu_budget = jobs.get();
+            }
+            let mut cargo_config = CargoBackendConfig::default();
+            if let Some(path) = lanes_dir {
+                cargo_config.lanes_root = path;
+            }
+            let cargo = Arc::new(RealCargoBackend::new(cargo_config));
+            let lsp = Arc::new(RustAnalyzerBackend::new(LspBackendConfig::default()));
+            DaemonServer::new(config, cargo, lsp).run().await?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        command => command,
+    };
+    let req = command.request(capture_client_context(cli.root)?)?;
+    let (result, ok) = match client::call(&socket, &req).await {
+        Ok(result) => {
+            let ok = client::succeeded(&req, &result);
+            (result, ok)
+        }
+        Err(error) => {
+            println!("{}", json!({"error":error}));
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    if cli.pretty {
+        println!("{}", output::pretty(&req.method, result)?);
+    } else {
+        println!("{result}");
+    }
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let mcp = matches!(cli.command, Command::Mcp);
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
+
+    // Only the daemon needs a pool. Keep short-lived shell invocations cheap.
+    let mut runtime = if matches!(cli.command, Command::Daemon(Daemon::Start { .. })) {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    match runtime
+        .enable_all()
+        .build()
+        .map_err(anyhow::Error::from)
+        .and_then(|rt| rt.block_on(run(cli)))
+    {
+        Ok(code) => code,
+        Err(error) => {
+            if mcp {
+                eprintln!("{error:#}");
+            } else {
+                println!("{}", json!({"error": {"message":format!("{error:#}")}}));
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn parse(args: &str) -> Cli {
+        Cli::try_parse_from(std::iter::once("erythro").chain(args.split_whitespace())).unwrap()
+    }
+
+    fn rpc(args: &str) -> RpcRequest {
+        let cli = parse(args);
+        cli.command
+            .request(ClientContext {
+                root: cli.root,
+                ..Default::default()
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn clap_graph_and_global_flags() {
+        Cli::command().debug_assert();
+        let cli = parse(
+            "daemon start --jobs 3 --socket run.sock --lanes-dir lanes --trust-file db --debounce-ms 0",
+        );
+        assert_eq!(cli.socket, Some("run.sock".into()));
+        assert!(
+            matches!(cli.command, Command::Daemon(Daemon::Start { jobs: Some(j), .. }) if j.get() == 3)
+        );
+        assert!(Cli::try_parse_from(["erythro", "daemon", "start", "--jobs", "0"]).is_err());
+        assert_eq!(rpc("daemon stop").method, "daemon.shutdown");
+        assert_eq!(rpc("daemon status").method, "daemon.ping");
+        assert_eq!(rpc("trust --untrust --json").params["trusted"], false);
+        assert_eq!(rpc("logs --job-id 8 --tail 10").params["tail_lines"], 10);
+        assert_eq!(rpc("cancel --job-id 8").params["job_id"], "8");
+    }
+
+    #[test]
+    fn check_maps_spec_and_rejects_ambiguous_targets() {
+        let req = rpc(
+            "--root /repo check --clippy --package a -p b --lib --target host --features one,two --no-default-features --min-level l1 --wait-ms 17 --severity warning --limit 2 --diff-from 9 --force-refresh --touched a.rs --touched b.rs --unlocked",
+        );
+        assert_eq!(req.method, "diagnostics.get");
+        let p: DiagnosticsGetParams = serde_json::from_value(req.params).unwrap();
+        assert_eq!(p.ctx.root, Some("/repo".into()));
+        assert_eq!(p.command, Some(CheckCommand::Clippy));
+        assert_eq!(p.packages, ["a", "b"]);
+        assert_eq!(p.target_kinds, Some(TargetKindScope::Lib));
+        assert_eq!(p.target_triple.as_deref(), Some("host"));
+        assert_eq!(p.features, ["one", "two"]);
+        assert_eq!(p.min_level, Some(CheckLevel::L1));
+        assert_eq!(p.severity, Some(DiagnosticSeverity::Warning));
+        assert_eq!(p.touched_paths.len(), 2);
+        assert_eq!(p.diff_from_revision, Some(9));
+        assert_eq!(p.lockfile_mode, Some(LockfileMode::Unlocked));
+        assert!(Cli::try_parse_from(["erythro", "check", "--lib", "--all-targets"]).is_err());
+        assert!(Cli::try_parse_from(["erythro", "check", "--workspace", "-p", "a"]).is_err());
+        assert_eq!(
+            rpc("check --workspace --all-targets").params["workspace"],
+            true
+        );
+    }
+
+    #[test]
+    fn test_and_context_mapping() {
+        let req = rpc(
+            "test --mode filter --filter smoke -p leaf --doctests --all-features --timeout-ms 200 --touched lib.rs",
+        );
+        assert_eq!(req.method, "tests.run");
+        let p: TestsRunParams = serde_json::from_value(req.params).unwrap();
+        assert_eq!(p.mode, Some(TestRunMode::Filter));
+        assert_eq!(p.filter.as_deref(), Some("smoke"));
+        assert!(p.all_features && p.include_doctests);
+        assert_eq!(p.timeout_ms, Some(200));
+        assert_eq!(rpc("context refs lib.rs 3 8 --limit 2").params["col"], 8);
+        assert_eq!(
+            rpc("context search Foo --include-deps=false").params["include_deps"],
+            false
+        );
+        assert_eq!(
+            rpc("context outline src/lib.rs").params["path"],
+            "src/lib.rs"
+        );
+        assert!(Cli::try_parse_from(["erythro", "context", "symbol", "lib.rs", "0", "1"]).is_err());
+    }
+
+    #[test]
+    fn replay_harness_help_lists_legacy_and_real_modes() {
+        let output = std::process::Command::new("python3")
+            .arg("-B")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../benchmarks/scripts/wf_replay_harness.py"
+            ))
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let help = String::from_utf8(output.stdout).unwrap();
+        for option in [
+            "--erythro-bin",
+            "baseline",
+            "simulated-erythro",
+            "both",
+            "erythro",
+            "all",
+        ] {
+            assert!(help.contains(option), "missing {option}");
+        }
+    }
+}

@@ -1,0 +1,392 @@
+//! JSON-RPC 2.0 wire types and method request/response payloads for the `erythro` daemon.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::types::*;
+
+/// Default Unix socket filename inside `$XDG_RUNTIME_DIR` (or fallback user runtime dir).
+pub const DEFAULT_SOCKET_NAME: &str = "erythro.sock";
+
+/// Resolve the default daemon Unix socket path without touching global `/tmp` when XDG_RUNTIME_DIR is set.
+pub fn default_socket_path() -> PathBuf {
+    if let Ok(path) = std::env::var("ERYTHRO_SOCKET")
+        && !path.is_empty()
+    {
+        return PathBuf::from(path);
+    }
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join(DEFAULT_SOCKET_NAME);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home)
+        .join(".local")
+        .join("state")
+        .join("erythro")
+        .join(DEFAULT_SOCKET_NAME)
+}
+
+/// JSON-RPC 2.0 request envelope (newline-delimited JSON over Unix domain socket).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub jsonrpc: String,
+    pub id: Value,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+impl RpcRequest {
+    pub fn new(id: impl Into<Value>, method: impl Into<String>, params: Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id: id.into(),
+            method: method.into(),
+            params,
+        }
+    }
+}
+
+/// JSON-RPC 2.0 error object.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+/// JSON-RPC 2.0 response envelope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub jsonrpc: String,
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+impl RpcResponse {
+    pub fn ok(id: Value, result: Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(id: Value, code: i64, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: None,
+            error: Some(RpcError {
+                code,
+                message: message.into(),
+                data: None,
+            }),
+        }
+    }
+}
+
+/// Common request context forwarded by every CLI/MCP client.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClientContext {
+    #[serde(default)]
+    pub root: Option<PathBuf>,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceTrustParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    #[serde(default = "default_true")]
+    pub trusted: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceTrustResponse {
+    pub worktree_id: WorktreeId,
+    pub root: PathBuf,
+    pub trusted: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceOverviewParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceOverviewResponse {
+    pub worktree_id: WorktreeId,
+    pub root: PathBuf,
+    pub trusted: bool,
+    pub revision_id: RevisionId,
+    pub toolchain_identity: ToolchainIdentity,
+    pub semantic_state: SemanticState,
+    pub crates: Vec<CrateInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceStatusParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceStatusResponse {
+    pub worktree_id: WorktreeId,
+    pub root: PathBuf,
+    pub trusted: bool,
+    pub revision_id: RevisionId,
+    pub semantic_state: SemanticState,
+    pub active_jobs: Vec<JobId>,
+    pub lane_states: Vec<LaneStatus>,
+    pub total_pss_mb: u64,
+    pub disk_mb: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiagnosticsGetParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    #[serde(default)]
+    pub touched_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub command: Option<CheckCommand>,
+    #[serde(default)]
+    pub packages: Vec<String>,
+    #[serde(default)]
+    pub workspace: Option<bool>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub all_features: bool,
+    #[serde(default)]
+    pub no_default_features: bool,
+    #[serde(default)]
+    pub all_targets: bool,
+    #[serde(default)]
+    pub target_kinds: Option<TargetKindScope>,
+    #[serde(default)]
+    pub target_triple: Option<String>,
+    #[serde(default)]
+    pub min_level: Option<CheckLevel>,
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+    #[serde(default)]
+    pub severity: Option<DiagnosticSeverity>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub diff_from_revision: Option<RevisionId>,
+    #[serde(default)]
+    pub force_refresh: bool,
+    #[serde(default)]
+    pub lockfile_mode: Option<LockfileMode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsGetResponse {
+    pub check_spec_id: CheckSpecId,
+    pub requested_revision: RevisionId,
+    pub current_revision: RevisionId,
+    pub scope: String,
+    pub completeness: Completeness,
+    pub source: CheckLevel,
+    pub authoritative: bool,
+    pub status: DiagnosticStatus,
+    pub summary: DiagnosticsSummary,
+    pub diagnostics: Vec<Diagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_error: Option<BuildErrorInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<JobId>,
+    pub duration_ms: u64,
+    pub from_cache: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuildLogsParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    #[serde(default)]
+    pub job_id: Option<JobId>,
+    #[serde(default)]
+    pub tail_lines: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildLogsResponse {
+    pub job_id: JobId,
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TestsRunParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    #[serde(default)]
+    pub touched_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub mode: Option<TestRunMode>,
+    #[serde(default)]
+    pub filter: Option<String>,
+    #[serde(default)]
+    pub packages: Vec<String>,
+    #[serde(default)]
+    pub include_doctests: bool,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub all_features: bool,
+    #[serde(default)]
+    pub no_default_features: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub lockfile_mode: Option<LockfileMode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestsRunResponse {
+    pub revision_id: RevisionId,
+    pub check_spec_id: CheckSpecId,
+    pub backend: String,
+    pub complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    pub summary: TestSummary,
+    pub tests: Vec<TestCaseResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_error: Option<BuildErrorInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<JobId>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContextOutlineParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextOutlineResponse {
+    pub revision_id: RevisionId,
+    pub items: Vec<SymbolItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContextSearchApiParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    pub query: String,
+    #[serde(default = "default_true")]
+    pub include_deps: bool,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextSearchApiResponse {
+    pub revision_id: RevisionId,
+    pub matches: Vec<SymbolItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PositionTarget {
+    pub file: PathBuf,
+    pub line: u32,
+    pub col: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextSymbolParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    pub file: PathBuf,
+    pub line: u32,
+    pub col: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextSymbolResponse {
+    pub revision_id: RevisionId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docs: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub definition: Option<LocationItem>,
+    pub callers_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextLocationsParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    pub file: PathBuf,
+    pub line: u32,
+    pub col: u32,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextLocationsResponse {
+    pub revision_id: RevisionId,
+    pub locations: Vec<LocationItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextExpandMacroParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    pub file: PathBuf,
+    pub line: u32,
+    pub col: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextExpandMacroResponse {
+    pub revision_id: RevisionId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JobCancelParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    #[serde(default)]
+    pub job_id: Option<JobId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobCancelResponse {
+    pub cancelled: Vec<JobId>,
+}

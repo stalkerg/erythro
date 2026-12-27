@@ -1,0 +1,593 @@
+//! Result identity is a JobKey; serialization is by the much coarser ArtifactLane.
+//! Lane transitions, joins, publication and cancellation share one short lock.
+//! No backend call, semaphore wait, or filesystem operation holds that lock.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Result, bail, ensure};
+use erythro_protocol::*;
+use tokio::sync::{Semaphore, watch};
+use tokio::time::timeout;
+
+use crate::watcher::index_locked;
+use crate::workspace::Workspace;
+
+const HISTORY: usize = 16;
+const LOGS: usize = 32;
+
+pub(crate) enum Priority {
+    Speculative,
+    Explicit,
+    Refresh,
+}
+
+pub(crate) struct Work {
+    pub tree: Arc<Workspace>,
+    pub snapshot: WorkspaceSnapshot,
+    pub spec: CheckSpec,
+    pub env: BTreeMap<String, String>,
+    pub touched: Vec<PathBuf>,
+    pub tests: Option<TestsRunParams>,
+}
+
+impl Work {
+    fn lane(&self) -> ArtifactLane {
+        ArtifactLane {
+            worktree_id: self.tree.id.clone(),
+            toolchain_id: self.spec.toolchain_id.clone(),
+            purpose: if self.tests.is_some() {
+                LanePurpose::L3Test
+            } else {
+                LanePurpose::L2CheckClippy
+            },
+        }
+    }
+
+    pub fn response(&self, status: DiagnosticStatus) -> DiagnosticsGetResponse {
+        diagnostics_response(&self.spec, self.snapshot.revision_id, status)
+    }
+}
+
+pub(crate) fn diagnostics_response(
+    spec: &CheckSpec,
+    revision: RevisionId,
+    status: DiagnosticStatus,
+) -> DiagnosticsGetResponse {
+    DiagnosticsGetResponse {
+        check_spec_id: if status == DiagnosticStatus::UntrustedWorkspace {
+            String::new()
+        } else {
+            spec.id()
+        },
+        requested_revision: revision,
+        current_revision: revision,
+        scope: spec.scope_label(),
+        completeness: spec.completeness(),
+        source: CheckLevel::L2,
+        authoritative: matches!(status, DiagnosticStatus::Ok | DiagnosticStatus::Failed),
+        status,
+        summary: DiagnosticsSummary::default(),
+        diagnostics: vec![],
+        build_error: None,
+        job_id: None,
+        duration_ms: 0,
+        from_cache: false,
+    }
+}
+
+type Check = Arc<DiagnosticsGetResponse>;
+
+enum Outcome {
+    Check(Check),
+    Tests(Box<TestsRunResponse>),
+    Superseded,
+    Error(String),
+}
+
+struct Job {
+    id: JobId,
+    key: JobKey,
+    work: Work,
+    cancel: watch::Sender<bool>,
+    done: watch::Sender<Option<Arc<Outcome>>>,
+}
+
+impl Job {
+    async fn wait(&self) -> Arc<Outcome> {
+        let mut rx = self.done.subscribe();
+        // The job itself owns the sender, including when all clients time out.
+        rx.wait_for(Option::is_some)
+            .await
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone()
+    }
+
+    fn finish(&self, result: Outcome) {
+        self.done.send_replace(Some(Arc::new(result)));
+    }
+
+    async fn diagnostics(&self, wait: Duration) -> Result<DiagnosticsGetResponse> {
+        let status = match timeout(wait, self.wait()).await {
+            Ok(result) => match result.as_ref() {
+                Outcome::Check(check) => return Ok((**check).clone()),
+                Outcome::Error(err) => bail!("{err}"),
+                Outcome::Superseded => DiagnosticStatus::Superseded,
+                Outcome::Tests(_) => unreachable!(),
+            },
+            Err(_) => DiagnosticStatus::Timeout,
+        };
+        let mut response = self.work.response(status);
+        response.job_id = Some(self.id.clone());
+        response.current_revision = self.work.tree.revision();
+        Ok(response)
+    }
+}
+
+pub(crate) struct Ticket(Admission);
+
+enum Admission {
+    Cached(Check),
+    Job(Arc<Job>),
+}
+
+impl Ticket {
+    pub async fn diagnostics(self, wait: Duration) -> Result<DiagnosticsGetResponse> {
+        match self.0 {
+            Admission::Cached(check) => {
+                let mut result = (*check).clone();
+                result.from_cache = true;
+                Ok(result)
+            }
+            Admission::Job(job) => job.diagnostics(wait).await,
+        }
+    }
+
+    pub async fn tests(self) -> Result<TestsRunResponse> {
+        let Admission::Job(job) = self.0 else {
+            unreachable!()
+        };
+        match job.wait().await.as_ref() {
+            Outcome::Tests(response) => Ok((**response).clone()),
+            Outcome::Superseded => {
+                bail!("test run superseded by workspace edits or a newer request")
+            }
+            Outcome::Error(err) => bail!("{err}"),
+            Outcome::Check(_) => unreachable!(),
+        }
+    }
+}
+
+struct Slot {
+    job: Arc<Job>,
+    explicit: bool,
+}
+
+impl Slot {
+    fn matches(&self, key: &JobKey) -> bool {
+        &self.job.key == key && !*self.job.cancel.borrow()
+    }
+}
+
+#[derive(Default)]
+struct Lane {
+    active: Option<Slot>,
+    pending: Option<Slot>,
+}
+
+impl Lane {
+    fn preempt_speculation(&self) {
+        if let Some(active) = &self.active
+            && !active.explicit
+        {
+            active.job.cancel.send_replace(true);
+        }
+    }
+
+    fn join_check(&mut self, key: &JobKey, explicit: bool) -> Option<Arc<Job>> {
+        // Promote the matching active check instead of killing it. When joining
+        // the pending one, first free the lane from any older speculative run.
+        let slot = if let Some(active) = self.active.as_mut().filter(|s| s.matches(key)) {
+            active
+        } else {
+            if explicit {
+                self.preempt_speculation();
+            }
+            self.pending.as_mut().filter(|s| s.matches(key))?
+        };
+        slot.explicit |= explicit;
+        Some(slot.job.clone())
+    }
+}
+
+#[derive(Default)]
+struct State {
+    lanes: HashMap<ArtifactLane, Lane>,
+    history: HashMap<(WorktreeId, CheckSpecId), VecDeque<Check>>,
+    logs: HashMap<WorktreeId, VecDeque<BuildLogRecord>>,
+    next_id: u64,
+    closed: bool,
+}
+
+pub(crate) struct Scheduler {
+    cargo: Arc<dyn CargoBackend>,
+    state: Mutex<State>,
+    cpu: Semaphore,
+    budget: usize,
+    gc: tokio::sync::Mutex<()>,
+}
+
+impl Scheduler {
+    pub fn new(cargo: Arc<dyn CargoBackend>, budget: usize) -> Arc<Self> {
+        let budget = budget.clamp(1, Semaphore::MAX_PERMITS.min(u32::MAX as usize));
+        Arc::new(Self {
+            cargo,
+            state: Mutex::default(),
+            cpu: Semaphore::new(budget),
+            budget,
+            gc: tokio::sync::Mutex::default(),
+        })
+    }
+
+    pub fn submit(self: &Arc<Self>, work: Work, priority: Priority) -> Result<Ticket> {
+        let explicit = !matches!(priority, Priority::Speculative);
+        let lane_id = work.lane();
+        let key = JobKey {
+            worktree_id: work.tree.id.clone(),
+            source_generation: work.snapshot.revision_id,
+            check_spec_id: work.spec.id(),
+        };
+        let mut state = self.state.lock().unwrap();
+        ensure!(!state.closed, "daemon is shutting down");
+        if work.tests.is_none() {
+            let series = (key.worktree_id.clone(), key.check_spec_id.clone());
+            if let Some(history) = state.history.get_mut(&series) {
+                if matches!(priority, Priority::Refresh) {
+                    // A failed refresh must not leave an earlier green available.
+                    history.retain(|c| c.requested_revision != key.source_generation);
+                } else if work.tree.revision() == key.source_generation
+                    && let Some(hit) = history
+                        .iter()
+                        .find(|c| c.requested_revision == key.source_generation)
+                {
+                    return Ok(Ticket(Admission::Cached(hit.clone())));
+                }
+            }
+            if let Some(lane) = state.lanes.get_mut(&lane_id)
+                && let Some(job) = lane.join_check(&key, explicit)
+            {
+                return Ok(Ticket(Admission::Job(job)));
+            }
+        } else {
+            // Tests have their own artifacts, but on a small CPU budget they
+            // can still queue behind speculation for the same worktree.
+            let l2 = ArtifactLane {
+                purpose: LanePurpose::L2CheckClippy,
+                ..lane_id.clone()
+            };
+            if let Some(lane) = state.lanes.get_mut(&l2) {
+                lane.preempt_speculation();
+                if let Some(slot) = lane.pending.take_if(|s| !s.explicit) {
+                    slot.job.finish(Outcome::Superseded);
+                }
+            }
+        }
+
+        state.next_id += 1;
+        let job = Arc::new(Job {
+            id: format!("{}-{}", std::process::id(), state.next_id),
+            key,
+            work,
+            cancel: watch::Sender::new(false),
+            done: watch::Sender::new(None),
+        });
+        let slot = Slot {
+            job: job.clone(),
+            explicit,
+        };
+        let lane = state.lanes.entry(lane_id.clone()).or_default();
+        if lane.active.is_some() {
+            if !explicit && lane.pending.as_ref().is_some_and(|s| s.explicit) {
+                job.finish(Outcome::Superseded);
+            } else if let Some(old) = lane.pending.replace(slot) {
+                old.job.finish(Outcome::Superseded);
+            }
+        } else {
+            lane.active = Some(slot);
+            tokio::spawn(self.clone().run_lane(lane_id, job.clone()));
+        }
+        Ok(Ticket(Admission::Job(job)))
+    }
+
+    async fn run_lane(self: Arc<Self>, lane_id: ArtifactLane, mut job: Arc<Job>) {
+        loop {
+            // Isolate a backend panic so its lane can still drain and shut down.
+            let scheduler = self.clone();
+            let run = job.clone();
+            let outcome = match tokio::spawn(async move { scheduler.execute(&run).await }).await {
+                Ok(Ok(value)) => value,
+                Ok(Err(err)) => Outcome::Error(err.to_string()),
+                Err(err) => Outcome::Error(err.to_string()),
+            };
+            let mut state = self.state.lock().unwrap();
+            if *job.cancel.borrow() {
+                job.finish(Outcome::Error(BackendError::Cancelled.to_string()));
+            } else {
+                if let Outcome::Check(check) = &outcome
+                    && check.authoritative
+                {
+                    let series = (job.key.worktree_id.clone(), job.key.check_spec_id.clone());
+                    let history = state.history.entry(series).or_default();
+                    history.push_front(check.clone());
+                    history.truncate(HISTORY);
+                }
+                job.finish(outcome);
+            }
+
+            // Only advance after the backend has reaped the cancelled process.
+            let lane = state.lanes.get_mut(&lane_id).unwrap();
+            lane.active = lane.pending.take();
+            let Some(next) = &lane.active else { return };
+            job = next.job.clone();
+        }
+    }
+
+    async fn execute(&self, job: &Job) -> Result<Outcome> {
+        let mut cancel = job.cancel.subscribe();
+        let work = &job.work;
+        let lane = work.lane();
+        let (jobs, speculative) = {
+            let state = self.state.lock().unwrap();
+            let count = state.lanes.values().filter(|v| v.active.is_some()).count();
+            // Leave room for another worktree even when the first job arrives alone.
+            let jobs = (self.budget / count.max(2)).max(1);
+            let speculative = !state.lanes[&lane].active.as_ref().unwrap().explicit;
+            (jobs, speculative)
+        };
+        let _permits = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|stop| *stop) => return Err(BackendError::Cancelled.into()),
+            permits = self.cpu.acquire_many(jobs as u32) => permits?,
+        };
+        // A GC pass that took its active-lane snapshot before our admission must
+        // finish first. Any later pass will already see our lane in that snapshot.
+        drop(self.gc.lock().await);
+        let start = work.tree.scan(self.cargo.as_ref(), &work.touched).await?;
+        if changed(&work.snapshot, &start)
+            || (speculative && (start.git_index_locked || index_locked(&work.tree.root).await))
+        {
+            return Ok(Outcome::Superseded);
+        }
+        if *cancel.borrow() {
+            return Err(BackendError::Cancelled.into());
+        }
+
+        let generation = work.tree.changes.generation();
+        let outcome = if let Some(params) = &work.tests {
+            let req = L3RunRequest {
+                job_id: job.id.clone(),
+                root: work.tree.root.clone(),
+                spec: work.spec.clone(),
+                lane,
+                env: work.env.clone(),
+                mode: params.mode.unwrap_or_else(|| {
+                    if params.filter.is_some() {
+                        TestRunMode::Filter
+                    } else if !params.packages.is_empty() {
+                        TestRunMode::Crate
+                    } else {
+                        TestRunMode::Workspace
+                    }
+                }),
+                filter: params.filter.clone(),
+                include_doctests: params.include_doctests,
+                jobs,
+                timeout_ms: params.timeout_ms,
+            };
+            let result = self.cargo.run_l3(req, cancel).await?;
+            self.log(job, result.log);
+            let compact_tests: Vec<TestCaseResult> = result
+                .tests
+                .into_iter()
+                .filter(|case| {
+                    case.status != TestOutcome::Passed || case.binary_id.starts_with("doctest")
+                })
+                .collect();
+            Outcome::Tests(Box::new(TestsRunResponse {
+                revision_id: start.revision_id,
+                check_spec_id: job.key.check_spec_id.clone(),
+                backend: result.backend,
+                complete: result.complete,
+                selection_reason: result.selection_reason,
+                fallback_reason: result.fallback_reason,
+                summary: result.summary,
+                tests: compact_tests,
+                build_error: result.build_error,
+                job_id: Some(job.id.clone()),
+            }))
+        } else {
+            let req = L2RunRequest {
+                job_id: job.id.clone(),
+                spec: work.spec.clone(),
+                lane,
+                env: work.env.clone(),
+                jobs,
+                // A client's wait budget is not a deadline for a shared build.
+                timeout_ms: None,
+            };
+            let result = self.cargo.run_l2(req, cancel).await?;
+            self.log(job, result.log);
+            let mut response = work.response(result.status);
+            response.job_id = Some(job.id.clone());
+            response.diagnostics = result.diagnostics;
+            response.build_error = result.build_error;
+            response.duration_ms = result.duration_ms;
+            Outcome::Check(Arc::new(response))
+        };
+
+        let end = work.tree.scan(self.cargo.as_ref(), &work.touched).await?;
+        if changed(&start, &end) || generation != work.tree.changes.generation() {
+            return Ok(Outcome::Superseded);
+        }
+        Ok(outcome)
+    }
+
+    pub fn baseline(&self, tree: &str, spec: &str, revision: RevisionId) -> Option<Check> {
+        self.state
+            .lock()
+            .unwrap()
+            .history
+            .get(&(tree.to_owned(), spec.to_owned()))?
+            .iter()
+            .find(|c| c.requested_revision == revision)
+            .cloned()
+    }
+
+    fn log(&self, job: &Job, log: BuildLogRecord) {
+        let mut state = self.state.lock().unwrap();
+        if !*job.cancel.borrow() {
+            let logs = state.logs.entry(job.key.worktree_id.clone()).or_default();
+            logs.push_front(log);
+            logs.truncate(LOGS);
+        }
+    }
+
+    pub fn logs(&self, tree: &str, params: &BuildLogsParams) -> Result<BuildLogsResponse> {
+        let record = self
+            .state
+            .lock()
+            .unwrap()
+            .logs
+            .get(tree)
+            .and_then(|logs| {
+                logs.iter()
+                    .find(|l| params.job_id.as_ref().is_none_or(|id| *id == l.job_id))
+            })
+            .cloned();
+        let Some(log) = record else {
+            bail!("no matching build log for this workspace")
+        };
+        Ok(BuildLogsResponse {
+            job_id: log.job_id,
+            command: log.command,
+            exit_code: log.exit_code,
+            stdout_tail: tail(log.stdout_tail, params.tail_lines),
+            stderr_tail: tail(log.stderr_tail, params.tail_lines),
+        })
+    }
+
+    pub async fn status(&self, tree: &str) -> Vec<LaneStatus> {
+        let lanes: Vec<_> = self
+            .state
+            .lock()
+            .unwrap()
+            .lanes
+            .iter()
+            .filter(|(id, _)| id.worktree_id == tree)
+            .map(|(id, lane)| {
+                (
+                    id.clone(),
+                    lane.active.as_ref().map(|a| a.job.id.clone()),
+                    lane.pending.is_some(),
+                )
+            })
+            .collect();
+        let mut result = Vec::new();
+        for (id, active_job, pending) in lanes {
+            result.push(LaneStatus {
+                lane: id.dir_name(),
+                active_job,
+                pending,
+                disk_mb: self.cargo.lane_disk_mb(&id).await,
+            });
+        }
+        result.sort_by(|a, b| a.lane.cmp(&b.lane));
+        result
+    }
+
+    pub async fn gc(&self) -> Result<()> {
+        let _guard = self.gc.lock().await;
+        let active: Vec<_> = self
+            .state
+            .lock()
+            .unwrap()
+            .lanes
+            .iter()
+            .filter(|(_, lane)| lane.active.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.cargo.gc_lanes(&active).await?;
+        Ok(())
+    }
+
+    pub fn cancel(&self, tree: &str, id: Option<&str>) -> Vec<JobId> {
+        let mut state = self.state.lock().unwrap();
+        cancel_matching(&mut state, Some(tree), id)
+            .into_iter()
+            .map(|job| job.id.clone())
+            .collect()
+    }
+
+    pub async fn revoke(&self, tree: &str) {
+        let jobs = {
+            let mut state = self.state.lock().unwrap();
+            state.history.retain(|(id, _), _| id != tree);
+            state.logs.remove(tree);
+            cancel_matching(&mut state, Some(tree), None)
+        };
+        for job in jobs {
+            job.wait().await;
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        let jobs = {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            cancel_matching(&mut state, None, None)
+        };
+        for job in jobs {
+            job.wait().await;
+        }
+    }
+}
+
+fn cancel_matching(state: &mut State, tree: Option<&str>, id: Option<&str>) -> Vec<Arc<Job>> {
+    let mut cancelled = vec![];
+    for (lane_id, lane) in &mut state.lanes {
+        if tree.is_some_and(|root| lane_id.worktree_id != root) {
+            continue;
+        }
+        if let Some(active) = &lane.active
+            && id.is_none_or(|id| id == active.job.id)
+        {
+            active.job.cancel.send_replace(true);
+            cancelled.push(active.job.clone());
+        }
+        if lane
+            .pending
+            .as_ref()
+            .is_some_and(|p| id.is_none_or(|id| id == p.job.id))
+        {
+            let pending = lane.pending.take().unwrap().job;
+            pending.finish(Outcome::Error(BackendError::Cancelled.to_string()));
+            cancelled.push(pending);
+        }
+    }
+    cancelled
+}
+
+fn changed(old: &WorkspaceSnapshot, new: &WorkspaceSnapshot) -> bool {
+    old.revision_id != new.revision_id || old.content_digest != new.content_digest
+}
+
+fn tail(text: String, limit: Option<usize>) -> String {
+    let Some(limit) = limit else { return text };
+    let mut lines: Vec<_> = text.lines().rev().take(limit).collect();
+    lines.reverse();
+    lines.join("\n")
+}

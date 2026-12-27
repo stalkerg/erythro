@@ -1,0 +1,364 @@
+//! Stateless MCP facade. Only framed JSON-RPC replies belong on stdout.
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use anyhow::{Context as _, Result, bail, ensure};
+use erythro_protocol::{
+    BuildLogsParams, CheckCommand, DiagnosticsGetParams, RpcRequest, RpcResponse, TestsRunParams,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::task::JoinSet;
+
+use crate::client::{self, capture_client_context, request};
+use crate::{Command, Context};
+
+fn tool(name: &str, description: &str, mut properties: Value, required: &[&str]) -> Value {
+    properties["root"] = json!({"type": "string", "description": "Workspace root; defaults to the client workspace."});
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {"type":"object", "properties":properties, "required":required, "additionalProperties":false}
+    })
+}
+
+static TOOLS: LazyLock<[Value; 5]> = LazyLock::new(|| {
+    let string = json!({"type":"string"});
+    let strings = json!({"type":"array","items":string});
+    let flag = json!({"type":"boolean"});
+    let number = json!({"type":"integer","minimum":0});
+    let position = json!({"type":"integer","minimum":1});
+    [
+        tool(
+            "rust_workspace",
+            "Inspect crates or job status; trust a reviewed workspace once (trusted=false revokes).",
+            json!({"action":{"type":"string","enum":["overview","status","trust"]},"trusted":flag}),
+            &["action"],
+        ),
+        tool(
+            "rust_check",
+            "Check or lint the workspace or packages. Pass touched_paths after edits. Only authoritative L2 is final.",
+            json!({
+                "command":{"type":"string","enum":["check","clippy"]},
+                "packages":strings,"all_targets":flag,"features":strings,
+                "all_features":flag,"no_default_features":flag,"touched_paths":strings,
+                "min_level":{"type":"string","enum":["L2","L1"]},"wait_ms":number,
+                "severity":{"type":"string","enum":["error","warning","note","help"]},
+                "limit":number,"diff_from_revision":number,"force_refresh":flag
+            }),
+            &[],
+        ),
+        tool(
+            "rust_test",
+            "Run a test filter, packages or the workspace. Doctests are opt-in. Pass touched_paths after edits.",
+            json!({
+                "mode":{"type":"string","enum":["filter","crate","workspace"]},
+                "filter":string,"packages":strings,"include_doctests":flag,"features":strings,
+                "all_features":flag,"no_default_features":flag,"touched_paths":strings,"timeout_ms":number
+            }),
+            &[],
+        ),
+        tool(
+            "rust_context",
+            "Use path for outline, query for search_api, or file and 1-based line/col for other queries.",
+            json!({
+                "kind":{"type":"string","enum":["outline","search_api","symbol","references","implementations","expand_macro"]},
+                "path":string,"file":string,"line":position,"col":position,"query":string,"include_deps":flag,"limit":number
+            }),
+            &["kind"],
+        ),
+        tool(
+            "rust_logs",
+            "Tail the latest or specified job, or cancel a job (omit job_id to cancel all in this worktree).",
+            json!({"action":{"type":"string","enum":["logs","cancel"]},"job_id":string,"tail_lines":number}),
+            &[],
+        ),
+    ]
+});
+
+fn tool_request(name: &str, mut args: Value, default_root: Option<&Path>) -> Result<RpcRequest> {
+    let schema = TOOLS
+        .iter()
+        .find(|tool| tool["name"] == name)
+        .context("unknown tool")?;
+    let fields = args
+        .as_object_mut()
+        .context("arguments must be an object")?;
+    // Never let tool arguments inject cwd, env, lockfile_mode or future RPC-only fields.
+    for (key, value) in fields.iter() {
+        ensure!(
+            !schema["inputSchema"]["properties"][key].is_null(),
+            "unknown argument: {key}"
+        );
+        ensure!(!value.is_null(), "null is not a valid value for {key}");
+    }
+    let root = fields
+        .remove("root")
+        .map(serde_json::from_value)
+        .transpose()?
+        .or_else(|| default_root.map(Path::to_owned));
+    let ctx = capture_client_context(root)?;
+    match name {
+        "rust_workspace" => match args["action"].as_str() {
+            Some("trust") => {
+                let trusted = args
+                    .get("trusted")
+                    .map(|v| v.as_bool().context("trusted must be a boolean"))
+                    .transpose()?
+                    .unwrap_or(true);
+                Command::Trust { untrust: !trusted }.request(ctx)
+            }
+            Some("overview") => Command::Overview.request(ctx),
+            Some("status") => Command::Status.request(ctx),
+            _ => bail!("expected action overview, status or trust"),
+        },
+        "rust_check" => {
+            let mut p: DiagnosticsGetParams = serde_json::from_value(args)?;
+            ensure!(
+                matches!(
+                    p.command,
+                    None | Some(CheckCommand::Check | CheckCommand::Clippy)
+                ),
+                "expected command check or clippy"
+            );
+            p.ctx = ctx;
+            request("diagnostics.get", p)
+        }
+        "rust_test" => {
+            let mut p: TestsRunParams = serde_json::from_value(args)?;
+            p.ctx = ctx;
+            request("tests.run", p)
+        }
+        "rust_context" => serde_json::from_value::<Context>(args)?.request(ctx),
+        "rust_logs" => {
+            let action = fields.remove("action").unwrap_or_else(|| json!("logs"));
+            let p: BuildLogsParams = serde_json::from_value(args)?;
+            match action.as_str() {
+                Some("cancel") => Command::Cancel { job_id: p.job_id }.request(ctx),
+                Some("logs") => Command::Logs {
+                    job_id: p.job_id,
+                    tail: p.tail_lines,
+                }
+                .request(ctx),
+                _ => bail!("expected action logs or cancel"),
+            }
+        }
+        _ => bail!("unknown tool"),
+    }
+}
+
+fn content(payload: Value, error: bool) -> Value {
+    json!({"content":[{"type":"text","text":payload.to_string()}],"isError":error})
+}
+
+async fn call(socket: &Path, root: Option<&Path>, name: &str, args: Value) -> Value {
+    let req = match tool_request(name, args, root) {
+        Ok(req) => req,
+        Err(error) => return content(json!({"error":{"message":error.to_string()}}), true),
+    };
+    match client::call(socket, &req).await {
+        Ok(value) => {
+            let error = !client::succeeded(&req, &value);
+            content(value, error)
+        }
+        Err(error) => content(json!({"error":error}), true),
+    }
+}
+
+async fn dispatch(socket: &Path, root: Option<&Path>, line: &[u8]) -> Option<RpcResponse> {
+    let Ok(mut message) = serde_json::from_slice::<Value>(line) else {
+        return Some(RpcResponse::err(Value::Null, -32700, "Parse error"));
+    };
+    if message["jsonrpc"] != "2.0" || !message["method"].is_string() {
+        return Some(RpcResponse::err(Value::Null, -32600, "Invalid Request"));
+    }
+    // No reply or side effects for notifications, including notifications/initialized.
+    let id = message.get("id")?.clone();
+    if !id.is_string() && !id.is_i64() && !id.is_u64() {
+        return Some(RpcResponse::err(Value::Null, -32600, "Invalid request ID"));
+    }
+    let mut params = message
+        .get_mut("params")
+        .map(Value::take)
+        .unwrap_or_else(|| json!({}));
+    if !params.is_object() {
+        return Some(RpcResponse::err(id, -32602, "Expected object params"));
+    }
+    let value = match message["method"].as_str()? {
+        "initialize" => {
+            let version = params["protocolVersion"]
+                .as_str()
+                .filter(|v| matches!(*v, "2025-03-26" | "2025-06-18" | "2025-11-25"))
+                .unwrap_or("2024-11-05");
+            json!({
+                "protocolVersion":version,
+                "capabilities":{"tools":{}},
+                "serverInfo":{"name":"erythro","version":env!("CARGO_PKG_VERSION")}
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools":*TOOLS}),
+        "tools/call" => {
+            let args = params
+                .get_mut("arguments")
+                .map(Value::take)
+                .unwrap_or_else(|| json!({}));
+            let Some(name) = params["name"].as_str() else {
+                return Some(RpcResponse::err(id, -32602, "Missing tool name"));
+            };
+            call(socket, root, name, args).await
+        }
+        _ => return Some(RpcResponse::err(id, -32601, "Method not found")),
+    };
+    Some(RpcResponse::ok(id, value))
+}
+
+pub async fn serve(socket: &Path, root: Option<PathBuf>) -> Result<()> {
+    let mut lines = BufReader::new(tokio::io::stdin()).split(b'\n');
+    let mut stdout = io::stdout().lock();
+    // Keep ping and rust_logs/cancel available while a check or test blocks.
+    // One writer owns stdout, so concurrent replies can never interleave.
+    let mut pending = JoinSet::new();
+    let mut eof = false;
+    while !eof || !pending.is_empty() {
+        tokio::select! {
+            Some(reply) = pending.join_next(), if !pending.is_empty() => {
+                if let Some(reply) = reply? {
+                    serde_json::to_writer(&mut stdout, &reply)?;
+                    stdout.write_all(b"\n")?;
+                    stdout.flush()?;
+                }
+            }
+            line = lines.next_segment(), if !eof && pending.len() < 32 => {
+                let Some(line) = line? else {
+                    eof = true;
+                    continue;
+                };
+                let socket = socket.to_owned();
+                let root = root.clone();
+                pending.spawn(async move { dispatch(&socket, root.as_deref(), &line).await });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn handle(line: &str) -> Option<RpcResponse> {
+        dispatch(Path::new("unused.sock"), None, line.as_bytes()).await
+    }
+
+    #[tokio::test]
+    async fn initialization_and_ping_are_local_and_notifications_are_silent() {
+        let response = handle(r#"{"jsonrpc":"2.0","id":"s","method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#).await.unwrap();
+        assert_eq!(response.id, "s");
+        let init = response.result.unwrap();
+        assert_eq!(init["protocolVersion"], "2024-11-05");
+        assert_eq!(init["serverInfo"]["name"], "erythro");
+        assert_eq!(init["capabilities"], json!({"tools":{}}));
+        assert!(
+            handle(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .await
+                .is_none()
+        );
+        let ping = handle(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)
+            .await
+            .unwrap();
+        assert_eq!(ping.result, Some(json!({})));
+    }
+
+    #[tokio::test]
+    async fn lists_exactly_the_five_public_tools() {
+        let reply = handle(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .await
+            .unwrap();
+        let result = reply.result.unwrap();
+        let tools = result["tools"].as_array().unwrap();
+        let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "rust_workspace",
+                "rust_check",
+                "rust_test",
+                "rust_context",
+                "rust_logs"
+            ]
+        );
+        for tool in tools {
+            assert_eq!(tool["inputSchema"]["properties"]["root"]["type"], "string");
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_requests_return_protocol_errors_without_exiting() {
+        for (line, code) in [
+            ("{", -32700),
+            ("[]", -32600),
+            (r#"{"jsonrpc":"2.0","method":"ping","id":[]}"#, -32600),
+            (r#"{"jsonrpc":"2.0","method":"missing","id":1}"#, -32601),
+            (r#"{"jsonrpc":"2.0","method":"tools/call","id":2}"#, -32602),
+        ] {
+            assert_eq!(handle(line).await.unwrap().error.unwrap().code, code);
+        }
+        let reply = handle(r#"{"jsonrpc":"2.0","method":"tools/call","id":5,"params":{"name":"rust_context","arguments":{"kind":"symbol"}}}"#).await.unwrap();
+        let result = reply.result.unwrap();
+        assert_eq!(result["isError"], true);
+        let body: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(body["error"]["message"].is_string());
+    }
+
+    #[test]
+    fn validates_tool_arguments_and_routes_with_the_client_context() {
+        let root = Some(Path::new("/default"));
+        for args in [
+            json!({"command":"test"}),
+            json!({"env":{"CC":"bad"}}),
+            json!({"lockfile_mode":"unlocked"}),
+        ] {
+            assert!(tool_request("rust_check", args, root).is_err());
+        }
+        let req = tool_request(
+            "rust_workspace",
+            json!({"action":"trust","root":"/other","trusted":false}),
+            root,
+        )
+        .unwrap();
+        assert_eq!(req.params["root"], "/other");
+        assert_eq!(req.params["trusted"], false);
+        let check = tool_request(
+            "rust_check",
+            json!({"min_level":"L2","touched_paths":["a.rs"]}),
+            root,
+        )
+        .unwrap();
+        assert_eq!(check.params["root"], "/default");
+        assert_eq!(check.params["touched_paths"][0], "a.rs");
+        assert_eq!(
+            tool_request("rust_test", json!({}), root).unwrap().method,
+            "tests.run"
+        );
+        assert_eq!(
+            tool_request("rust_logs", json!({"action":"cancel"}), root)
+                .unwrap()
+                .method,
+            "job.cancel"
+        );
+        for kind in ["symbol", "references", "implementations", "expand_macro"] {
+            let req = tool_request(
+                "rust_context",
+                json!({"kind":kind,"file":"lib.rs","line":1,"col":5}),
+                root,
+            )
+            .unwrap();
+            assert_eq!(req.method, format!("context.{kind}"));
+            assert_eq!(req.params["col"], 5);
+        }
+    }
+}

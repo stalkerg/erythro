@@ -1,0 +1,416 @@
+//! One private rust-analyzer process and its full-duplex LSP connection.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use erythro_protocol::{
+    BackendError, CAPTURED_ENV_KEYS, Diagnostic, SemanticState, ToolchainIdentity,
+};
+use serde_json::{Value, json};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
+
+use crate::framing::write_frame;
+use crate::mapping;
+use crate::session::{Outbound, Session};
+use crate::uri::file_uri;
+
+fn disconnected() -> BackendError {
+    BackendError::SemanticUnavailable("rust-analyzer disconnected".into())
+}
+
+struct ProcessGroup {
+    child: Child,
+    pid: libc::pid_t,
+}
+
+impl ProcessGroup {
+    fn spawn(
+        root: &Path,
+        toolchain: &ToolchainIdentity,
+        env: &BTreeMap<String, String>,
+    ) -> io::Result<Self> {
+        let exe = toolchain
+            .rust_analyzer_path
+            .as_deref()
+            .unwrap_or(Path::new("rust-analyzer"));
+        let mut cmd = Command::new(exe);
+        // Match Cargo's client snapshot semantics. A key omitted by a new
+        // session must not inherit a previous client's flags from the daemon.
+        if env.contains_key("PATH") {
+            for key in CAPTURED_ENV_KEYS {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.current_dir(root)
+            .envs(env)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: post-fork, use only the async-signal-safe setpgid and errno.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn()?;
+        let pid = child.id().expect("just spawned") as libc::pid_t;
+        Ok(Self { child, pid })
+    }
+
+    fn signal(&self, signal: libc::c_int) -> io::Result<bool> {
+        // SAFETY: the negative child PID targets only our private process group.
+        if unsafe { libc::kill(-self.pid, signal) } == -1 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    async fn terminate(mut self) -> io::Result<()> {
+        if self.signal(libc::SIGTERM)? {
+            // The leader may exit immediately while cargo or proc-macro-srv ignores TERM.
+            sleep(Duration::from_millis(150)).await;
+            self.signal(libc::SIGKILL)?;
+        }
+        self.pid = 0;
+        self.child.wait().await?;
+        Ok(())
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        // Also cover an aborted supervisor (e.g. runtime shutdown).
+        if self.pid > 0 {
+            let _ = self.signal(libc::SIGKILL);
+        }
+    }
+}
+
+async fn write_loop(
+    mut stdin: ChildStdin,
+    mut rx: mpsc::Receiver<Outbound>,
+    budget: Duration,
+) -> io::Result<()> {
+    while let Some((msg, written)) = rx.recv().await {
+        timeout(budget, write_frame(&mut stdin, &msg))
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)??;
+        if let Some(tx) = written {
+            let _ = tx.send(());
+        }
+    }
+    Ok(())
+}
+
+pub struct LspWorker {
+    session: Arc<Session>,
+    pub identity: String,
+    last_used: Mutex<Instant>,
+    timeout_ms: u64,
+    seq: AtomicU64,
+    outgoing: mpsc::Sender<Outbound>,
+    sync_lock: AsyncMutex<()>,
+    pull_diagnostics: bool,
+    shutdown: watch::Sender<()>,
+    supervisor: Mutex<Option<JoinHandle<io::Result<()>>>>,
+}
+
+// Remove abandoned requests even when the caller cancels the entire future.
+struct Pending<'a> {
+    worker: &'a LspWorker,
+    id: u64,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if self
+            .worker
+            .session
+            .pending
+            .lock()
+            .unwrap()
+            .remove(&self.id)
+            .is_some()
+        {
+            let cancel = notification("$/cancelRequest", json!({"id": self.id}));
+            let _ = self.worker.outgoing.try_send((cancel, None));
+        }
+    }
+}
+
+fn notification(method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0", "method":method, "params":params})
+}
+
+impl LspWorker {
+    pub async fn start(
+        root: PathBuf,
+        toolchain: &ToolchainIdentity,
+        env: &BTreeMap<String, String>,
+        identity: String,
+        timeout_ms: u64,
+    ) -> Result<Self, BackendError> {
+        let session = Arc::new(Session::new(root));
+        let params = session.initialize_params()?;
+        let mut group = ProcessGroup::spawn(&session.root, toolchain, env)?;
+        let stdin = group.child.stdin.take().expect("piped stdin");
+        let stdout = group.child.stdout.take().expect("piped stdout");
+        let stderr = group.child.stderr.take().expect("piped stderr");
+        let (outgoing, rx) = mpsc::channel(64);
+        let (shutdown, mut stop) = watch::channel(());
+        let budget = Duration::from_millis(timeout_ms);
+        let supervisor = tokio::spawn({
+            let tx = outgoing.clone();
+            let session = Arc::clone(&session);
+            let init = params.clone();
+            async move {
+                // Never cancel a partial frame to service another request. Only a
+                // terminal event drops the independent reader and writer futures.
+                tokio::select! {
+                    _ = stop.changed() => {}
+                    result = group.child.wait() => tracing::debug!(?result, "rust-analyzer exited"),
+                    result = session.read_loop(stdout, &tx, &init) => tracing::debug!(?result, "LSP reader stopped"),
+                    result = write_loop(stdin, rx, budget) => tracing::debug!(?result, "LSP writer stopped"),
+                    _ = session.drain_stderr(stderr) => unreachable!(),
+                }
+                session.disconnected();
+                group.terminate().await
+            }
+        });
+        let mut worker = Self {
+            session,
+            identity,
+            last_used: Mutex::new(Instant::now()),
+            timeout_ms,
+            seq: AtomicU64::new(1),
+            outgoing,
+            sync_lock: AsyncMutex::new(()),
+            pull_diagnostics: false,
+            shutdown,
+            supervisor: Mutex::new(Some(supervisor)),
+        };
+        match worker.initialize(params).await {
+            Ok(()) => Ok(worker),
+            Err(error) => {
+                worker.stop().await?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn initialize(&mut self, params: Value) -> Result<(), BackendError> {
+        let result = self.request("initialize", params).await?;
+        if !result["capabilities"].is_object() {
+            return Err(BackendError::SemanticUnavailable(
+                "initialize: missing server capabilities".into(),
+            ));
+        }
+        let provider = &result["capabilities"]["diagnosticProvider"];
+        self.pull_diagnostics = provider.is_object() || provider == true;
+        self.notify("initialized", json!({})).await
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.session.root
+    }
+
+    pub fn touch(&self) {
+        *self.last_used.lock().unwrap() = Instant::now();
+    }
+
+    pub fn last_used(&self) -> Instant {
+        *self.last_used.lock().unwrap()
+    }
+
+    pub fn state(&self) -> SemanticState {
+        *self.session.state.borrow()
+    }
+
+    pub async fn stop(&self) -> Result<(), BackendError> {
+        // The supervisor owns the group, so caller cancellation cannot interrupt escalation.
+        self.shutdown.send_replace(());
+        let task = self.supervisor.lock().unwrap().take();
+        if let Some(task) = task {
+            task.await
+                .map_err(|err| BackendError::Execution(err.to_string()))??;
+        }
+        Ok(())
+    }
+
+    async fn bounded<T>(
+        &self,
+        operation: impl Future<Output = Result<T, BackendError>>,
+    ) -> Result<T, BackendError> {
+        timeout(Duration::from_millis(self.timeout_ms), operation)
+            .await
+            .map_err(|_| BackendError::TimedOut(self.timeout_ms))?
+    }
+
+    pub async fn wait_ready(&self) -> Result<(), BackendError> {
+        self.bounded(async {
+            let mut rx = self.session.state.subscribe();
+            let state = *rx
+                .wait_for(|s| *s != SemanticState::Loading)
+                .await
+                .map_err(|_| disconnected())?;
+            if state == SemanticState::Stopped {
+                return Err(disconnected());
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> Result<(), BackendError> {
+        self.bounded(async {
+            let (tx, rx) = oneshot::channel();
+            self.outgoing
+                .send((notification(method, params), Some(tx)))
+                .await
+                .map_err(|_| disconnected())?;
+            rx.await.map_err(|_| disconnected())
+        })
+        .await
+    }
+
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, BackendError> {
+        self.bounded(async {
+            loop {
+                let id = self.seq.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = oneshot::channel();
+                self.session.pending.lock().unwrap().insert(id, tx);
+                let _pending = Pending { worker: self, id };
+                let msg = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+                self.outgoing
+                    .send((msg, None))
+                    .await
+                    .map_err(|_| disconnected())?;
+                let mut response = rx.await.map_err(|_| disconnected())?;
+                if let Some(error) = response.get("error") {
+                    // RA can invalidate its analysis snapshot while a query is running.
+                    if matches!(error["code"].as_i64(), Some(-32802..=-32800)) {
+                        sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                    return Err(BackendError::SemanticUnavailable(format!(
+                        "{method}: {error}"
+                    )));
+                }
+                return response.get_mut("result").map(Value::take).ok_or_else(|| {
+                    BackendError::SemanticUnavailable(format!("{method}: missing LSP result"))
+                });
+            }
+        })
+        .await
+    }
+
+    pub async fn sync_file(&self, file: &Path) -> Result<String, BackendError> {
+        self.bounded(async {
+            let _guard = self.sync_lock.lock().await;
+            let path = self.root().join(file);
+            let text = tokio::fs::read_to_string(&path).await?;
+            let uri = file_uri(&path)?;
+            // Reserve the pair together: no cancellation point between updating
+            // the local version and queuing the document and its save.
+            let mut slots = self
+                .outgoing
+                .reserve_many(2)
+                .await
+                .map_err(|_| disconnected())?;
+            let version = self.session.next_version(&path);
+            let doc = json!({"uri":uri, "version":version});
+            let change = if version == 1 {
+                notification(
+                    "textDocument/didOpen",
+                    json!({"textDocument":{
+                        "uri":uri,"languageId":"rust","version":version,"text":text
+                    }}),
+                )
+            } else {
+                notification(
+                    "textDocument/didChange",
+                    json!({"textDocument":doc,"contentChanges":[{"text":text}]}),
+                )
+            };
+            let save = notification("textDocument/didSave", json!({"textDocument":{"uri":uri}}));
+            let (tx, rx) = oneshot::channel();
+            slots.next().unwrap().send((change, None));
+            slots.next().unwrap().send((save, Some(tx)));
+            rx.await.map_err(|_| disconnected())?;
+            Ok(uri)
+        })
+        .await
+    }
+
+    pub async fn sync_changed(&self, file: &Path) -> Result<(), BackendError> {
+        if file.extension().is_some_and(|ext| ext == "rs") {
+            match self.sync_file(file).await {
+                Ok(_) => return Ok(()),
+                Err(BackendError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let _guard = self.sync_lock.lock().await;
+        let path = self.root().join(file);
+        let uri = file_uri(&path)?;
+        let deleted = !tokio::fs::try_exists(&path).await?;
+        if deleted && self.session.close(&path) {
+            self.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}))
+                .await?;
+        }
+        let kind = if deleted { 3 } else { 2 };
+        self.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({"changes":[{"uri":uri, "type":kind}]}),
+        )
+        .await
+    }
+
+    pub async fn diagnostics(&self, file: &Path) -> Result<Vec<Diagnostic>, BackendError> {
+        let uri = self.sync_file(file).await?;
+        let path = self.root().join(file);
+        let mut published = self.session.published(&path).ok_or_else(disconnected)?;
+        if self.pull_diagnostics {
+            // RA's resultId is constant, not a revision. Always request a full report.
+            let result = self
+                .request(
+                    "textDocument/diagnostic",
+                    json!({"textDocument":{"uri":uri}}),
+                )
+                .await;
+            match result {
+                Ok(report) => {
+                    if let Some(items) = report["items"].as_array() {
+                        return Ok(mapping::diagnostics(self.root(), &path, items));
+                    }
+                }
+                Err(err) if published.borrow().is_none() => return Err(err),
+                Err(_) => {}
+            }
+        }
+        self.bounded(async {
+            let report = published
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| disconnected())?;
+            Ok(report.as_ref().unwrap().clone())
+        })
+        .await
+    }
+}

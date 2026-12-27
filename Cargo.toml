@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/erythro-protocol",
+    "crates/erythro-cargo",
+    "crates/erythro-lsp",
+    "crates/erythro-daemon",
+    "crates/erythro-cli",
+]
+exclude = [
+    "benchmarks/fixtures/small-crate",
+    "benchmarks/fixtures/erythro-bench-ws",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+notify = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+walkdir = "2"
+
+erythro-protocol = { path = "crates/erythro-protocol" }
+erythro-cargo = { path = "crates/erythro-cargo" }
+erythro-lsp = { path = "crates/erythro-lsp" }
+erythro-daemon = { path = "crates/erythro-daemon" }

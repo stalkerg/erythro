@@ -3,7 +3,7 @@
 
 Run beside exp_d_l1_contention.py: the two CLIs share its stdlib-only LSP,
 process-group, memory and sandbox primitives. No installed Python dependencies.
-This is a warm, optimistic Step 0 model, not a measurement of a real daemon.
+Compare plain Cargo, the optimistic Step 0 model, and/or a real erythro daemon.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from exp_d_l1_contention import (
     distribution,
     ms,
     now,
+    position,
     prepare,
     setup_command,
     write_reports,
@@ -39,6 +40,7 @@ from exp_d_l1_contention import (
 
 BASELINE = "baseline"
 SIMULATION = "simulated-erythro"
+REAL = "erythro"
 CORE = "erythro-replay-core"
 LEAF = "erythro-replay-leaf"
 SRC = LEAF + "/src/"
@@ -70,9 +72,11 @@ BUG = """pub fn increment(x: i32) -> i32 { x }
 #[test]
 fn leaf_increments() { assert_eq!(increment(4), 5); }
 """
+# Use a key in the protocol's CAPTURED_ENV_KEYS. A and B must see different
+# client values even when the daemon process itself received neither.
 BUILD_SCRIPT = """fn main() {
-    println!("cargo:rerun-if-env-changed=ERYTHRO_REPLAY_ENV");
-    let value = std::env::var("ERYTHRO_REPLAY_ENV").unwrap();
+    println!("cargo:rerun-if-env-changed=ERYTHRO_BUILD_MODE");
+    let value = std::env::var("ERYTHRO_BUILD_MODE").unwrap();
     println!("cargo:rustc-env=REPLAY_VALUE={value}");
 }
 """
@@ -174,7 +178,7 @@ fn both_parsers() { assert_eq!(calls::combine(3), 6); }
     for path, text in files.items():
         (root / path).write_text(text)
     # Resolve the new members once, outside the measured trace. From this point
-    # even speculative jobs must use --locked. Both backends get this same lock.
+    # even speculative jobs must use --locked. All backends get this same lock.
     setup_command(root, env, "metadata", "--format-version=1")
     return (root / "Cargo.lock").read_bytes()
 
@@ -200,6 +204,15 @@ class Reply:
     evidence: str = ""
     status: str = ""
     speculative_hit: bool = False
+    failed_tests: tuple[str, ...] = ()
+
+    def shows_failure(self, failure):
+        # P0 exposes the test name and outcome as separate fields, not a
+        # libtest line. Only accept a named failure present in the actual reply.
+        if self.failed_tests and failure.endswith(" ... FAILED"):
+            name = failure.removesuffix(" ... FAILED")
+            return any(test.rsplit("::", 1)[-1] == name for test in self.failed_tests)
+        return failure.lower() in self.evidence.lower() and failure.lower().encode() in self.payload.lower()
 
 
 def cargo_reply(job, compact, revision, hit):
@@ -442,6 +455,196 @@ class SimulatedSpeculativeBackend(WorkflowBackend):
                 self.ra.close()
 
 
+@contextlib.contextmanager
+def isolated_daemon(sandbox, args):
+    """Share one foreground daemon across A/B, never the user's running daemon."""
+    socket = sandbox / "d.sock"
+    if len(os.fsencode(socket)) >= 108:
+        raise ValueError("Unix socket path too long; choose a shorter --work-dir")
+    prefix = [str(args.erythro_bin), "--socket", str(socket), "--json"]
+    start = [
+        *prefix, "daemon", "start",
+        "--trust-file", str(sandbox / "trusted.json"),
+        "--lanes-dir", str(sandbox / "lanes"),
+        "--jobs", str(args.jobs),
+    ]
+    env = cargo_env(sandbox / "bootstrap", args.jobs)
+    env.pop("ERYTHRO_BUILD_MODE", None)
+    with Job(sandbox, env, start) as daemon:
+        try:
+            deadline = now() + min(args.timeout, 5)
+            while not socket.is_socket():
+                if daemon.done.wait(0.01):
+                    raise RuntimeError(f"daemon startup failed: {b''.join(daemon.output())[-1600:]!r}")
+                if now() >= deadline:
+                    raise TimeoutError("daemon did not bind its socket")
+            with Job(sandbox, env, [*prefix, "daemon", "status"]) as ping:
+                if ping.wait(5).proc.returncode:
+                    raise RuntimeError(f"daemon ping failed: {ping.output()!r}")
+            yield daemon, prefix
+        finally:
+            # Job.__exit__ kills and reaps the private group on startup failure
+            # or if graceful shutdown hangs.
+            if socket.is_socket() and not daemon.done.is_set():
+                with Job(sandbox, env, [*prefix, "daemon", "stop"]) as stop:
+                    if stop.wait(10).proc.returncode:
+                        raise RuntimeError(f"daemon shutdown failed: {stop.output()!r}")
+                if not daemon.done.wait(10):
+                    raise TimeoutError("daemon did not exit after shutdown")
+
+
+class RealErythroBackend(WorkflowBackend):
+    """Measure actual CLI bytes and wait, including process launch and IPC."""
+
+    def __init__(self, root, env, lock, timeout, tree, session):
+        super().__init__(root, env, lock, timeout, tree)
+        self.daemon, prefix = session
+        self.prefix = [*prefix, "--root", str(root)]
+        self.touched = set()
+
+    def cli(self, *args):
+        if self.daemon.done.is_set():
+            raise RuntimeError("isolated daemon exited during replay")
+        with Job(self.root, self.env, [*self.prefix, *args]) as job:
+            self.jobs.append(job.wait(self.timeout).stats())
+            out, err = job.output()
+            code = job.proc.returncode
+            if code not in (0, 1) or job.timed_out:
+                raise RuntimeError(f"erythro {args}: exit {code}, {(out + err)[-1600:]!r}")
+            try:
+                data = json.loads(out)
+            except ValueError as exc:
+                raise RuntimeError(f"invalid CLI output: {(out + err)[-1600:]!r}") from exc
+            if not isinstance(data, dict):
+                raise RuntimeError(f"expected a JSON object: {out[-800:]!r}")
+            return code, data, out
+
+    def warm(self):
+        code, trust, out = self.cli("trust")
+        if code or trust.get("trusted") is not True or Path(trust["root"]) != self.root:
+            raise RuntimeError(f"could not trust sandbox {self.root}: {out!r}")
+        # Build the actual L2 and L3 lanes. The initial leaf_increments test
+        # is intentionally red, so prime L3 with a different known-green test.
+        for tool, args in (("check", ["--workspace"]), ("test", ["both_parsers"])):
+            reply = self.run(tool, args)
+            if reply.green is not True:
+                raise RuntimeError(f"erythro {tool} warmup: {reply.payload[-1600:]!r}")
+        if self.tree == "A":
+            start = now()
+            reply = self.navigate("outline", TRAIT, "ReplayParser")
+            self.startup = {"first_outline_ms": ms(start)}
+            if not reply.green:
+                raise RuntimeError(f"erythro context warmup: {reply.payload[-1600:]!r}")
+        self.jobs.clear()
+        self.guard_lock()
+
+    def edit(self, path, body):
+        super().edit(path, body)
+        self.touched.add(path)
+
+    def test_args(self, args):
+        packages, pattern, docs = [], None, False
+        tokens = iter(args)
+        for arg in tokens:
+            if arg == "-p":
+                packages.extend(["--package", next(tokens)])
+            elif arg in ("--workspace", "--doc"):
+                # cargo test --workspace also runs doctests. P0's --doctests
+                # adds these to the selected tests, not a doc-only invocation.
+                docs = True
+            elif arg == "--lib":
+                continue  # The synthetic CORE and LEAF are library-only crates.
+            elif not arg.startswith("-") and pattern is None:
+                pattern = arg
+            else:
+                raise ValueError(f"unsupported replay test argument: {arg}")
+        mode = "filter" if pattern else "crate" if packages else "workspace"
+        cmd = ["test", "--mode", mode, *packages, "--timeout-ms", str(self.timeout * 1000)]
+        if pattern:
+            cmd.extend(["--filter", pattern])
+        if docs:
+            cmd.append("--doctests")
+        return cmd
+
+    def run(self, tool, args):
+        if tool == "test":
+            cmd = self.test_args(args)
+        else:
+            cmd = ["check", *args, "--wait-ms", str(self.timeout * 1000)]
+            if tool == "clippy":
+                cmd.append("--clippy")
+        for path in sorted(self.touched):
+            cmd.extend(["--touched", path])
+        code, data, out = self.cli(*cmd, *self.features)
+        self.touched.clear()
+        if "error" in data:
+            return Reply(out, None, status="rpc_error")
+
+        summary = data["summary"]
+        failures = ()
+        if tool == "test":
+            failures = tuple(case["name"] for case in data["tests"] if case["status"] == "failed")
+            if summary["failed"] or summary["timed_out"] or data.get("build_error"):
+                status = "failed"
+            elif "--doc" in args and not any(
+                case["binary_id"].startswith("doctest") and case["status"] == "passed"
+                for case in data["tests"]
+            ):
+                # Package tests alone cannot satisfy WF-5's explicit doctest.
+                status = "incomplete"
+            elif data["complete"] and summary["passed"]:
+                status = "ok"
+            else:
+                status = "incomplete"
+        else:
+            status = data["status"]
+            if (
+                data["requested_revision"] != data["current_revision"]
+                or data["source"] != "L2"
+                or data["completeness"] != "workspace"
+                or (status in ("ok", "failed") and not data["authoritative"])
+                or (status == "ok" and (summary["errors"] or data.get("build_error")))
+            ):
+                status = "incomplete"
+
+        evidence = out.decode()
+        if status == "build_error" and data.get("job_id"):
+            # Verify the failed job and its last line. The diagnostic already
+            # carries stderr; avoid requesting the entire Cargo artifact stream.
+            log_code, log, raw_log = self.cli("logs", "--job-id", data["job_id"], "--tail", "1")
+            out += raw_log
+            evidence += log.get("stderr_tail", "")
+            if log_code or log.get("job_id") != data["job_id"] or not log.get("exit_code"):
+                status = "incomplete"
+
+        green = None
+        if code == 0 and status == "ok":
+            green = True
+        elif code != 0 and status in ("failed", "build_error", "lockfile_out_of_date"):
+            green = False
+        return Reply(out, green, evidence, status, data.get("from_cache", False), failures)
+
+    def navigate(self, kind, path, needle):
+        if kind == "outline":
+            args, field = ["outline", path], "items"
+        elif kind == "search_api":
+            args, field = ["search", needle, "--include-deps"], "matches"
+        else:
+            point = position((self.root / path).read_text(), needle)
+            action, field = {
+                "symbol": ("symbol", "signature"),
+                "references": ("refs", "locations"),
+                "implementations": ("impls", "locations"),
+                "expand_macro": ("expand", "expanded"),
+            }[kind]
+            args = [action, path, str(point["line"] + 1), str(point["character"] + 1)]
+        code, data, out = self.cli("context", *args)
+        found = bool(data.get(field))
+        if kind in ("outline", "search_api"):
+            found = any(needle == item["name"] for item in data.get(field, []))
+        return Reply(out, code == 0 and found, status="rpc_error" if code else "")
+
+
 class Trace:
     """Identical actions, pauses and failure oracles for each backend."""
 
@@ -464,15 +667,7 @@ class Trace:
         self.backend.guard_lock()
         self.end = now()
         green = reply.green
-        expected = (
-            green is True
-            if failure is None
-            else (
-                green is False
-                and failure.lower() in reply.evidence.lower()
-                and failure.lower().encode() in reply.payload.lower()
-            )
-        )
+        expected = green is True if failure is None else green is False and reply.shows_failure(failure)
         self.events.append(
             dict(
                 tree=self.backend.tree,
@@ -700,8 +895,9 @@ def scenario(name, workflows, pause, mode, sandbox):
         missed_regression_count=sum(e["missed_regression"] for e in events),
         unexpected_count=sum(not e["as_expected"] for e in events),
         lock_mutated=any(t.backend.lock_mutated for t in traces),
-        cancelled_cpu_ms=round(cancelled, 3),
-        cancelled_cpu_ratio=cancelled / total_cpu if total_cpu else None,
+        # CLI wait4 does not include the already-running daemon's build children.
+        cancelled_cpu_ms=round(cancelled, 3) if mode != REAL else None,
+        cancelled_cpu_ratio=cancelled / total_cpu if total_cpu and mode != REAL else None,
         **sampler.report(),
     )
 
@@ -710,14 +906,17 @@ def replay(sandbox, fixture, args, mode, pause):
     setup = now()
     template = copy_workspace(fixture, sandbox / "template")
     lock = install_trace(template, cargo_env(sandbox / "setup-lane", args.jobs))
-    cls = BaselineCargoBackend if mode == BASELINE else SimulatedSpeculativeBackend
+    cls = {BASELINE: BaselineCargoBackend, SIMULATION: SimulatedSpeculativeBackend, REAL: RealErythroBackend}[mode]
     with contextlib.ExitStack() as stack:
+        extra = {}
+        if mode == REAL:
+            extra["session"] = stack.enter_context(isolated_daemon(sandbox, args))
 
         def backend(tree):
             root = copy_workspace(template, sandbox / tree)
             env = cargo_env(sandbox / ("lane-" + tree), args.jobs)
-            env["ERYTHRO_REPLAY_ENV"] = tree
-            runner = cls(root, env, lock, args.timeout, tree)
+            env["ERYTHRO_BUILD_MODE"] = tree
+            runner = cls(root, env, lock, args.timeout, tree, **extra)
             stack.callback(runner.close)
             runner.warm()
             return runner
@@ -738,7 +937,7 @@ def replay(sandbox, fixture, args, mode, pause):
     return details, rows
 
 
-def evaluate(rows, comparable):
+def evaluate(rows, comparable, treatment=SIMULATION):
     def total(field, mode=None, names=None):
         return sum(
             r[field]
@@ -747,7 +946,7 @@ def evaluate(rows, comparable):
         )
 
     def ratio(field, names=None):
-        denominator = total(field, SIMULATION, names)
+        denominator = total(field, treatment, names)
         return total(field, BASELINE, names) / denominator if comparable and denominator else None
 
     false, missed = total("false_green_count"), total("missed_regression_count")
@@ -786,7 +985,7 @@ def evaluate(rows, comparable):
 def markdown(result):
     gates = result["gates"]
     lines = [
-        "# Deterministic replay — Step 0 model",
+        "# Deterministic replay — " + result["mode"],
         "",
         (
             f"**{gates['verdict']}** · false greens {gates['false_green_count']} · "
@@ -798,21 +997,23 @@ def markdown(result):
         (
             "Warm repeats exclude priming. Wait = sum of blocking calls including edits; "
             "WF-6 sums two agents. Wall = first edit to last verdict, including think time. "
-            "Tokens ≈ bytes/4. The speculative runner is an upper-bound model, not P0 or live A/B."
+            "Tokens ≈ bytes/4. The simulated runner is an upper-bound model. "
+            "Real daemon cancellation CPU is not available via CLI wait4."
         ),
         "",
-        "| Pause s | Wait ratio (WF-1/2/5 combined) | Each ≥2× | Context ratio | ≥2× | ≥3× | Verdict |",
-        "|---:|---:|---|---:|---|---|---|",
+        "| Pause s | Runner vs baseline | Wait ratio (WF-1/2/5 combined) | Each ≥2× | Context ratio | ≥2× | ≥3× | Verdict |",
+        "|---:|---|---:|---|---:|---|---|---|",
     ]
 
     def ratio(value):
         return f"{value:.2f}×" if value is not None else "—"
 
-    for pause, g in result["by_pause"].items():
-        lines.append(
-            f"| {pause} | {ratio(g['warm_speedup'])} | {g['wait_2x']} | "
-            f"{ratio(g['context_reduction'])} | {g['context_2x']} | {g['context_3x']} | {g['verdict']} |"
-        )
+    for treatment, by_pause in result["comparisons"].items():
+        for pause, g in by_pause.items():
+            lines.append(
+                f"| {pause} | {treatment} | {ratio(g['warm_speedup'])} | {g['wait_2x']} | "
+                f"{ratio(g['context_reduction'])} | {g['context_2x']} | {g['context_3x']} | {g['verdict']} |"
+            )
     lines.extend(
         [
             "",
@@ -824,11 +1025,13 @@ def markdown(result):
         ]
     )
     for r in result["runs"]:
+        cancelled = r["cancelled_cpu_ratio"]
+        cancel_percent = "—" if cancelled is None else f"{100 * cancelled:.1f}"
         lines.append(
             f"| {r['workflow']} | {r['pause_s']} | {r['mode']} | {r['agent_wait_ms']} | "
             f"{r['wait']['p50_ms']} | {r['wait']['p95_ms']} | {r['total_wall_ms']} | "
             f"{r['payload_bytes']} | {r['estimated_tokens']:.1f} | {r['peak_pss_mb']} | "
-            f"{r['disk_delta_mb']} | {100 * (r['cancelled_cpu_ratio'] or 0):.1f} | "
+            f"{r['disk_delta_mb']} | {cancel_percent} | "
             f"{r['unexpected_count']} |"
         )
     lines.extend(
@@ -849,7 +1052,11 @@ def main():
     for key in ("fixture", "work-dir", "output-json", "output-md"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--pauses", default="1.5,4.0,8.0", help="comma-separated LLM pauses in seconds")
-    parser.add_argument("--mode", default="both", choices=(BASELINE, SIMULATION, "both"))
+    parser.add_argument(
+        "--mode", default="both", choices=(BASELINE, SIMULATION, "both", REAL, "all"),
+        help="both: baseline + simulation (default); all: also benchmark the real daemon",
+    )
+    parser.add_argument("--erythro-bin", metavar="PATH", help="compiled erythro binary (default: erythro on PATH)")
     parser.add_argument("--jobs", type=int, default=max(1, len(os.sched_getaffinity(0)) // 2))
     parser.add_argument("--timeout", type=int, default=600, help="seconds per command")
     args = parser.parse_args()
@@ -859,19 +1066,28 @@ def main():
         parser.error("expected comma-separated numeric pauses")
     if not all(math.isfinite(p) and p >= 0 for p in pauses) or min(args.jobs, args.timeout) < 1:
         parser.error("invalid pause, jobs or timeout")
+    modes = {"both": (BASELINE, SIMULATION), "all": (BASELINE, SIMULATION, REAL)}.get(args.mode, (args.mode,))
+    if REAL in modes:
+        binary = args.erythro_bin or shutil.which("erythro")
+        if not binary or not Path(binary).is_file() or not os.access(binary, os.X_OK):
+            parser.error("pass --erythro-bin PATH to an executable erythro binary")
+        args.erythro_bin = Path(binary).resolve()
     fixture = prepare(args.fixture, args)
-    rows, setup, by_pause = [], [], {}
-    both = args.mode == "both"
+    rows, setup = [], []
+    comparable = len(modes) > 1
+    comparisons = {mode: {} for mode in modes[1:] or modes}
     for pause in pauses:
         current = []
-        for mode in (BASELINE, SIMULATION) if both else (args.mode,):
+        for mode in modes:
             with tempfile.TemporaryDirectory(dir=args.work_dir, prefix="wf-") as temp:
                 details, runs = replay(Path(temp), fixture, args, mode, pause)
                 if setup and details["lock_sha256"] != setup[0]["lock_sha256"]:
                     raise RuntimeError("Cargo.lock differs between runs; refusing invalid comparison")
                 setup.append(details)
                 current.extend(runs)
-        by_pause[str(pause)] = evaluate(current, both)
+        for treatment, summary in comparisons.items():
+            pair = [r for r in current if r["mode"] in (BASELINE, treatment)]
+            summary[str(pause)] = evaluate(pair, comparable, treatment)
         rows.extend(current)
     result = {
         "fixture": str(fixture),
@@ -879,11 +1095,15 @@ def main():
         "pauses_s": pauses,
         "jobs_per_cargo": args.jobs,
         "setup": setup,
-        "gates": evaluate(rows, both),
-        "by_pause": by_pause,
+        # Keep the Step 0 fields; in all mode the primary ratios are real vs
+        # baseline, but any incorrect outcome still fails overall correctness.
+        "gates": evaluate(rows, comparable, modes[-1]),
+        "by_pause": comparisons[modes[-1]],
+        "comparisons": comparisons,
         "runs": rows,
         "live_ab": "not_measured",
-        "model": "eager L2 + compact JSON + private LSP",
+        "model": "erythro CLI + isolated daemon" if args.mode == REAL else "eager L2 + compact JSON + private LSP",
+        "erythro_bin": str(args.erythro_bin) if REAL in modes else None,
     }
     write_reports(args, result, markdown(result))
 

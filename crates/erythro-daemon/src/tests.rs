@@ -1,0 +1,1115 @@
+//! End-to-end tests: real line framing, watchers and disk snapshots; controlled
+//! backends so checks can be paused exactly between the two validation scans.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use erythro_protocol::*;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
+
+use super::{DaemonConfig, DaemonServer};
+
+type Backend<T> = Result<T, BackendError>;
+type Env = BTreeMap<String, String>;
+const DEADLINE: Duration = Duration::from_secs(5);
+const NO_SPECULATION: u64 = 60_000;
+
+struct Mock {
+    tools: AtomicUsize,
+    checks: Mutex<Vec<L2RunRequest>>,
+    tests: Mutex<Vec<L3RunRequest>>,
+    scans: Mutex<Vec<Vec<PathBuf>>>,
+    hold: AtomicBool,
+    permits: Semaphore,
+    active_jobs: AtomicUsize,
+    peak_jobs: AtomicUsize,
+    cancelled: AtomicUsize,
+    lsp_starts: AtomicUsize,
+    lsp_stop: AtomicUsize,
+    lsp_hold: watch::Sender<bool>,
+    sync: Mutex<Vec<Vec<PathBuf>>>,
+}
+
+impl Default for Mock {
+    fn default() -> Self {
+        Self {
+            tools: AtomicUsize::default(),
+            checks: Mutex::default(),
+            tests: Mutex::default(),
+            scans: Mutex::default(),
+            hold: AtomicBool::new(false),
+            permits: Semaphore::new(0),
+            active_jobs: AtomicUsize::default(),
+            peak_jobs: AtomicUsize::default(),
+            cancelled: AtomicUsize::default(),
+            lsp_starts: AtomicUsize::default(),
+            lsp_stop: AtomicUsize::default(),
+            lsp_hold: watch::Sender::new(false),
+            sync: Mutex::default(),
+        }
+    }
+}
+
+impl Mock {
+    fn checks(&self) -> usize {
+        self.checks.lock().unwrap().len()
+    }
+
+    async fn run(&self, jobs: usize, mut cancel: watch::Receiver<bool>) -> Backend<()> {
+        assert!(jobs > 0);
+        let used = self.active_jobs.fetch_add(jobs, SeqCst) + jobs;
+        self.peak_jobs.fetch_max(used, SeqCst);
+        let cancelled = if self.hold.load(SeqCst) {
+            tokio::select! {
+                _ = cancel.wait_for(|stop| *stop) => true,
+                permit = self.permits.acquire() => {
+                    permit.unwrap().forget();
+                    false
+                }
+            }
+        } else {
+            *cancel.borrow()
+        };
+        self.active_jobs.fetch_sub(jobs, SeqCst);
+        if cancelled {
+            self.cancelled.fetch_add(1, SeqCst);
+            Err(BackendError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn diagnostic(severity: DiagnosticSeverity, message: &str) -> Diagnostic {
+    Diagnostic {
+        file: Some("src/lib.rs".into()),
+        span: None,
+        code: None,
+        severity,
+        message: message.into(),
+        provisional: false,
+        suggested_fixes: vec![],
+        related_spans: vec![],
+    }
+}
+
+#[async_trait]
+impl CargoBackend for Mock {
+    async fn resolve_workspace_root(&self, path: &Path) -> Backend<PathBuf> {
+        self.tools.fetch_add(1, SeqCst);
+        Ok(path.to_owned())
+    }
+
+    async fn resolve_toolchain(&self, _: &Path, _: &Env) -> Backend<ToolchainIdentity> {
+        self.tools.fetch_add(1, SeqCst);
+        Ok(ToolchainIdentity {
+            rustc_path: "rustc".into(),
+            cargo_path: "cargo".into(),
+            clippy_path: None,
+            rust_analyzer_path: None,
+            nextest_path: None,
+            rustc_version: "mock".into(),
+            commit_hash: "sha".into(),
+            host: "host".into(),
+            sysroot: "sysroot".into(),
+        })
+    }
+
+    async fn load_metadata(&self, _: &Path, _: &Env) -> Backend<Vec<CrateInfo>> {
+        self.tools.fetch_add(1, SeqCst);
+        Ok(vec![])
+    }
+
+    async fn scan_snapshot(
+        &self,
+        root: &Path,
+        touched: &[PathBuf],
+        prev_revision: RevisionId,
+        prev_digest: Option<&str>,
+    ) -> Backend<WorkspaceSnapshot> {
+        self.scans.lock().unwrap().push(touched.to_vec());
+        let content_digest = canonical_hash(&fs::read(root.join("src/lib.rs"))?);
+        let changed = prev_digest != Some(&content_digest);
+        Ok(WorkspaceSnapshot {
+            revision_id: prev_revision + u64::from(changed),
+            content_digest,
+            file_count: 1,
+            git_index_locked: root.join(".git/index.lock").exists(),
+        })
+    }
+
+    async fn run_l2(
+        &self,
+        req: L2RunRequest,
+        cancel: watch::Receiver<bool>,
+    ) -> Backend<L2ExecutionResult> {
+        self.checks.lock().unwrap().push(req.clone());
+        let root = req.spec.manifest_path.parent().unwrap();
+        let src = fs::read_to_string(root.join("src/lib.rs"))?;
+        self.run(req.jobs, cancel).await?;
+        let diagnostics: Vec<_> = src
+            .lines()
+            .filter_map(|line| {
+                if let Some(msg) = line.strip_prefix("error:") {
+                    Some(diagnostic(DiagnosticSeverity::Error, msg))
+                } else {
+                    line.strip_prefix("warning:")
+                        .map(|msg| diagnostic(DiagnosticSeverity::Warning, msg))
+                }
+            })
+            .collect();
+        let failed = src == "build.fail";
+        let status = if failed {
+            DiagnosticStatus::BuildError
+        } else if diagnostics
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error)
+        {
+            DiagnosticStatus::Failed
+        } else {
+            DiagnosticStatus::Ok
+        };
+        let exit_code = Some(if status == DiagnosticStatus::Ok {
+            0
+        } else {
+            101
+        });
+        let job_id = req.job_id;
+        Ok(L2ExecutionResult {
+            status,
+            diagnostics,
+            build_error: failed.then(|| BuildErrorInfo {
+                kind: "build_script".into(),
+                message: "custom build failed".into(),
+                job_id: Some(job_id.clone()),
+                exit_code,
+                stderr_tail: None,
+            }),
+            log: BuildLogRecord {
+                job_id: job_id.clone(),
+                command: "cargo check".into(),
+                exit_code,
+                stdout_tail: "start\nfinish".into(),
+                stderr_tail: "first\nsecond\nbuild.rs failed\n".into(),
+            },
+            job_id,
+            duration_ms: 14,
+        })
+    }
+
+    async fn run_l3(
+        &self,
+        req: L3RunRequest,
+        cancel: watch::Receiver<bool>,
+    ) -> Backend<L3ExecutionResult> {
+        self.tests.lock().unwrap().push(req.clone());
+        self.run(req.jobs, cancel).await?;
+        Ok(L3ExecutionResult {
+            job_id: req.job_id.clone(),
+            backend: "mock-nextest".into(),
+            complete: true,
+            selection_reason: Some("filter".into()),
+            fallback_reason: None,
+            summary: TestSummary {
+                passed: 1,
+                ..Default::default()
+            },
+            tests: vec![],
+            build_error: None,
+            log: BuildLogRecord {
+                job_id: req.job_id,
+                command: "cargo nextest run".into(),
+                exit_code: Some(0),
+                stdout_tail: "one test passed".into(),
+                stderr_tail: String::new(),
+            },
+        })
+    }
+
+    async fn lane_disk_mb(&self, _: &ArtifactLane) -> u64 {
+        12
+    }
+    async fn gc_lanes(&self, _: &[ArtifactLane]) -> Backend<u64> {
+        Ok(0)
+    }
+    async fn sample_total_pss_mb(&self) -> u64 {
+        11
+    }
+}
+
+#[async_trait]
+impl SemanticBackend for Mock {
+    async fn ensure_started(
+        &self,
+        _: &str,
+        _: &Path,
+        _: &ToolchainIdentity,
+        _: &Env,
+    ) -> Backend<SemanticState> {
+        self.lsp_starts.fetch_add(1, SeqCst);
+        self.lsp_hold
+            .subscribe()
+            .wait_for(|held| !*held)
+            .await
+            .unwrap();
+        Ok(SemanticState::Ready)
+    }
+
+    async fn state(&self, _: &str) -> SemanticState {
+        SemanticState::Ready
+    }
+
+    async fn sync_files(&self, _: &str, _: &Path, paths: &[PathBuf]) -> Backend<()> {
+        self.sync.lock().unwrap().push(paths.to_vec());
+        Ok(())
+    }
+
+    async fn file_diagnostics(&self, _: &str, _: &Path, _: &[PathBuf]) -> Backend<Vec<Diagnostic>> {
+        Ok(vec![diagnostic(DiagnosticSeverity::Warning, "from LSP")])
+    }
+
+    async fn outline(&self, _: &str, _: &Path, _: &Path) -> Backend<Vec<SymbolItem>> {
+        Ok(vec![])
+    }
+
+    async fn search_api(
+        &self,
+        _: &str,
+        _: &Path,
+        _: &str,
+        _: bool,
+        _: usize,
+    ) -> Backend<Vec<SymbolItem>> {
+        Ok(vec![])
+    }
+
+    async fn symbol_info(
+        &self,
+        _: &str,
+        _: &Path,
+        _: &Path,
+        _: u32,
+        _: u32,
+    ) -> Backend<ContextSymbolResponse> {
+        Ok(ContextSymbolResponse {
+            revision_id: 0,
+            signature: Some("fn symbol()".into()),
+            docs: None,
+            definition: None,
+            callers_count: 2,
+        })
+    }
+
+    async fn references(
+        &self,
+        _: &str,
+        _: &Path,
+        _: &Path,
+        _: u32,
+        _: u32,
+        _: usize,
+    ) -> Backend<Vec<LocationItem>> {
+        Ok(vec![])
+    }
+
+    async fn implementations(
+        &self,
+        _: &str,
+        _: &Path,
+        _: &Path,
+        _: u32,
+        _: u32,
+        _: usize,
+    ) -> Backend<Vec<LocationItem>> {
+        Ok(vec![])
+    }
+
+    async fn expand_macro(
+        &self,
+        _: &str,
+        _: &Path,
+        _: &Path,
+        _: u32,
+        _: u32,
+    ) -> Backend<ContextExpandMacroResponse> {
+        Ok(ContextExpandMacroResponse {
+            revision_id: 0,
+            name: Some("macro".into()),
+            expanded: None,
+        })
+    }
+
+    async fn stop_worktree(&self, _: &str) -> Backend<()> {
+        self.lsp_stop.fetch_add(1, SeqCst);
+        Ok(())
+    }
+
+    async fn reap_idle(&self, _: u64, _: usize) -> usize {
+        0
+    }
+}
+
+async fn eventually(mut condition: impl FnMut() -> bool) {
+    timeout(DEADLINE, async {
+        while !condition() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("condition was not met");
+}
+
+#[derive(Clone)]
+struct Client {
+    root: PathBuf,
+    socket: PathBuf,
+}
+
+impl Client {
+    fn edit(&self, text: &str) {
+        fs::write(self.root.join("src/lib.rs"), text).unwrap();
+    }
+
+    async fn rpc(&self, method: &str, mut params: Value) -> RpcResponse {
+        if params.get("root").is_none() && params.get("cwd").is_none() {
+            params["root"] = json!(self.root);
+        }
+        let request = RpcRequest::new("test", method, params);
+        let mut stream = UnixStream::connect(&self.socket).await.unwrap();
+        stream
+            .write_all(format!("{}\n", serde_json::to_string(&request).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        timeout(DEADLINE, BufReader::new(stream).read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let response: RpcResponse = serde_json::from_str(&line).unwrap();
+        assert_eq!(response.id, "test");
+        response
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Value {
+        let response = self.rpc(method, params).await;
+        assert!(response.error.is_none(), "{method}: {:?}", response.error);
+        response.result.unwrap()
+    }
+
+    fn start(&self, method: &'static str, params: Value) -> JoinHandle<RpcResponse> {
+        let client = self.clone();
+        tokio::spawn(async move { client.rpc(method, params).await })
+    }
+
+    async fn trust(&self) {
+        assert_eq!(
+            self.call("workspace.trust", json!({})).await["trusted"],
+            true
+        );
+    }
+
+    async fn check(&self, params: Value) -> Value {
+        self.call("diagnostics.get", params).await
+    }
+
+    async fn idle(&self) {
+        timeout(DEADLINE, async {
+            while self.call("workspace.status", json!({})).await["active_jobs"] != json!([]) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+struct Fixture {
+    dir: PathBuf,
+    config: DaemonConfig,
+    client: Client,
+    mock: Arc<Mock>,
+    server: Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+impl Fixture {
+    async fn launch(debounce_ms: u64) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join("tmp/erythro-p0/worker3/test-sock")
+            .join(format!(
+                "{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, SeqCst)
+            ));
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let config = DaemonConfig {
+            socket_path: dir.join("run/test.sock"),
+            trust_file: dir.join("config/trusted.json"),
+            debounce_ms,
+            global_cpu_budget: 4,
+            ..Default::default()
+        };
+        let mut fixture = Self {
+            client: Self::client(&dir, "first", &config.socket_path),
+            config,
+            dir,
+            mock: Arc::new(Mock::default()),
+            server: None,
+        };
+        fixture.start().await;
+        fixture
+    }
+
+    fn client(dir: &Path, name: &str, socket: &Path) -> Client {
+        let root = dir.join(name);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let client = Client {
+            root,
+            socket: socket.to_path_buf(),
+        };
+        client.edit("initial");
+        client
+    }
+
+    fn daemon(&self) -> DaemonServer {
+        DaemonServer::new(self.config.clone(), self.mock.clone(), self.mock.clone())
+    }
+
+    async fn start(&mut self) {
+        self.server = Some(tokio::spawn(self.daemon().run()));
+        timeout(DEADLINE, async {
+            while UnixStream::connect(&self.client.socket).await.is_err() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn stop(&mut self) {
+        assert_eq!(
+            self.client.call("daemon.shutdown", json!({})).await["ok"],
+            true
+        );
+        timeout(DEADLINE, self.server.take().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!self.client.socket.exists());
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.abort();
+        }
+        fs::remove_dir_all(&self.dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn trust_is_canonical_persistent_and_required_for_all_execution() {
+    let mut fixture = Fixture::launch(25).await;
+    let c = fixture.client.clone();
+    for method in ["workspace.overview", "workspace.status"] {
+        assert_eq!(c.call(method, json!({})).await["trusted"], false);
+    }
+    for params in [json!({}), json!({"min_level":"L1"})] {
+        let blocked = c.check(params).await;
+        assert_eq!(blocked["status"], "untrusted_workspace");
+        assert_eq!(blocked["authoritative"], false);
+    }
+    for method in ["tests.run", "context.outline"] {
+        let response = c.rpc(method, json!({"path":"src/lib.rs"})).await;
+        assert_eq!(response.error.unwrap().code, -32002);
+    }
+    c.edit("changed");
+    sleep(Duration::from_millis(75)).await;
+    assert_eq!(fixture.mock.tools.load(SeqCst), 0);
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
+    assert_eq!(fixture.mock.checks(), 0);
+    assert!(fixture.mock.tests.lock().unwrap().is_empty());
+
+    let alias = fixture.dir.join("alias");
+    symlink(&c.root, &alias).unwrap();
+    let trust = c.call("workspace.trust", json!({"root":alias})).await;
+    assert_eq!(trust["root"], json!(c.root));
+    let roots: Vec<PathBuf> =
+        serde_json::from_slice(&fs::read(&fixture.config.trust_file).unwrap()).unwrap();
+    assert_eq!(roots, std::slice::from_ref(&c.root));
+    assert_eq!(c.check(json!({})).await["status"], "ok");
+    fixture.stop().await;
+    fixture.start().await;
+    let overview = c
+        .call("workspace.overview", json!({"cwd":c.root.join("src")}))
+        .await;
+    assert_eq!(overview["trusted"], true);
+    assert_eq!(overview["toolchain_identity"]["rustc_version"], "mock");
+
+    fixture.mock.hold.store(true, SeqCst);
+    assert_eq!(c.check(json!({"wait_ms":10})).await["status"], "timeout");
+    eventually(|| fixture.mock.checks() == 2).await;
+    c.call("workspace.trust", json!({"trusted":false})).await;
+    assert_eq!(fixture.mock.cancelled.load(SeqCst), 1);
+    assert_eq!(c.check(json!({})).await["status"], "untrusted_workspace");
+    c.edit("after revoke");
+    sleep(Duration::from_millis(75)).await;
+    assert_eq!(fixture.mock.checks(), 2);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn speculative_checks_debounce_ignore_outputs_and_wait_for_git() {
+    let mut fixture = Fixture::launch(35).await;
+    let c = &fixture.client;
+    let params = json!({"env":{"CC":"clang"}});
+    c.call("workspace.trust", params.clone()).await;
+    for name in [".git", "target", ".erythro", "src/target"] {
+        let ignored = c.root.join(name);
+        fs::create_dir_all(&ignored).unwrap();
+        fs::write(ignored.join("ignored.rs"), "ignored").unwrap();
+    }
+    sleep(Duration::from_millis(110)).await;
+    assert_eq!(fixture.mock.checks(), 0);
+    let lock = c.root.join(".git/index.lock");
+    fs::write(&lock, "").unwrap();
+    for index in 0..10 {
+        c.edit(&format!("edit {index}"));
+    }
+    sleep(Duration::from_millis(110)).await;
+    assert_eq!(fixture.mock.checks(), 0);
+    fs::remove_file(lock).unwrap();
+    eventually(|| fixture.mock.checks() == 1).await;
+    c.idle().await;
+    let cached = c.check(params).await;
+    assert_eq!(cached["from_cache"], true);
+    assert_eq!(cached["authoritative"], true);
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
+    let check = fixture.mock.checks.lock().unwrap()[0].clone();
+    assert_eq!(check.spec.command, CheckCommand::Check);
+    assert_eq!(check.spec.lockfile_mode, LockfileMode::Locked);
+    assert_eq!(check.env["CC"], "clang");
+    assert!(check.spec.workspace);
+    assert!(
+        fixture
+            .mock
+            .scans
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|paths| paths.contains(&c.root.join("src/lib.rs")))
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn cache_and_force_refresh_are_exact_per_spec_and_revision() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    let base = c.check(json!({})).await;
+    assert_eq!(base["from_cache"], false);
+    assert_eq!(base["source"], "L2");
+    let variants = [
+        json!({"command":"clippy"}),
+        json!({"features":["a"]}),
+        json!({"no_default_features":true}),
+        json!({"target_kinds":"tests"}),
+        json!({"all_targets":true}),
+        json!({"target_triple":"host"}),
+        json!({"packages":["leaf"]}),
+        json!({"workspace":false}),
+        json!({"env":{"RUSTFLAGS":"-Dwarnings"}}),
+        json!({"lockfile_mode":"frozen"}),
+    ];
+    for params in &variants {
+        let result = c.check(params.clone()).await;
+        assert_eq!(result["from_cache"], false, "{params}");
+        assert_ne!(result["check_spec_id"], base["check_spec_id"]);
+        assert_eq!(c.check(params.clone()).await["from_cache"], true);
+    }
+    assert_eq!(fixture.mock.checks(), variants.len() + 1);
+    assert_eq!(c.check(json!({})).await["job_id"], base["job_id"]);
+    let refresh = c.check(json!({"force_refresh":true})).await;
+    assert_eq!(refresh["from_cache"], false);
+    assert_ne!(refresh["job_id"], base["job_id"]);
+    c.edit("error:new");
+    let next = c.check(json!({"touched_paths":["src/lib.rs"]})).await;
+    assert_ne!(next["current_revision"], base["current_revision"]);
+    assert_eq!(next["from_cache"], false);
+    assert_eq!(next["status"], "failed");
+    assert!(
+        fixture
+            .mock
+            .scans
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains(&PathBuf::from("src/lib.rs"))
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_edit_supersedes_a_green_check_without_poisoning_the_cache() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    fixture.mock.hold.store(true, SeqCst);
+    let running = c.start("diagnostics.get", json!({}));
+    eventually(|| fixture.mock.active_jobs.load(SeqCst) > 0).await;
+    c.edit("error:changed");
+    fixture.mock.hold.store(false, SeqCst);
+    fixture.mock.permits.add_permits(1);
+    let old = running.await.unwrap().result.unwrap();
+    assert_eq!(old["status"], "superseded");
+    assert_eq!(old["authoritative"], false);
+    assert_ne!(old["current_revision"], old["requested_revision"]);
+    let new = c.check(json!({})).await;
+    assert_eq!(new["requested_revision"], old["current_revision"]);
+    assert_eq!(new["from_cache"], false);
+    assert_eq!(new["status"], "failed");
+    assert_eq!(new["summary"]["errors"], 1);
+    assert_eq!(c.check(json!({})).await["from_cache"], true);
+    assert_eq!(fixture.mock.checks(), 2);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn diagnostic_diff_uses_full_same_spec_history_before_filtering() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.edit("error:old\nwarning:kept");
+    c.trust().await;
+    let prev = c.check(json!({"limit":0})).await;
+    assert_eq!(prev["diagnostics"], json!([]));
+    c.edit("warning:kept\nwarning:new\nerror:beta\nerror:alpha");
+    let params =
+        json!({"diff_from_revision":prev["requested_revision"],"severity":"error","limit":1});
+    let result = c.check(params.clone()).await;
+    assert_eq!(
+        result["summary"],
+        json!({
+            "errors":2, "warnings":2, "total_before_limit":2, "truncated":true,
+            "added_since_diff":3, "resolved_since_diff":1,
+        })
+    );
+    assert_eq!(result["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(result["diagnostics"][0]["message"], "alpha");
+    assert_eq!(c.check(params).await["summary"], result["summary"]);
+    let clippy = c
+        .check(json!({"command":"clippy","diff_from_revision":prev["requested_revision"]}))
+        .await;
+    assert!(clippy["summary"]["resolved_since_diff"].is_null());
+    assert_eq!(clippy["diagnostics"].as_array().unwrap().len(), 4);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn build_failures_and_test_runs_retain_their_own_log_tails() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.edit("build.fail");
+    c.trust().await;
+    let failed = c.check(json!({})).await;
+    assert_eq!(failed["status"], "build_error");
+    assert_eq!(failed["build_error"]["kind"], "build_script");
+    let latest = c.call("build.logs", json!({"tail_lines":2})).await;
+    assert_eq!(latest["stderr_tail"], "second\nbuild.rs failed");
+    assert_eq!(latest["exit_code"], 101);
+    let tests = c
+        .call(
+            "tests.run",
+            json!({
+                "touched_paths":["src/lib.rs"],"filter":"smoke","features":["extra"],
+                "include_doctests":true,"timeout_ms":101,"env":{"CC":"gcc"}
+            }),
+        )
+        .await;
+    assert_eq!(tests["summary"]["passed"], 1);
+    let request = fixture.mock.tests.lock().unwrap()[0].clone();
+    assert_eq!(request.spec.command, CheckCommand::Test);
+    assert_eq!(request.spec.features, ["extra"]);
+    assert_eq!(request.lane.purpose, LanePurpose::L3Test);
+    assert_eq!(request.env["CC"], "gcc");
+    assert_eq!(request.mode, TestRunMode::Filter);
+    assert_eq!(request.timeout_ms, Some(101));
+    assert!(request.include_doctests);
+    assert_eq!(
+        c.call("build.logs", json!({})).await["job_id"],
+        tests["job_id"]
+    );
+    let log = c
+        .call(
+            "build.logs",
+            json!({"job_id":failed["job_id"],"tail_lines":1}),
+        )
+        .await;
+    assert_eq!(log["stderr_tail"], "build.rs failed");
+    assert_eq!(log["stdout_tail"], "finish");
+    let status = c.call("workspace.status", json!({})).await;
+    assert_eq!(status["disk_mb"], 24);
+    assert_eq!(status["total_pss_mb"], 11);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn client_timeout_only_detaches_and_cancel_stops_the_shared_job() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    fixture.mock.hold.store(true, SeqCst);
+    let in_flight = c.check(json!({"wait_ms":10})).await;
+    assert_eq!(in_flight["status"], "timeout");
+    assert_eq!(in_flight["authoritative"], false);
+    let joined = c.check(json!({"wait_ms":10})).await;
+    assert_eq!(in_flight["job_id"], joined["job_id"]);
+    assert_eq!(fixture.mock.checks(), 1);
+    let cancelled = c
+        .call("job.cancel", json!({"job_id":joined["job_id"]}))
+        .await;
+    assert_eq!(cancelled["cancelled"], json!([joined["job_id"]]));
+    c.idle().await;
+    assert_eq!(fixture.mock.cancelled.load(SeqCst), 1);
+    fixture.mock.hold.store(false, SeqCst);
+    assert_eq!(c.check(json!({})).await["from_cache"], false);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn explicit_pull_preempts_speculation_and_latest_pending_wins() {
+    let mut fixture = Fixture::launch(30).await;
+    let c = &fixture.client;
+    c.trust().await;
+    fixture.mock.hold.store(true, SeqCst);
+    c.edit("trigger");
+    eventually(|| fixture.mock.checks() == 1).await;
+    let explicit = c.start("diagnostics.get", json!({"command":"clippy"}));
+    eventually(|| fixture.mock.checks() == 2).await;
+    assert_eq!(fixture.mock.cancelled.load(SeqCst), 1);
+    let first_pending = c.start("diagnostics.get", json!({"features":["first"]}));
+    timeout(DEADLINE, async {
+        while c.call("workspace.status", json!({})).await["lane_states"][0]["pending"] != true {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let latest = c.start("diagnostics.get", json!({"features":["last"]}));
+    let skipped = first_pending.await.unwrap().result.unwrap();
+    assert_eq!(skipped["status"], "superseded");
+    assert_eq!(fixture.mock.checks(), 2);
+    fixture.mock.permits.add_permits(2);
+    assert_eq!(explicit.await.unwrap().result.unwrap()["status"], "ok");
+    assert_eq!(latest.await.unwrap().result.unwrap()["status"], "ok");
+    assert_eq!(
+        fixture.mock.checks.lock().unwrap()[2].spec.features,
+        ["last"]
+    );
+    assert_eq!(fixture.mock.cancelled.load(SeqCst), 1);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn semantic_calls_are_causal_provisional_and_never_block_cached_l2() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    let check = c.check(json!({"touched_paths":["src/lib.rs"]})).await;
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
+    fixture.mock.lsp_hold.send_replace(true);
+    let l1 = c.start("diagnostics.get", json!({"min_level":"L1"}));
+    eventually(|| fixture.mock.lsp_starts.load(SeqCst) == 1).await;
+    let cached = timeout(Duration::from_secs(1), c.check(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(cached["job_id"], check["job_id"]);
+    assert_eq!(cached["from_cache"], true);
+    fixture.mock.lsp_hold.send_replace(false);
+    let provisional = l1.await.unwrap().result.unwrap();
+    assert_eq!(provisional["source"], "L1");
+    assert_eq!(provisional["authoritative"], false);
+    assert_eq!(provisional["completeness"], "file_only");
+    assert_eq!(provisional["diagnostics"][0]["provisional"], true);
+    assert_eq!(
+        fixture.mock.sync.lock().unwrap()[0],
+        [PathBuf::from("src/lib.rs")]
+    );
+
+    c.edit("navigation");
+    let params = json!({"path":"src/lib.rs","query":"abc","file":"src/lib.rs","line":1,"col":2});
+    for method in [
+        "context.outline",
+        "context.search_api",
+        "context.symbol",
+        "context.references",
+        "context.implementations",
+        "context.expand_macro",
+    ] {
+        let result = c.call(method, params.clone()).await;
+        assert_eq!(result["revision_id"], 2, "{method}");
+    }
+    assert_eq!(fixture.mock.sync.lock().unwrap().len(), 7);
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 7);
+    fixture.stop().await;
+    assert_eq!(fixture.mock.lsp_stop.load(SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cpu_budget_spans_worktrees_and_shutdown_drains_running_and_waiting_jobs() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let a = &fixture.client;
+    let b = Fixture::client(&fixture.dir, "second", &a.socket);
+    a.trust().await;
+    b.trust().await;
+    fixture.mock.hold.store(true, SeqCst);
+    let one = a.check(json!({"wait_ms":10})).await;
+    let two = b.check(json!({"wait_ms":10})).await;
+    assert_ne!(one["job_id"], two["job_id"]);
+    eventually(|| fixture.mock.active_jobs.load(SeqCst) == 4).await;
+    let queued = a.start("tests.run", json!({}));
+    timeout(DEADLINE, async {
+        while a.call("workspace.status", json!({})).await["active_jobs"]
+            .as_array()
+            .unwrap()
+            .len()
+            != 2
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(fixture.mock.tests.lock().unwrap().is_empty());
+    assert_eq!(fixture.mock.peak_jobs.load(SeqCst), 4);
+    queued.abort();
+    fixture.stop().await;
+    assert_eq!(fixture.mock.active_jobs.load(SeqCst), 0);
+    assert_eq!(fixture.mock.cancelled.load(SeqCst), 2);
+    assert!(fixture.mock.tests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn socket_lifecycle_and_invalid_frames_are_safe() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = fixture.client.clone();
+    let mode = fs::metadata(&c.socket).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert!(fixture.daemon().run().await.is_err());
+    assert_eq!(c.call("daemon.ping", json!({})).await["ok"], true);
+    assert_eq!(
+        c.rpc("missing", json!({})).await.error.unwrap().code,
+        -32601
+    );
+    assert_eq!(
+        c.rpc("context.outline", json!({}))
+            .await
+            .error
+            .unwrap()
+            .code,
+        -32602
+    );
+    let mut stream = BufReader::new(UnixStream::connect(&c.socket).await.unwrap());
+    stream.get_mut().write_all(b"not-json\n").await.unwrap();
+    let mut reply = String::new();
+    stream.read_line(&mut reply).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap()["error"]["code"],
+        -32700
+    );
+    fixture.stop().await;
+    fs::write(&c.socket, "not a socket").unwrap();
+    assert!(fixture.daemon().run().await.is_err());
+    assert_eq!(fs::read_to_string(&c.socket).unwrap(), "not a socket");
+    fs::remove_file(&c.socket).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(&c.socket).unwrap());
+    fixture.start().await;
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn pending_speculation_is_promoted_and_an_explicit_join_is_not_preempted() {
+    let mut fixture = Fixture::launch(20).await;
+    let c = &fixture.client;
+    c.trust().await;
+    fixture.mock.hold.store(true, SeqCst);
+    c.edit("first speculative revision");
+    eventually(|| fixture.mock.checks() == 1).await;
+    c.edit("newer speculative revision");
+    timeout(DEADLINE, async {
+        while c.call("workspace.status", json!({})).await["lane_states"][0]["pending"] != true {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Join the pending revision. The old speculative build must be interrupted.
+    let pending = c.check(json!({"wait_ms":10})).await;
+    eventually(|| fixture.mock.checks() == 2).await;
+    let active = c.check(json!({"wait_ms":10})).await;
+    assert_eq!(pending["job_id"], active["job_id"]);
+    assert_eq!(
+        pending["job_id"],
+        fixture.mock.checks.lock().unwrap()[1].job_id
+    );
+    assert_eq!(fixture.mock.cancelled.load(SeqCst), 1);
+
+    // A different explicit spec queues; it cannot preempt the promoted check.
+    let clippy = c.start("diagnostics.get", json!({"command":"clippy"}));
+    fixture.mock.permits.add_permits(2);
+    assert_eq!(clippy.await.unwrap().result.unwrap()["status"], "ok");
+    assert_eq!(fixture.mock.cancelled.load(SeqCst), 1);
+    assert_eq!(c.check(json!({})).await["from_cache"], true);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn edit_then_revert_during_a_build_is_still_superseded() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    fixture.mock.hold.store(true, SeqCst);
+    let running = c.start("diagnostics.get", json!({}));
+    eventually(|| fixture.mock.active_jobs.load(SeqCst) > 0).await;
+    c.edit("transient revision");
+    c.edit("initial");
+    timeout(DEADLINE, async {
+        loop {
+            let status = c.call("workspace.status", json!({})).await;
+            assert_eq!(status["revision_id"], 1);
+            if fixture
+                .mock
+                .scans
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|paths| !paths.is_empty())
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.mock.permits.add_permits(1);
+    let reply = running.await.unwrap().result.unwrap();
+    assert_eq!(reply["status"], "superseded");
+    assert_eq!(reply["authoritative"], false);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn log_ring_evicts_old_jobs_and_test_results_are_not_cached() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    let first = c.call("tests.run", json!({})).await;
+    let second = c.call("tests.run", json!({})).await;
+    assert_ne!(first["job_id"], second["job_id"]);
+    for _ in 0..31 {
+        c.check(json!({"force_refresh":true})).await;
+    }
+    assert!(
+        c.rpc("build.logs", json!({"job_id": first["job_id"]}))
+            .await
+            .error
+            .is_some()
+    );
+    let present = c
+        .call("build.logs", json!({"job_id":second["job_id"]}))
+        .await;
+    assert_eq!(present["command"], "cargo nextest run");
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn a_client_can_cancel_a_running_pull_on_the_same_connection() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    fixture.mock.hold.store(true, SeqCst);
+    let mut stream = BufReader::new(UnixStream::connect(&c.socket).await.unwrap());
+    let check = RpcRequest::new(1, "diagnostics.get", json!({"root":c.root}));
+    stream
+        .get_mut()
+        .write_all(format!("{}\n", json!(check)).as_bytes())
+        .await
+        .unwrap();
+    eventually(|| fixture.mock.active_jobs.load(SeqCst) > 0).await;
+    let job_id = fixture.mock.checks.lock().unwrap()[0].job_id.clone();
+    let cancel = RpcRequest::new(2, "job.cancel", json!({"root":c.root,"job_id":job_id}));
+    stream
+        .get_mut()
+        .write_all(format!("{}\n", json!(cancel)).as_bytes())
+        .await
+        .unwrap();
+    let mut replies = BTreeMap::new();
+    for _ in 0..2 {
+        let mut line = String::new();
+        timeout(DEADLINE, stream.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply: RpcResponse = serde_json::from_str(&line).unwrap();
+        replies.insert(reply.id.as_u64().unwrap(), reply);
+    }
+    assert_eq!(replies[&1].error.as_ref().unwrap().message, "cancelled");
+    assert_eq!(
+        replies[&2].result.as_ref().unwrap()["cancelled"],
+        json!([job_id])
+    );
+    assert_eq!(fixture.mock.cancelled.load(SeqCst), 1);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn an_explicit_pull_cancels_the_debounce_timer() {
+    let mut fixture = Fixture::launch(150).await;
+    let c = &fixture.client;
+    c.trust().await;
+    c.edit("changed");
+    // Wait for the actual watcher event rather than assuming delivery order.
+    timeout(DEADLINE, async {
+        loop {
+            c.call("workspace.status", json!({})).await;
+            if fixture
+                .mock
+                .scans
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|paths| !paths.is_empty())
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(c.check(json!({"command":"clippy"})).await["status"], "ok");
+    sleep(Duration::from_millis(250)).await;
+    // A speculative default check has a different key, so a cache hit cannot
+    // mask a missed cancellation here.
+    assert_eq!(fixture.mock.checks(), 1);
+    fixture.stop().await;
+}

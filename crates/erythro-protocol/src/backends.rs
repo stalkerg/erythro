@@ -1,0 +1,231 @@
+//! Async backend traits decoupling `erythro-daemon` from `erythro-cargo` and `erythro-lsp`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use thiserror::Error;
+use tokio::sync::watch;
+
+use crate::rpc::*;
+use crate::types::*;
+
+#[derive(Debug, Error)]
+pub enum BackendError {
+    #[error("workspace root not found: {0}")]
+    WorkspaceNotFound(String),
+    #[error("toolchain error: {0}")]
+    Toolchain(String),
+    #[error("execution error: {0}")]
+    Execution(String),
+    #[error("semantic backend unavailable: {0}")]
+    SemanticUnavailable(String),
+    #[error("cancelled")]
+    Cancelled,
+    #[error("timed out after {0} ms")]
+    TimedOut(u64),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// Raw outcome from a single L2 `cargo check` / `cargo clippy` execution.
+#[derive(Debug, Clone)]
+pub struct L2ExecutionResult {
+    pub job_id: JobId,
+    pub status: DiagnosticStatus,
+    pub diagnostics: Vec<Diagnostic>,
+    pub build_error: Option<BuildErrorInfo>,
+    pub log: BuildLogRecord,
+    pub duration_ms: u64,
+}
+
+/// Raw outcome from an L3 test execution (`cargo-nextest` / `cargo test` / doctests).
+#[derive(Debug, Clone)]
+pub struct L3ExecutionResult {
+    pub job_id: JobId,
+    pub backend: String,
+    pub complete: bool,
+    pub selection_reason: Option<String>,
+    pub fallback_reason: Option<String>,
+    pub summary: TestSummary,
+    pub tests: Vec<TestCaseResult>,
+    pub build_error: Option<BuildErrorInfo>,
+    pub log: BuildLogRecord,
+}
+
+/// Parameters for executing a single L2 check/clippy invocation.
+#[derive(Debug, Clone)]
+pub struct L2RunRequest {
+    pub job_id: JobId,
+    pub spec: CheckSpec,
+    pub lane: ArtifactLane,
+    pub env: BTreeMap<String, String>,
+    pub jobs: usize,
+    pub timeout_ms: Option<u64>,
+}
+
+/// Parameters for executing an L3 test invocation.
+#[derive(Debug, Clone)]
+pub struct L3RunRequest {
+    pub job_id: JobId,
+    pub root: PathBuf,
+    pub spec: CheckSpec,
+    pub lane: ArtifactLane,
+    pub env: BTreeMap<String, String>,
+    pub mode: TestRunMode,
+    pub filter: Option<String>,
+    pub include_doctests: bool,
+    pub jobs: usize,
+    pub timeout_ms: Option<u64>,
+}
+
+/// Backend responsible for Cargo metadata, toolchain resolution, causal fs-sync, L2, L3, and resource metrics.
+#[async_trait]
+pub trait CargoBackend: Send + Sync {
+    /// Locate the Cargo workspace root containing `path`.
+    async fn resolve_workspace_root(&self, path: &Path) -> Result<PathBuf, BackendError>;
+
+    /// Resolve exact toolchain identity honoring `rust-toolchain.toml` and client `env`.
+    async fn resolve_toolchain(
+        &self,
+        root: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> Result<ToolchainIdentity, BackendError>;
+
+    /// Read workspace crates, targets, and features via `cargo metadata --no-deps`.
+    async fn load_metadata(
+        &self,
+        root: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Vec<CrateInfo>, BackendError>;
+
+    /// Causal fs-sync barrier: compute deterministic content digest over watched workspace files.
+    async fn scan_snapshot(
+        &self,
+        root: &Path,
+        touched_paths: &[PathBuf],
+        prev_revision: RevisionId,
+        prev_digest: Option<&str>,
+    ) -> Result<WorkspaceSnapshot, BackendError>;
+
+    /// Execute an L2 `cargo check` or `cargo clippy` run in its own process group.
+    async fn run_l2(
+        &self,
+        req: L2RunRequest,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<L2ExecutionResult, BackendError>;
+
+    /// Execute an L3 test run (`cargo-nextest` with `cargo test` fallback + optional doctests).
+    async fn run_l3(
+        &self,
+        req: L3RunRequest,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<L3ExecutionResult, BackendError>;
+
+    /// Measure current disk usage (MiB) of a physical artifact lane directory.
+    async fn lane_disk_mb(&self, lane: &ArtifactLane) -> u64;
+
+    /// Garbage-collect inactive lane directories exceeding the disk budget or idle TTL.
+    async fn gc_lanes(&self, active_lanes: &[ArtifactLane]) -> Result<u64, BackendError>;
+
+    /// Sample total process-tree PSS (MiB) for the daemon and all its descendants.
+    async fn sample_total_pss_mb(&self) -> u64;
+}
+
+/// Backend responsible for per-worktree private `rust-analyzer` LSP lifecycle and L1 queries.
+#[async_trait]
+pub trait SemanticBackend: Send + Sync {
+    /// Ensure a private `rust-analyzer` worker is started for `root` (or return current state).
+    async fn ensure_started(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        toolchain: &ToolchainIdentity,
+        env: &BTreeMap<String, String>,
+    ) -> Result<SemanticState, BackendError>;
+
+    /// Current lifecycle state for `worktree_id`.
+    async fn state(&self, worktree_id: &str) -> SemanticState;
+
+    /// Synchronize changed on-disk files into the worktree's LSP session.
+    async fn sync_files(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        paths: &[PathBuf],
+    ) -> Result<(), BackendError>;
+
+    /// Provisional per-file L1 diagnostics (never authoritative).
+    async fn file_diagnostics(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        paths: &[PathBuf],
+    ) -> Result<Vec<Diagnostic>, BackendError>;
+
+    /// Document outline (`textDocument/documentSymbol`).
+    async fn outline(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+    ) -> Result<Vec<SymbolItem>, BackendError>;
+
+    /// Workspace + dependency symbol search (`workspace/symbol`).
+    async fn search_api(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        query: &str,
+        include_deps: bool,
+        limit: usize,
+    ) -> Result<Vec<SymbolItem>, BackendError>;
+
+    /// Symbol hover signature, docs, definition, and caller count.
+    async fn symbol_info(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+        line: u32,
+        col: u32,
+    ) -> Result<ContextSymbolResponse, BackendError>;
+
+    /// Concrete `file:line` references (`textDocument/references`).
+    async fn references(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+        line: u32,
+        col: u32,
+        limit: usize,
+    ) -> Result<Vec<LocationItem>, BackendError>;
+
+    /// Concrete `file:line` trait implementations (`textDocument/implementation`).
+    async fn implementations(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+        line: u32,
+        col: u32,
+        limit: usize,
+    ) -> Result<Vec<LocationItem>, BackendError>;
+
+    /// Macro expansion at cursor (`rust-analyzer/expandMacro`).
+    async fn expand_macro(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+        line: u32,
+        col: u32,
+    ) -> Result<ContextExpandMacroResponse, BackendError>;
+
+    /// Terminate idle worker processes to reclaim 100% RSS, or stop a specific worktree.
+    async fn stop_worktree(&self, worktree_id: &str) -> Result<(), BackendError>;
+
+    /// Reap workers idle longer than `idle_secs` or exceeding `max_workers`.
+    async fn reap_idle(&self, idle_secs: u64, max_workers: usize) -> usize;
+}

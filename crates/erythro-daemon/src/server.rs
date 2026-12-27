@@ -1,0 +1,575 @@
+//! RPC routing and worktree lifecycle. Only trusted sessions own a watcher,
+//! admit Cargo work, or start a semantic worker.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail, ensure};
+use erythro_protocol::*;
+use serde_json::{Value, from_value, json, to_value};
+use tokio::sync::{Mutex as AsyncMutex, RwLockReadGuard};
+use tokio::time::sleep;
+
+use crate::DaemonServer;
+use crate::scheduler::{Priority, Scheduler, Work, diagnostics_response};
+use crate::transport;
+use crate::trust::TrustStore;
+use crate::watcher::Watching;
+use crate::workspace::{Workspace, discover_root};
+
+impl DaemonServer {
+    /// Serve clients until a daemon.shutdown request.
+    pub async fn run(self) -> Result<()> {
+        self.run_until(std::future::pending()).await
+    }
+
+    /// Also accept an external shutdown signal, using the same cleanup path.
+    pub async fn run_until(self, shutdown: impl Future<Output = ()>) -> Result<()> {
+        let socket = self.config.socket_path.clone();
+        let daemon = Arc::new(Coordinator {
+            trust: Arc::new(AsyncMutex::new(TrustStore::load(
+                self.config.trust_file.clone(),
+            )?)),
+            scheduler: Scheduler::new(self.cargo.clone(), self.config.global_cpu_budget),
+            trees: Mutex::default(),
+            server: self,
+        });
+        transport::serve(daemon, &socket, shutdown).await
+    }
+}
+
+pub(crate) struct Coordinator {
+    server: DaemonServer,
+    trust: Arc<AsyncMutex<TrustStore>>,
+    trees: Mutex<HashMap<PathBuf, Arc<Workspace>>>,
+    scheduler: Arc<Scheduler>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("untrusted_workspace: use workspace.trust before running tools")]
+struct Untrusted;
+
+impl Coordinator {
+    pub async fn maintain(self: Arc<Self>) {
+        let cfg = &self.server.config;
+        loop {
+            sleep(Duration::from_secs(30)).await;
+            let pss = self.server.cargo.sample_total_pss_mb().await;
+            let (idle, max) = if pss > cfg.max_pss_mb {
+                (0, 0)
+            } else {
+                (cfg.semantic_idle_secs, cfg.max_semantic_workers)
+            };
+            self.server.lsp.reap_idle(idle, max).await;
+            if let Err(error) = self.scheduler.gc().await {
+                tracing::warn!(%error, "artifact lane GC failed");
+            }
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.scheduler.shutdown().await;
+        let trees: Vec<_> = self.trees.lock().unwrap().values().cloned().collect();
+        for tree in trees {
+            if tree.session.write().await.take().is_some()
+                && let Err(error) = self.server.lsp.stop_worktree(&tree.id).await
+            {
+                tracing::warn!(%error, "failed to stop semantic worker");
+            }
+        }
+    }
+
+    async fn tree(&self, ctx: &ClientContext) -> Result<Arc<Workspace>> {
+        let root = discover_root(ctx).await?;
+        let mut trees = self.trees.lock().unwrap();
+        Ok(trees
+            .entry(root.clone())
+            .or_insert_with(|| Arc::new(Workspace::new(root)))
+            .clone())
+    }
+
+    async fn open(self: &Arc<Self>, ctx: &ClientContext) -> Result<Arc<Workspace>> {
+        let tree = self.tree(ctx).await?;
+        if tree.session.read().await.is_none() {
+            let mut session = tree.session.write().await;
+            if session.is_none() && self.trust.lock().await.is_trusted(&tree.root) {
+                *session = Some(self.watch(&tree, ctx).await?);
+            }
+        }
+        Ok(tree)
+    }
+
+    async fn watch(
+        self: &Arc<Self>,
+        tree: &Arc<Workspace>,
+        ctx: &ClientContext,
+    ) -> Result<Watching> {
+        let daemon = Arc::downgrade(self);
+        let workspace = Arc::downgrade(tree);
+        Watching::start(
+            tree.root.clone(),
+            tree.changes.clone(),
+            ctx.clone(),
+            Duration::from_millis(self.server.config.debounce_ms.max(1)),
+            move |ticket| {
+                let daemon = daemon.upgrade();
+                let tree = workspace.upgrade();
+                async move {
+                    if let (Some(daemon), Some(tree)) = (daemon, tree)
+                        && let Err(error) = daemon.speculate(&tree, ticket).await
+                    {
+                        tracing::debug!(%error, "speculative check skipped");
+                    }
+                }
+            },
+        )
+        .await
+    }
+
+    async fn trust(self: &Arc<Self>, p: WorkspaceTrustParams) -> Result<WorkspaceTrustResponse> {
+        let tree = self.tree(&p.ctx).await?;
+        let mut session = tree.session.write().await;
+        // Register first so a watcher error cannot leave a silent persistent
+        // grant. Speculation cannot acquire its read lease until commit.
+        let watching = if p.trusted && session.is_none() {
+            Some(self.watch(&tree, &p.ctx).await?)
+        } else {
+            None
+        };
+        let root = tree.root.clone();
+        let mut store = self.trust.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || store.set_trusted(&root, p.trusted)).await??;
+        if p.trusted {
+            if let Some(active) = &*session {
+                *active.client.lock().unwrap() = p.ctx;
+            } else {
+                *session = watching;
+            }
+        } else if session.take().is_some() {
+            tree.changes.cancel_debounce();
+            self.scheduler.revoke(&tree.id).await;
+            self.server.lsp.stop_worktree(&tree.id).await?;
+        }
+        Ok(WorkspaceTrustResponse {
+            worktree_id: tree.id.clone(),
+            root: tree.root.clone(),
+            trusted: p.trusted,
+        })
+    }
+
+    async fn speculate(&self, tree: &Arc<Workspace>, ticket: u64) -> Result<()> {
+        let session = tree.session.read().await;
+        let Some(watch) = &*session else {
+            return Ok(());
+        };
+        if !tree.changes.is_current(ticket) {
+            return Ok(());
+        }
+        let params = DiagnosticsGetParams {
+            ctx: watch.client.lock().unwrap().clone(),
+            ..Default::default()
+        };
+        let snapshot = tree.scan(self.server.cargo.as_ref(), &[]).await?;
+        if snapshot.git_index_locked {
+            return Ok(());
+        }
+        let toolchain = self
+            .server
+            .cargo
+            .resolve_toolchain(&tree.root, &params.ctx.env)
+            .await?;
+        let work = Work {
+            tree: tree.clone(),
+            snapshot,
+            spec: tree.check_spec(&params, toolchain.id()),
+            env: params.ctx.env,
+            touched: Vec::new(),
+            tests: None,
+        };
+        // Explicit pulls cancel even a timer which fired during preparation.
+        if tree.changes.is_current(ticket) {
+            self.scheduler.submit(work, Priority::Speculative)?;
+        }
+        Ok(())
+    }
+
+    async fn overview(
+        self: &Arc<Self>,
+        p: WorkspaceOverviewParams,
+    ) -> Result<WorkspaceOverviewResponse> {
+        let tree = self.open(&p.ctx).await?;
+        let session = tree.session.read().await;
+        let mut response = WorkspaceOverviewResponse {
+            root: tree.root.clone(),
+            worktree_id: tree.id.clone(),
+            trusted: session.is_some(),
+            revision_id: 0,
+            semantic_state: SemanticState::Stopped,
+            crates: vec![],
+            // The wire type requires a toolchain even when probing it is forbidden.
+            toolchain_identity: ToolchainIdentity {
+                rustc_path: PathBuf::new(),
+                cargo_path: PathBuf::new(),
+                clippy_path: None,
+                rust_analyzer_path: None,
+                nextest_path: None,
+                rustc_version: String::new(),
+                commit_hash: String::new(),
+                host: String::new(),
+                sysroot: PathBuf::new(),
+            },
+        };
+        if let Some(watch) = &*session {
+            *watch.client.lock().unwrap() = p.ctx.clone();
+            let cargo = &self.server.cargo;
+            response.revision_id = tree.scan(cargo.as_ref(), &[]).await?.revision_id;
+            response.toolchain_identity = cargo.resolve_toolchain(&tree.root, &p.ctx.env).await?;
+            response.crates = cargo.load_metadata(&tree.root, &p.ctx.env).await?;
+            response.semantic_state = self.server.lsp.state(&tree.id).await;
+        }
+        Ok(response)
+    }
+
+    async fn status(self: &Arc<Self>, p: WorkspaceStatusParams) -> Result<WorkspaceStatusResponse> {
+        let tree = self.open(&p.ctx).await?;
+        let session = tree.session.read().await;
+        let mut response = WorkspaceStatusResponse {
+            worktree_id: tree.id.clone(),
+            root: tree.root.clone(),
+            trusted: session.is_some(),
+            revision_id: 0,
+            semantic_state: SemanticState::Stopped,
+            active_jobs: vec![],
+            lane_states: vec![],
+            total_pss_mb: 0,
+            disk_mb: 0,
+        };
+        if session.is_some() {
+            response.revision_id = tree
+                .scan(self.server.cargo.as_ref(), &[])
+                .await?
+                .revision_id;
+            response.lane_states = self.scheduler.status(&tree.id).await;
+            response.active_jobs = response
+                .lane_states
+                .iter()
+                .filter_map(|l| l.active_job.clone())
+                .collect();
+            response.disk_mb = response.lane_states.iter().map(|l| l.disk_mb).sum();
+            response.total_pss_mb = self.server.cargo.sample_total_pss_mb().await;
+            response.semantic_state = self.server.lsp.state(&tree.id).await;
+        }
+        Ok(response)
+    }
+
+    async fn diagnostics(
+        self: &Arc<Self>,
+        p: DiagnosticsGetParams,
+    ) -> Result<DiagnosticsGetResponse> {
+        ensure!(
+            !matches!(p.command, Some(CheckCommand::Test | CheckCommand::Doctest)),
+            "diagnostics.get only accepts check and clippy"
+        );
+        let started = Instant::now();
+        let tree = self.open(&p.ctx).await?;
+        let Ok(session) = pull(&tree, &p.ctx).await else {
+            let mut response = diagnostics_response(
+                &tree.check_spec(&p, String::new()),
+                0,
+                DiagnosticStatus::UntrustedWorkspace,
+            );
+            response.source = p.min_level.unwrap_or(CheckLevel::L2);
+            return Ok(response);
+        };
+        let local = p.min_level == Some(CheckLevel::L1);
+        let _semantic = if local {
+            Some(tree.semantic.lock().await)
+        } else {
+            None
+        };
+        let snapshot = tree
+            .scan(self.server.cargo.as_ref(), &p.touched_paths)
+            .await?;
+        let toolchain = self
+            .server
+            .cargo
+            .resolve_toolchain(&tree.root, &p.ctx.env)
+            .await?;
+        let work = Work {
+            tree: tree.clone(),
+            snapshot,
+            spec: tree.check_spec(&p, toolchain.id()),
+            env: p.ctx.env.clone(),
+            touched: p.touched_paths.clone(),
+            tests: None,
+        };
+        let mut response = if local {
+            let lsp = &self.server.lsp;
+            let changed = tree.sync_semantic(lsp.as_ref(), &toolchain, &p.ctx).await?;
+            let paths = if p.touched_paths.is_empty() {
+                &changed
+            } else {
+                &p.touched_paths
+            };
+            let mut diagnostics = lsp.file_diagnostics(&tree.id, &tree.root, paths).await?;
+            for diagnostic in &mut diagnostics {
+                diagnostic.provisional = true;
+            }
+            let mut result = work.response(DiagnosticStatus::Ok);
+            if diagnostics
+                .iter()
+                .any(|d| d.severity == DiagnosticSeverity::Error)
+            {
+                result.status = DiagnosticStatus::Failed;
+            }
+            result.source = CheckLevel::L1;
+            result.completeness = Completeness::FileOnly;
+            result.authoritative = false;
+            result.diagnostics = diagnostics;
+            result.duration_ms = started.elapsed().as_millis() as u64;
+            result
+        } else {
+            let priority = if p.force_refresh {
+                Priority::Refresh
+            } else {
+                Priority::Explicit
+            };
+            let ticket = self.scheduler.submit(work, priority)?;
+            drop(session);
+            let wait = Duration::from_millis(p.wait_ms.unwrap_or(30_000));
+            ticket
+                .diagnostics(wait.saturating_sub(started.elapsed()))
+                .await?
+        };
+        let baseline = p
+            .diff_from_revision
+            .filter(|_| response.authoritative)
+            .and_then(|rev| {
+                self.scheduler
+                    .baseline(&tree.id, &response.check_spec_id, rev)
+            });
+        filter(&mut response, &p, baseline.as_deref());
+        Ok(response)
+    }
+
+    async fn tests(self: &Arc<Self>, p: TestsRunParams) -> Result<TestsRunResponse> {
+        let tree = self.open(&p.ctx).await?;
+        let session = pull(&tree, &p.ctx).await?;
+        let snapshot = tree
+            .scan(self.server.cargo.as_ref(), &p.touched_paths)
+            .await?;
+        let toolchain = self
+            .server
+            .cargo
+            .resolve_toolchain(&tree.root, &p.ctx.env)
+            .await?;
+        let check = DiagnosticsGetParams {
+            ctx: p.ctx.clone(),
+            command: Some(CheckCommand::Test),
+            workspace: match p.mode {
+                Some(TestRunMode::Crate) => Some(false),
+                Some(TestRunMode::Workspace) => Some(true),
+                _ => None,
+            },
+            packages: p.packages.clone(),
+            features: p.features.clone(),
+            all_features: p.all_features,
+            no_default_features: p.no_default_features,
+            lockfile_mode: p.lockfile_mode,
+            ..Default::default()
+        };
+        let work = Work {
+            tree: tree.clone(),
+            snapshot,
+            spec: tree.check_spec(&check, toolchain.id()),
+            env: check.ctx.env,
+            touched: p.touched_paths.clone(),
+            tests: Some(p),
+        };
+        let ticket = self.scheduler.submit(work, Priority::Explicit)?;
+        drop(session);
+        ticket.tests().await
+    }
+
+    async fn context(self: &Arc<Self>, query: Query) -> Result<Value> {
+        let (ctx, paths) = query.inputs();
+        let tree = self.open(ctx).await?;
+        let _session = pull(&tree, ctx).await?;
+        let _semantic = tree.semantic.lock().await;
+        let cargo = &self.server.cargo;
+        let lsp = &self.server.lsp;
+        let revision_id = tree.scan(cargo.as_ref(), paths).await?.revision_id;
+        let toolchain = cargo.resolve_toolchain(&tree.root, &ctx.env).await?;
+        tree.sync_semantic(lsp.as_ref(), &toolchain, ctx).await?;
+        let id = &tree.id;
+        let root = &tree.root;
+        Ok(match query {
+            Query::Outline(p) => to_value(ContextOutlineResponse {
+                revision_id,
+                items: lsp.outline(id, root, &p.path).await?,
+            })?,
+            Query::Search(p) => to_value(ContextSearchApiResponse {
+                revision_id,
+                matches: lsp
+                    .search_api(id, root, &p.query, p.include_deps, p.limit.unwrap_or(50))
+                    .await?,
+            })?,
+            Query::Symbol(p) => {
+                let mut result = lsp.symbol_info(id, root, &p.file, p.line, p.col).await?;
+                result.revision_id = revision_id;
+                to_value(result)?
+            }
+            Query::References(p) => to_value(ContextLocationsResponse {
+                revision_id,
+                locations: lsp
+                    .references(id, root, &p.file, p.line, p.col, p.limit.unwrap_or(50))
+                    .await?,
+            })?,
+            Query::Implementations(p) => to_value(ContextLocationsResponse {
+                revision_id,
+                locations: lsp
+                    .implementations(id, root, &p.file, p.line, p.col, p.limit.unwrap_or(50))
+                    .await?,
+            })?,
+            Query::Expand(p) => {
+                let mut result = lsp.expand_macro(id, root, &p.file, p.line, p.col).await?;
+                result.revision_id = revision_id;
+                to_value(result)?
+            }
+        })
+    }
+
+    pub async fn dispatch(self: &Arc<Self>, request: RpcRequest) -> RpcResponse {
+        let RpcRequest {
+            method, id, params, ..
+        } = request;
+        match self.route(&method, params).await {
+            Ok(value) => RpcResponse::ok(id, value),
+            Err(err) => {
+                let code = if err.is::<serde_json::Error>() {
+                    -32602
+                } else if err.is::<Untrusted>() {
+                    -32002
+                } else if err.is::<UnknownMethod>() {
+                    -32601
+                } else {
+                    -32000
+                };
+                RpcResponse::err(id, code, err.to_string())
+            }
+        }
+    }
+
+    async fn route(self: &Arc<Self>, method: &str, params: Value) -> Result<Value> {
+        let params = if params.is_null() { json!({}) } else { params };
+        Ok(match method {
+            "daemon.ping" => json!({"ok": true, "pid": std::process::id()}),
+            "daemon.shutdown" => json!({"ok": true}),
+            "workspace.trust" => to_value(self.trust(from_value(params)?).await?)?,
+            "workspace.overview" => to_value(self.overview(from_value(params)?).await?)?,
+            "workspace.status" => to_value(self.status(from_value(params)?).await?)?,
+            "diagnostics.get" => to_value(self.diagnostics(from_value(params)?).await?)?,
+            "tests.run" => to_value(self.tests(from_value(params)?).await?)?,
+            "build.logs" => {
+                let p: BuildLogsParams = from_value(params)?;
+                let tree = self.open(&p.ctx).await?;
+                let _session = trusted(&tree).await?;
+                to_value(self.scheduler.logs(&tree.id, &p)?)?
+            }
+            "job.cancel" => {
+                let p: JobCancelParams = from_value(params)?;
+                let tree = self.open(&p.ctx).await?;
+                let _session = trusted(&tree).await?;
+                let cancelled = self.scheduler.cancel(&tree.id, p.job_id.as_deref());
+                to_value(JobCancelResponse { cancelled })?
+            }
+            "context.outline" => self.context(Query::Outline(from_value(params)?)).await?,
+            "context.search_api" => self.context(Query::Search(from_value(params)?)).await?,
+            "context.symbol" => self.context(Query::Symbol(from_value(params)?)).await?,
+            "context.references" => self.context(Query::References(from_value(params)?)).await?,
+            "context.implementations" => {
+                self.context(Query::Implementations(from_value(params)?))
+                    .await?
+            }
+            "context.expand_macro" => self.context(Query::Expand(from_value(params)?)).await?,
+            _ => bail!(UnknownMethod),
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("method not found")]
+struct UnknownMethod;
+
+async fn trusted(tree: &Workspace) -> Result<RwLockReadGuard<'_, Watching>, Untrusted> {
+    RwLockReadGuard::try_map(tree.session.read().await, Option::as_ref).map_err(|_| Untrusted)
+}
+
+async fn pull<'a>(
+    tree: &'a Workspace,
+    ctx: &ClientContext,
+) -> Result<RwLockReadGuard<'a, Watching>, Untrusted> {
+    let session = trusted(tree).await?;
+    tree.changes.cancel_debounce();
+    *session.client.lock().unwrap() = ctx.clone();
+    Ok(session)
+}
+
+enum Query {
+    Outline(ContextOutlineParams),
+    Search(ContextSearchApiParams),
+    Symbol(ContextSymbolParams),
+    References(ContextLocationsParams),
+    Implementations(ContextLocationsParams),
+    Expand(ContextExpandMacroParams),
+}
+
+impl Query {
+    fn inputs(&self) -> (&ClientContext, &[PathBuf]) {
+        match self {
+            Self::Outline(p) => (&p.ctx, std::slice::from_ref(&p.path)),
+            Self::Search(p) => (&p.ctx, &[]),
+            Self::Symbol(p) => (&p.ctx, std::slice::from_ref(&p.file)),
+            Self::References(p) | Self::Implementations(p) => {
+                (&p.ctx, std::slice::from_ref(&p.file))
+            }
+            Self::Expand(p) => (&p.ctx, std::slice::from_ref(&p.file)),
+        }
+    }
+}
+
+fn filter(
+    response: &mut DiagnosticsGetResponse,
+    p: &DiagnosticsGetParams,
+    baseline: Option<&DiagnosticsGetResponse>,
+) {
+    // Counts describe the complete result even if the client requests a tiny
+    // diff or a limit of zero. Never turn hidden errors into a green summary.
+    let all = &response.diagnostics;
+    let summary = &mut response.summary;
+    summary.errors = all
+        .iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Error)
+        .count();
+    summary.warnings = all
+        .iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Warning)
+        .count();
+    let added;
+    let visible = if let Some(baseline) = baseline {
+        let (new, resolved) = diff_diagnostics(&baseline.diagnostics, all);
+        summary.added_since_diff = Some(new.len());
+        summary.resolved_since_diff = Some(resolved);
+        added = new;
+        &added
+    } else {
+        all
+    };
+    let (diagnostics, total, truncated) =
+        filter_and_budget_diagnostics(visible, p.severity, p.limit);
+    summary.total_before_limit = total;
+    summary.truncated = truncated;
+    response.diagnostics = diagnostics;
+}

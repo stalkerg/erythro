@@ -1,0 +1,543 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use anyhow::Result;
+use erythro_cargo::{CargoBackendConfig, RealCargoBackend};
+use erythro_protocol::*;
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout};
+use walkdir::WalkDir;
+
+struct Sandbox {
+    base: PathBuf,
+    root: PathBuf,
+    cargo: RealCargoBackend,
+    env: BTreeMap<String, String>,
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+impl Sandbox {
+    fn new() -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join("tmp/erythro-p0/worker1/test-sandboxes");
+        fs::create_dir_all(&parent)?;
+        let base = parent.join(format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&base)?;
+        let sandbox = Self {
+            root: base.join("ws"),
+            cargo: RealCargoBackend::new(CargoBackendConfig {
+                lanes_root: base.join("lanes"),
+                ..Default::default()
+            }),
+            env: BTreeMap::from([
+                ("PATH".into(), std::env::var("PATH")?),
+                (
+                    "CARGO_HOME".into(),
+                    base.join("cargo").display().to_string(),
+                ),
+                (
+                    "CARGO_TARGET_DIR".into(),
+                    base.join("wrong-target").display().to_string(),
+                ),
+                (
+                    "CARGO_BUILD_BUILD_DIR".into(),
+                    base.join("wrong-build").display().to_string(),
+                ),
+            ]),
+            base,
+        };
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmarks/fixtures/erythro-bench-ws");
+        for entry in WalkDir::new(&source)
+            .into_iter()
+            .filter_entry(|e| e.file_name() != "target")
+        {
+            let entry = entry?;
+            let dest = sandbox.root.join(entry.path().strip_prefix(&source)?);
+            if entry.file_type().is_dir() {
+                fs::create_dir(dest)?;
+            } else {
+                fs::copy(entry.path(), dest)?;
+            }
+        }
+        Ok(sandbox)
+    }
+
+    fn lane(&self, purpose: LanePurpose) -> ArtifactLane {
+        ArtifactLane {
+            worktree_id: worktree_id_for_path(&self.root),
+            toolchain_id: "test".into(),
+            purpose,
+        }
+    }
+
+    fn spec(&self, command: CheckCommand) -> CheckSpec {
+        CheckSpec {
+            command,
+            cwd: self.root.clone(),
+            manifest_path: self.root.join("Cargo.toml"),
+            packages: vec![],
+            workspace: true,
+            target_kinds: TargetKindScope::Default,
+            target_triple: None,
+            profile: None,
+            features: vec![],
+            all_features: false,
+            no_default_features: false,
+            toolchain_id: "test".into(),
+            compiler_flags: vec![],
+            extra_args: vec![],
+            environment_digest: env_digest(&self.env),
+            lockfile_mode: LockfileMode::default(),
+        }
+    }
+
+    fn check(&self) -> L2RunRequest {
+        L2RunRequest {
+            job_id: "check".into(),
+            lane: self.lane(LanePurpose::L2CheckClippy),
+            spec: self.spec(CheckCommand::Check),
+            env: self.env.clone(),
+            jobs: 2,
+            timeout_ms: Some(60_000),
+        }
+    }
+
+    fn tests(&self) -> L3RunRequest {
+        L3RunRequest {
+            job_id: "test".into(),
+            root: self.root.clone(),
+            lane: self.lane(LanePurpose::L3Test),
+            mode: TestRunMode::Workspace,
+            filter: None,
+            include_doctests: false,
+            spec: self.spec(CheckCommand::Test),
+            env: self.env.clone(),
+            jobs: 2,
+            timeout_ms: Some(60_000),
+        }
+    }
+
+    fn script(&mut self, name: &str, body: &str) -> Result<()> {
+        let bin = self.base.join("cargo/bin");
+        fs::create_dir_all(&bin)?;
+        let path = bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        self.env.insert(
+            "PATH".into(),
+            format!("{}:{}", bin.display(), self.env["PATH"]),
+        );
+        Ok(())
+    }
+}
+
+fn no_cancel() -> watch::Receiver<bool> {
+    watch::channel(false).1
+}
+
+#[tokio::test]
+async fn resolves_workspace_toolchain_and_graph() -> Result<()> {
+    let s = Sandbox::new()?;
+    let root = s
+        .cargo
+        .resolve_workspace_root(&s.root.join("crates/leaf-a/src/lib.rs"))
+        .await?;
+    assert_eq!(root, s.root.canonicalize()?);
+    let tc = s.cargo.resolve_toolchain(&root, &s.env).await?;
+    assert!(tc.cargo_path.is_file() && tc.rustc_path.is_file() && tc.sysroot.is_dir());
+    assert!(!tc.host.is_empty() && !tc.commit_hash.is_empty());
+    assert!(tc.clippy_path.is_some_and(|p| p.is_file()));
+    let members = s.cargo.load_metadata(&root, &s.env).await?;
+    assert_eq!(members.len(), 5);
+    let leaf = members.iter().find(|p| p.name == "leaf-a").unwrap();
+    assert_eq!(leaf.dependencies, ["build-gen", "core", "macros"]);
+    assert!(leaf.features.iter().any(|f| f == "clippy-trap"));
+    assert!(
+        leaf.targets
+            .iter()
+            .any(|t| t.name == "a_quote" && t.kinds == ["test"])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn barrier_tracks_data_touched_paths_and_relative_worktree_gitdir() -> Result<()> {
+    let s = Sandbox::new()?;
+    let root = &s.root;
+    fs::create_dir(s.base.join("gitdir"))?;
+    fs::write(root.join(".git"), "gitdir: ../gitdir\n")?;
+    fs::write(root.join("custom.txt"), "first")?;
+    let hints = [
+        root.join("custom.txt"),
+        "custom.txt".into(),
+        "../outside".into(),
+    ];
+    let first = s.cargo.scan_snapshot(root, &hints, 0, None).await?;
+    for ignored in ["target", ".erythro"] {
+        fs::create_dir(root.join(ignored))?;
+        fs::write(root.join(ignored).join("ignored.rs"), "irrelevant")?;
+    }
+    fs::write(s.base.join("outside"), "unrelated")?;
+    fs::write(s.base.join("gitdir/index.lock"), "")?;
+    let next = s
+        .cargo
+        .scan_snapshot(root, &hints, 1, Some(&first.content_digest))
+        .await?;
+    assert!(next.git_index_locked);
+    assert_eq!(next.revision_id, 1);
+    assert_eq!(next.file_count, first.file_count);
+    let mut current = next;
+    for name in [
+        "custom.txt",
+        "crates/leaf-a/tests/data/reading.txt",
+        "crates/build-gen/data/spec.txt",
+    ] {
+        fs::write(root.join(name), "changed")?;
+        let changed = s
+            .cargo
+            .scan_snapshot(
+                root,
+                &hints,
+                current.revision_id,
+                Some(&current.content_digest),
+            )
+            .await?;
+        assert_eq!(changed.revision_id, current.revision_id + 1);
+        current = changed;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn locked_check_and_clippy_do_not_substitute_for_one_another() -> Result<()> {
+    let s = Sandbox::new()?;
+    let mut req = s.check();
+    let dir = s.cargo.config.lanes_root.join(req.lane.dir_name());
+    let baseline = s.cargo.run_l2(req.clone(), no_cancel()).await?;
+    assert_eq!(baseline.status, DiagnosticStatus::Ok, "{:?}", baseline.log);
+    assert!(baseline.log.command.contains("--locked"));
+    assert!(dir.join(".erythro-lease").is_file() && dir.join("debug").is_dir());
+    assert!(!s.root.join("target").exists());
+    assert!(!s.base.join("wrong-target").exists() && !s.base.join("wrong-build").exists());
+
+    req.spec.packages.push("leaf-a".into());
+    req.spec.features.push("clippy-trap".into());
+    req.spec.command = CheckCommand::Clippy;
+    let clippy = s.cargo.run_l2(req.clone(), no_cancel()).await?;
+    assert_eq!(clippy.status, DiagnosticStatus::Ok, "{:?}", clippy.log);
+    req.spec.command = CheckCommand::Check;
+    let check = s.cargo.run_l2(req.clone(), no_cancel()).await?;
+    assert_eq!(check.status, DiagnosticStatus::Failed);
+    assert!(
+        check
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("clippy-trap"))
+    );
+
+    req.spec.features = vec!["dev-trap".into()];
+    req.spec.target_kinds = TargetKindScope::AllTargets;
+    let all = s.cargo.run_l2(req.clone(), no_cancel()).await?;
+    assert_eq!(all.status, DiagnosticStatus::Ok, "{:?}", all.log);
+    req.spec.target_kinds = TargetKindScope::Lib;
+    let lib = s.cargo.run_l2(req, no_cancel()).await?;
+    assert_eq!(lib.status, DiagnosticStatus::Failed);
+    assert!(
+        lib.diagnostics
+            .iter()
+            .any(|d| d.code.as_deref() == Some("E0425"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_l2_flags_override_client_paths_and_keep_bounded_tails() -> Result<()> {
+    let mut s = Sandbox::new()?;
+    s.script(
+        "cargo",
+        r#"
+        test "$CARGO_TARGET_DIR" = "$EXPECTED" || exit 20
+        test "$CARGO_BUILD_BUILD_DIR" = "$EXPECTED" || exit 21
+        test "$RUSTFLAGS" = "-C debuginfo=1" || exit 22
+        test -z "$CARGO_ENCODED_RUSTFLAGS" || exit 23
+        printf '%20000s\n' x
+        printf '%20000s\n' x >&2
+        printf '%s\n' "$@"
+        echo '{"reason":"build-finished","success":true}'
+    "#,
+    )?;
+    let mut req = s.check();
+    let dir = s.cargo.config.lanes_root.join(req.lane.dir_name());
+    req.env.insert("EXPECTED".into(), dir.display().to_string());
+    req.env
+        .insert("CARGO_ENCODED_RUSTFLAGS".into(), "old-flags".into());
+    req.spec.command = CheckCommand::Clippy;
+    req.spec.target_kinds = TargetKindScope::Bins;
+    req.spec.target_triple = Some("aarch64-unknown-linux-gnu".into());
+    req.spec.profile = Some("release".into());
+    req.spec.features = vec!["a".into(), "b".into()];
+    req.spec.no_default_features = true;
+    req.spec.lockfile_mode = LockfileMode::Frozen;
+    req.spec.compiler_flags = vec!["-C".into(), "debuginfo=1".into()];
+    req.spec.extra_args = vec!["-D".into(), "warnings".into()];
+    let result = s.cargo.run_l2(req, no_cancel()).await?;
+    assert_eq!(result.status, DiagnosticStatus::Ok, "{:?}", result.log);
+    assert_eq!(result.log.stdout_tail.len(), 16 * 1024);
+    assert_eq!(result.log.stderr_tail.len(), 16 * 1024);
+    let args: Vec<_> = result.log.stdout_tail.lines().skip(1).collect();
+    assert_eq!(
+        args,
+        [
+            "clippy",
+            "--message-format=json",
+            "--manifest-path",
+            s.root.join("Cargo.toml").to_str().unwrap(),
+            "--jobs",
+            "2",
+            "--frozen",
+            "--workspace",
+            "--bins",
+            "--target",
+            "aarch64-unknown-linux-gnu",
+            "--profile",
+            "release",
+            "--features",
+            "a,b",
+            "--no-default-features",
+            "--",
+            "-D",
+            "warnings",
+            r#"{"reason":"build-finished","success":true}"#
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn build_script_and_stale_lock_are_not_green() -> Result<()> {
+    let mut s = Sandbox::new()?;
+    s.env.insert("ERYTHRO_BUILD_MODE".into(), "fail".into());
+    let check = s.cargo.run_l2(s.check(), no_cancel()).await?;
+    assert_eq!(check.status, DiagnosticStatus::BuildError);
+    assert!(
+        check
+            .build_error
+            .unwrap()
+            .stderr_tail
+            .unwrap()
+            .contains("ERYTHRO_BUILD_MODE=fail")
+    );
+    let test = s.cargo.run_l3(s.tests(), no_cancel()).await?;
+    assert!(!test.complete && test.build_error.is_some() && test.tests.is_empty());
+    if std::env::split_paths(&s.env["PATH"]).any(|dir| dir.join("cargo-nextest").is_file()) {
+        assert_eq!(
+            test.backend, "cargo-nextest",
+            "a failed build must not be retried"
+        );
+        assert!(test.fallback_reason.is_none());
+    }
+
+    s.env.remove("ERYTHRO_BUILD_MODE");
+    let lock = s.root.join("Cargo.lock");
+    let before = fs::read(&lock)?;
+    let manifest = s.root.join("crates/core/Cargo.toml");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)?.replace("0.1.0", "0.1.1"),
+    )?;
+    let stale = s.cargo.run_l2(s.check(), no_cancel()).await?;
+    assert_eq!(
+        stale.status,
+        DiagnosticStatus::LockfileOutOfDate,
+        "{:?}",
+        stale.log
+    );
+    assert_eq!(before, fs::read(lock)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn filter_then_workspace_with_doctests() -> Result<()> {
+    let s = Sandbox::new()?;
+    let mut req = s.tests();
+    req.mode = TestRunMode::Filter;
+    req.filter = Some("quotes_trimmed".into());
+    let filtered = s.cargo.run_l3(req, no_cancel()).await?;
+    assert_eq!(filtered.summary.passed, 1, "{:?}", filtered.log);
+    assert_eq!(filtered.tests[0].name, "quotes_trimmed_reading");
+    assert!(!filtered.tests[0].binary_id.is_empty());
+    if std::env::split_paths(&s.env["PATH"]).any(|dir| dir.join("cargo-nextest").is_file()) {
+        assert_eq!(
+            filtered.backend, "cargo-nextest",
+            "{:?}",
+            filtered.fallback_reason
+        );
+    }
+
+    let mut req = s.tests();
+    req.include_doctests = true;
+    let result = s.cargo.run_l3(req, no_cancel()).await?;
+    assert!(result.complete, "{:?}", result.log);
+    assert_eq!(result.summary.passed, 16, "{:?}", result.log);
+    assert_eq!(
+        result
+            .tests
+            .iter()
+            .filter(|t| t.binary_id.starts_with("doctest:"))
+            .count(),
+        4
+    );
+    assert_eq!(result.log.command.matches("--doc").count(), 1);
+    assert!(result.log.stdout_tail.len() <= 16384 && result.log.stderr_tail.len() <= 16384);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_nextest_format_falls_back_without_double_doctests() -> Result<()> {
+    let mut s = Sandbox::new()?;
+    s.script(
+        "cargo-nextest",
+        "echo 'error: invalid value libtest-json for --message-format' >&2\nexit 2",
+    )?;
+    let mut req = s.tests();
+    req.mode = TestRunMode::Crate;
+    req.spec.packages = vec!["leaf-a".into()];
+    req.spec.features = vec!["extra".into()];
+    req.include_doctests = true;
+    let result = s.cargo.run_l3(req, no_cancel()).await?;
+    assert_eq!(result.backend, "cargo-test");
+    assert!(result.fallback_reason.unwrap().contains("libtest-json"));
+    assert_eq!(result.summary.passed, 7, "{:?}", result.log);
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_test_failure_is_not_a_build_error_or_a_reason_to_retry() -> Result<()> {
+    let s = Sandbox::new()?;
+    let source = s.root.join("crates/leaf-a/tests/a_quote.rs");
+    let text = fs::read_to_string(&source)?.replace("Some(20)", "Some(21)");
+    fs::write(
+        &source,
+        format!("{text}\n#[test]\n#[ignore]\nfn skipped() {{}}\n"),
+    )?;
+    let mut req = s.tests();
+    req.mode = TestRunMode::Crate;
+    req.spec.packages = vec!["leaf-a".into()];
+    let result = s.cargo.run_l3(req, no_cancel()).await?;
+    assert_eq!(result.summary.failed, 1, "{:?}", result.log);
+    assert_eq!(result.summary.skipped, 1);
+    assert!(result.build_error.is_none());
+    assert_ne!(result.log.exit_code, Some(0));
+    let case = result
+        .tests
+        .iter()
+        .find(|t| t.status == TestOutcome::Failed)
+        .unwrap();
+    assert_eq!(case.name, "quotes_trimmed_reading");
+    assert!(case.failure_tail.as_ref().unwrap().contains("Some(21)"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn lane_gc_counts_hardlinks_once_honors_active_and_then_ttl() -> Result<()> {
+    let mut s = Sandbox::new()?;
+    let root = &s.cargo.config.lanes_root;
+    let active = s.lane(LanePurpose::L2CheckClippy);
+    let mut oldest = active.clone();
+    oldest.toolchain_id = "older".into();
+    let newest = s.lane(LanePurpose::L3Test);
+    for (lane, age) in [(&active, 30), (&oldest, 20), (&newest, 10)] {
+        let dir = root.join(lane.dir_name());
+        fs::create_dir_all(&dir)?;
+        fs::File::create(dir.join(".erythro-lease"))?
+            .set_modified(SystemTime::now() - Duration::from_secs(age))?;
+        fs::File::create(dir.join("data"))?.set_len(1024 * 1024)?;
+        fs::hard_link(dir.join("data"), dir.join("copy"))?;
+        assert_eq!(s.cargo.lane_disk_mb(lane).await, 1);
+    }
+    fs::create_dir(root.join("unrelated"))?;
+    s.cargo.config.max_disk_mb = 2;
+    s.cargo.gc_lanes(std::slice::from_ref(&active)).await?;
+    assert!(root.join(active.dir_name()).exists() && root.join(newest.dir_name()).exists());
+    assert!(!root.join(oldest.dir_name()).exists());
+    s.cargo.config.lane_idle_ttl_secs = 0;
+    s.cargo.gc_lanes(&[]).await?;
+    assert!(!root.join(active.dir_name()).exists() && !root.join(newest.dir_name()).exists());
+    assert!(root.join("unrelated").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_kills_term_resistant_descendant_and_lease_protects_running_job() -> Result<()>
+{
+    let mut s = Sandbox::new()?;
+    s.script(
+        "cargo",
+        r#"
+        trap '' TERM
+        sh -c 'echo $$ > child.pid; exec sleep 30' &
+        wait
+    "#,
+    )?;
+    s.cargo.config.lane_idle_ttl_secs = 0;
+    let req = s.check();
+    let dir = s.cargo.config.lanes_root.join(req.lane.dir_name());
+    let (tx, rx) = watch::channel(false);
+    let stop = async {
+        let pid = loop {
+            if let Ok(text) = fs::read_to_string(s.root.join("child.pid"))
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            sleep(Duration::from_millis(5)).await;
+        };
+        s.cargo.gc_lanes(&[]).await.unwrap();
+        assert!(dir.is_dir());
+        tx.send(true).unwrap();
+        pid
+    };
+    let (result, pid) = timeout(Duration::from_secs(5), async {
+        tokio::join!(s.cargo.run_l2(req, rx), stop)
+    })
+    .await?;
+    assert!(matches!(result, Err(BackendError::Cancelled)));
+    timeout(Duration::from_secs(2), async {
+        while let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if stat.contains(") Z ") {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    s.cargo.gc_lanes(&[]).await?;
+    assert!(!dir.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn l3_deadline_is_enforced_even_without_cancel_sender() -> Result<()> {
+    let mut s = Sandbox::new()?;
+    s.script("cargo", "exec sleep 30")?;
+    let mut req = s.tests();
+    req.timeout_ms = Some(50);
+    let result = timeout(Duration::from_secs(3), s.cargo.run_l3(req, no_cancel())).await?;
+    assert!(matches!(result, Err(BackendError::TimedOut(50))));
+    Ok(())
+}

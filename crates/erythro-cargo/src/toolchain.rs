@@ -1,0 +1,229 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use erythro_protocol::{BackendError, CAPTURED_ENV_KEYS, CrateInfo, TargetInfo, ToolchainIdentity};
+use serde::Deserialize;
+use tokio::process::Command;
+
+type Env = BTreeMap<String, String>;
+
+pub(crate) fn command(program: &str, root: &Path, env: &Env) -> Command {
+    let mut cmd = Command::new(program);
+    // A client snapshot must not accidentally inherit a previous client's
+    // RUSTFLAGS, RUSTUP_TOOLCHAIN, build-script switches, etc. from the daemon.
+    if env.contains_key("PATH") {
+        for key in CAPTURED_ENV_KEYS {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.current_dir(root)
+        .envs(env)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    cmd
+}
+
+pub(crate) async fn resolve_workspace_root(path: &Path) -> Result<PathBuf, BackendError> {
+    let missing = || BackendError::WorkspaceNotFound(path.display().to_string());
+    let canonical = tokio::fs::canonicalize(path).await.map_err(|_| missing())?;
+    let cwd = if canonical.is_dir() {
+        &canonical
+    } else {
+        canonical.parent().ok_or_else(missing)?
+    };
+    let output = Command::new("cargo")
+        .current_dir(cwd)
+        .args(["locate-project", "--workspace", "--message-format", "plain"])
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if output.status.success() {
+        let manifest =
+            String::from_utf8(output.stdout).map_err(|e| BackendError::Execution(e.to_string()))?;
+        let dir = Path::new(manifest.trim_end())
+            .parent()
+            .ok_or_else(missing)?;
+        return Ok(tokio::fs::canonicalize(dir).await?);
+    }
+
+    // A broken manifest should still be checkable, to surface Cargo's actual error.
+    let mut nearest = None;
+    for dir in cwd.ancestors() {
+        if let Ok(manifest) = tokio::fs::read_to_string(dir.join("Cargo.toml")).await {
+            nearest.get_or_insert(dir);
+            if manifest
+                .lines()
+                .any(|line| line.trim_start().starts_with("[workspace]"))
+            {
+                return Ok(dir.to_owned());
+            }
+        }
+    }
+    nearest.map(Path::to_owned).ok_or_else(missing)
+}
+
+fn executable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+}
+
+pub(crate) fn find_program(name: &str, root: &Path, env: &Env) -> Option<PathBuf> {
+    let path = env
+        .get("PATH")
+        .map(OsString::from)
+        .or_else(|| std::env::var_os("PATH"))?;
+    std::env::split_paths(&path)
+        .map(|dir| root.join(dir).join(name))
+        .find(|path| executable(path))
+}
+
+fn resolved_tool(name: &str, root: &Path, env: &Env, sysroot: &Path) -> Option<PathBuf> {
+    let path = find_program(name, root, env)?;
+    // Canonicalizing a rustup proxy alone returns the rustup executable, which
+    // loses argv[0] dispatch. Recognize both symlink and hardlink installations.
+    let is_proxy = path.canonicalize().is_ok_and(|p| p.ends_with("rustup"))
+        || fs::metadata(path.with_file_name("rustup")).is_ok_and(|proxy| {
+            fs::metadata(&path)
+                .is_ok_and(|file| (file.dev(), file.ino()) == (proxy.dev(), proxy.ino()))
+        });
+    if is_proxy {
+        let component = sysroot.join("bin").join(name);
+        return executable(&component).then_some(component);
+    }
+    Some(path)
+}
+
+async fn rustc(root: &Path, env: &Env, args: &[&str]) -> Result<String, BackendError> {
+    let output = command("rustc", root, env)
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| BackendError::Toolchain(format!("rustc: {e}")))?;
+    if !output.status.success() {
+        return Err(BackendError::Toolchain(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|e| BackendError::Toolchain(e.to_string()))
+}
+
+pub(crate) async fn resolve_toolchain(
+    root: &Path,
+    env: &Env,
+) -> Result<ToolchainIdentity, BackendError> {
+    let version = rustc(root, env, &["-vV"]).await?;
+    let sysroot = PathBuf::from(rustc(root, env, &["--print", "sysroot"]).await?.trim_end());
+    if sysroot.as_os_str().is_empty() {
+        return Err(BackendError::Toolchain(
+            "rustc returned an empty sysroot".into(),
+        ));
+    }
+    let field = |key: &str| {
+        version
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| BackendError::Toolchain(format!("missing {key} in rustc -vV")))
+    };
+    let tool = |name| resolved_tool(name, root, env, &sysroot);
+    let required =
+        |name| tool(name).ok_or_else(|| BackendError::Toolchain(format!("cannot locate {name}")));
+    Ok(ToolchainIdentity {
+        rustc_path: required("rustc")?,
+        cargo_path: required("cargo")?,
+        clippy_path: tool("cargo-clippy"),
+        rust_analyzer_path: tool("rust-analyzer"),
+        nextest_path: find_program("cargo-nextest", root, env),
+        rustc_version: version.lines().next().unwrap_or_default().to_owned(),
+        commit_hash: field("commit-hash:")?,
+        host: field("host:")?,
+        sysroot,
+    })
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
+    workspace_members: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    id: String,
+    name: String,
+    version: String,
+    manifest_path: String,
+    targets: Vec<Target>,
+    features: BTreeMap<String, serde::de::IgnoredAny>,
+    dependencies: Vec<Dependency>,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    name: String,
+    kind: Vec<String>,
+    src_path: String,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    path: Option<PathBuf>,
+}
+
+pub(crate) async fn load_metadata(root: &Path, env: &Env) -> Result<Vec<CrateInfo>, BackendError> {
+    let output = command("cargo", root, env)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .output()
+        .await?;
+    if !output.status.success() {
+        return Err(BackendError::Execution(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    let mut metadata: Metadata = serde_json::from_slice(&output.stdout)
+        .map_err(|e| BackendError::Execution(format!("invalid cargo metadata: {e}")))?;
+    metadata
+        .packages
+        .retain(|p| metadata.workspace_members.contains(&p.id));
+    // Resolve by path, not by alias: a dev dependency may repeat a renamed edge,
+    // and a registry dependency can have the same name as a workspace member.
+    let members: BTreeMap<_, _> = metadata
+        .packages
+        .iter()
+        .map(|p| (PathBuf::from(&p.manifest_path), p.name.clone()))
+        .collect();
+    let mut crates: Vec<_> = metadata
+        .packages
+        .into_iter()
+        .map(|p| {
+            let dependencies: BTreeSet<_> = p
+                .dependencies
+                .into_iter()
+                .filter_map(|d| members.get(&d.path?.join("Cargo.toml")).cloned())
+                .collect();
+            CrateInfo {
+                name: p.name,
+                version: p.version,
+                manifest_path: p.manifest_path,
+                features: p.features.into_keys().collect(),
+                targets: p
+                    .targets
+                    .into_iter()
+                    .map(|t| TargetInfo {
+                        name: t.name,
+                        kinds: t.kind,
+                        src_path: t.src_path,
+                    })
+                    .collect(),
+                dependencies: dependencies.into_iter().collect(),
+            }
+        })
+        .collect();
+    crates.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(crates)
+}
