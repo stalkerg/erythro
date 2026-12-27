@@ -3,6 +3,7 @@
 mod cache;
 mod capabilities;
 mod index;
+mod macros;
 mod metadata;
 mod parser;
 mod query;
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use erythro_protocol::{
     BackendError, CAPTURED_ENV_KEYS, DocOrigin, DocsBackend, DocsCapabilitiesResponse,
-    DocsCratesResponse, DocsItemResponse, DocsSearchResponse, ToolchainIdentity,
+    DocsCratesResponse, DocsItemResponse, DocsItemsResponse, DocsSearchResponse, ToolchainIdentity,
 };
 use tokio::process::Command;
 use tokio::task::{JoinError, JoinSet, spawn_blocking};
@@ -104,7 +105,7 @@ impl DocsBackend for RealDocsBackend {
         include_rust: bool,
     ) -> Result<DocsCapabilitiesResponse, BackendError> {
         let mut result =
-            capabilities::discover(env, toolchain, trusted, include_self, include_rust).await;
+            capabilities::discover(root, env, toolchain, trusted, include_self, include_rust).await;
         if let Some(rust) = &mut result.rust {
             // Never discover a workspace, toolchain override or Cargo config from
             // an untrusted checkout, even if the caller supplied its absolute path.
@@ -168,16 +169,64 @@ impl DocsBackend for RealDocsBackend {
         max_children: usize,
         include_full_docs: bool,
     ) -> Result<DocsItemResponse, BackendError> {
-        let path = path.trim().trim_matches(':').to_owned();
-        let graph = if STD.contains(&path.split("::").next().unwrap_or_default()) {
+        let path = path.to_owned();
+        let graph = if query::is_std(&path) {
             Arc::new(Graph::stdlib(toolchain))
         } else {
             self.graph(root, env, toolchain).await?
         };
         let cache = self.cache.clone();
-        spawn_blocking(move || query::item(&cache, &graph, &path, max_children, include_full_docs))
-            .await
-            .map_err(worker_error)?
+        spawn_blocking(move || {
+            query::item(
+                &mut query::Lookup::new(&cache),
+                &graph,
+                &path,
+                max_children,
+                include_full_docs,
+            )
+        })
+        .await
+        .map_err(worker_error)?
+    }
+
+    async fn get_items(
+        &self,
+        root: &Path,
+        env: &Env,
+        toolchain: &ToolchainIdentity,
+        paths: &[String],
+        max_children: usize,
+        include_full_docs: bool,
+    ) -> Result<DocsItemsResponse, BackendError> {
+        if paths.len() > 32 {
+            return Err(BackendError::Execution(
+                "batch docs limit is 32 paths".into(),
+            ));
+        }
+        let workspace = if paths.iter().any(|path| !query::is_std(path)) {
+            self.graph(root, env, toolchain).await?
+        } else {
+            Arc::default()
+        };
+        let stdlib = if paths.iter().any(|path| query::is_std(path)) {
+            Graph::stdlib(toolchain)
+        } else {
+            Graph::default()
+        };
+        let paths = paths.to_vec();
+        let cache = self.cache.clone();
+        spawn_blocking(move || {
+            query::items(
+                &cache,
+                &workspace,
+                &stdlib,
+                paths,
+                max_children,
+                include_full_docs,
+            )
+        })
+        .await
+        .map_err(worker_error)?
     }
 
     async fn search(

@@ -61,6 +61,7 @@ struct Mock {
     enrichments: AtomicUsize,
     enrichment: Mutex<Enrichment>,
     sync: Mutex<Vec<Vec<PathBuf>>>,
+    rename_edits: Mutex<Vec<TextEditItem>>,
 }
 
 impl Default for Mock {
@@ -91,6 +92,7 @@ impl Default for Mock {
             enrichments: AtomicUsize::default(),
             enrichment: Mutex::new(Enrichment::Immediate),
             sync: Mutex::default(),
+            rename_edits: Mutex::default(),
         }
     }
 }
@@ -566,6 +568,37 @@ impl SemanticBackend for Mock {
         })
     }
 
+    async fn rename(
+        &self,
+        id: &str,
+        root: &Path,
+        file: &Path,
+        line: u32,
+        col: u32,
+        new_name: &str,
+    ) -> Backend<ContextRenameResponse> {
+        assert_eq!(id, worktree_id_for_path(root));
+        assert_eq!((file, line, col), (Path::new("src/lib.rs"), 1, 4));
+        assert_eq!(self.state(id).await, SemanticState::Ready);
+        assert!(
+            self.sync
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .contains(&file.to_owned())
+        );
+        let edits = self.rename_edits.lock().unwrap().clone();
+        Ok(ContextRenameResponse {
+            revision_id: 999,
+            old_name: Some("old".into()),
+            new_name: new_name.into(),
+            applied: false,
+            files_changed: edits.iter().map(|e| &e.file).collect::<HashSet<_>>().len(),
+            edits,
+        })
+    }
+
     async fn stop_worktree(&self, _: &str) -> Backend<()> {
         self.lsp_stop.fetch_add(1, SeqCst);
         *self.lsp_state.lock().unwrap() = SemanticState::Stopped;
@@ -680,6 +713,37 @@ impl DocsBackend for FakeDocs {
             item: None,
             suggestions: vec![],
             note: None,
+        })
+    }
+
+    async fn get_items(
+        &self,
+        root: &Path,
+        env: &Env,
+        toolchain: &ToolchainIdentity,
+        paths: &[String],
+        max_children: usize,
+        include_full_docs: bool,
+    ) -> Backend<DocsItemsResponse> {
+        self.record(
+            "docs.items",
+            Some(root),
+            env,
+            Some(toolchain),
+            json!({"paths":paths, "max_children":max_children, "include_full_docs":include_full_docs}),
+        );
+        Ok(DocsItemsResponse {
+            revision_id: 999,
+            items: paths
+                .iter()
+                .map(|path| DocsItemsEntry {
+                    path: path.clone(),
+                    found: false,
+                    item: None,
+                    suggestions: vec![],
+                    note: Some("mock miss".into()),
+                })
+                .collect(),
         })
     }
 
@@ -1026,6 +1090,10 @@ async fn docs_queries_require_trust_and_forward_arguments_at_the_synced_revision
             json!({"path": "pkg::Thing", "max_children": 3, "include_full_docs": true}),
         ),
         (
+            "docs.items",
+            json!({"paths": ["pkg::Thing", "pkg::Other"], "max_children": 4, "include_full_docs": true}),
+        ),
+        (
             "docs.search",
             json!({
                 "query": "sender", "crate_name": "std", "include_deps": false,
@@ -1068,6 +1136,19 @@ async fn docs_queries_require_trust_and_forward_arguments_at_the_synced_revision
         fixture.docs.take_call()["args"],
         json!({"path": "pkg", "max_children": 60, "include_full_docs": false})
     );
+    let batch = c.call("docs.items", json!({"paths":["foo","bar"]})).await;
+    assert_eq!(batch["revision_id"], 4);
+    assert_eq!(
+        batch["items"],
+        json!([
+            {"path":"foo", "found":false, "note":"mock miss"},
+            {"path":"bar", "found":false, "note":"mock miss"}
+        ])
+    );
+    assert_eq!(
+        fixture.docs.take_call()["args"],
+        json!({"paths":["foo","bar"], "max_children":60, "include_full_docs":false})
+    );
     c.call("docs.search", json!({"query": "send"})).await;
     assert_eq!(
         fixture.docs.take_call()["args"],
@@ -1076,8 +1157,8 @@ async fn docs_queries_require_trust_and_forward_arguments_at_the_synced_revision
             "include_std": false, "limit": 20,
         })
     );
-    assert_eq!(fixture.mock.tools.load(SeqCst), 6);
-    assert_eq!(fixture.mock.scans.lock().unwrap().len(), 6);
+    assert_eq!(fixture.mock.tools.load(SeqCst), 8);
+    assert_eq!(fixture.mock.scans.lock().unwrap().len(), 8);
     assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
     fixture.stop().await;
 }
@@ -1679,6 +1760,44 @@ async fn edits_supersede_both_running_and_queued_verification() {
 }
 
 #[tokio::test]
+async fn tests_forward_runner_options_and_include_extra_args_in_spec_identity() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    let defaults = c.call("tests.run", json!({})).await;
+    let configured = c
+        .call(
+            "tests.run",
+            json!({
+                "test_threads": 2, "no_hooks": true, "extra_args": ["--skip", "with spaces"]
+            }),
+        )
+        .await;
+    assert!(
+        c.rpc("tests.run", json!({"test_threads":0}))
+            .await
+            .error
+            .is_some()
+    );
+    {
+        let requests = fixture.mock.tests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].test_threads, None);
+        assert!(!requests[0].no_hooks && requests[0].spec.extra_args.is_empty());
+        let run = &requests[1];
+        assert_eq!(run.test_threads, Some(2));
+        assert!(run.no_hooks);
+        assert_eq!(run.spec.extra_args, ["--skip", "with spaces"]);
+        assert_eq!(configured["check_spec_id"], run.spec.id());
+        assert_ne!(defaults["check_spec_id"], configured["check_spec_id"]);
+        let mut spec = run.spec.clone();
+        spec.extra_args.clear();
+        assert_eq!(defaults["check_spec_id"], spec.id());
+    }
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn affected_tests_select_from_watcher_and_caller_edits_until_full_fallback() {
     let mut fixture = Fixture::launch(25).await;
     let c = &fixture.client;
@@ -1794,6 +1913,11 @@ async fn package_filtered_failed_and_incomplete_runs_do_not_retire_edits() {
         ["explicit"]
     );
     c.call("tests.run", json!({"filter":"smoke"})).await;
+    c.call(
+        "tests.run",
+        json!({"mode":"workspace","extra_args":["--skip","slow"]}),
+    )
+    .await;
     fixture.mock.test_summary.lock().unwrap().failed = 1;
     c.call("tests.run", json!({"mode":"workspace"})).await;
     fixture.mock.test_summary.lock().unwrap().failed = 0;
@@ -1893,6 +2017,196 @@ async fn slow_enrichment_times_out_without_losing_the_authoritative_error() {
     assert_eq!(result["authoritative"], true);
     assert_eq!(result["diagnostics"][0]["message"], "borrow");
     assert!(result["diagnostics"][0]["semantic_context"].is_null());
+    fixture.stop().await;
+}
+
+fn rename_params() -> Value {
+    json!({"file":"src/lib.rs", "line":1, "col":4, "new_name":"renamed", "apply":true})
+}
+
+fn rename_edit(file: &str, start: (u32, u32), end: (u32, u32)) -> TextEditItem {
+    TextEditItem {
+        file: file.into(),
+        line_start: start.0,
+        col_start: start.1,
+        line_end: end.0,
+        col_end: end.1,
+        new_text: "renamed".into(),
+    }
+}
+
+#[tokio::test]
+async fn rename_previews_then_atomically_replaces_and_tracks_all_edited_files() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let lib = c.root.join("src/lib.rs");
+    let other = c.root.join("src/other.rs");
+    let original = "fn old() {\r\n/*🦀é*/ old(); old();\r\n}\r\n";
+    c.edit(original);
+    fs::set_permissions(&lib, fs::Permissions::from_mode(0o754)).unwrap();
+    // An in-place write would also mutate this hard link outside the worktree.
+    let backup = fixture.dir.join("original.rs");
+    fs::hard_link(&lib, &backup).unwrap();
+    fs::write(&other, "use crate::\nold;").unwrap();
+    let edits = vec![
+        rename_edit("src/lib.rs", (2, 8), (2, 11)),
+        rename_edit(other.to_str().unwrap(), (1, 12), (2, 4)),
+        rename_edit("src/lib.rs", (1, 4), (1, 7)),
+        rename_edit("src/lib.rs", (2, 15), (2, 18)),
+    ];
+    *fixture.mock.rename_edits.lock().unwrap() = edits.clone();
+    let mut preview = rename_params();
+    preview.as_object_mut().unwrap().remove("apply");
+    for params in [preview.clone(), rename_params()] {
+        let err = c.rpc("context.rename", params).await.error.unwrap();
+        assert_eq!(err.code, -32002);
+    }
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
+    assert!(fixture.mock.scans.lock().unwrap().is_empty());
+
+    c.trust().await;
+    let mut expected = json!({
+        "revision_id":1, "old_name":"old", "new_name":"renamed",
+        "applied":false, "files_changed":2, "edits":edits
+    });
+    assert_eq!(c.call("context.rename", preview).await, expected);
+    assert_eq!(fs::read_to_string(&lib).unwrap(), original);
+    assert_eq!(fs::read_to_string(&other).unwrap(), "use crate::\nold;");
+    assert!(fixture.docs.invalidations.lock().unwrap().is_empty());
+    c.call("tests.run", json!({"mode":"affected"})).await;
+    assert!(fixture.mock.selections.lock().unwrap()[0].paths.is_empty());
+
+    expected["applied"] = json!(true);
+    expected["revision_id"] = json!(2);
+    assert_eq!(c.call("context.rename", rename_params()).await, expected);
+    assert_eq!(
+        fs::read_to_string(&lib).unwrap(),
+        original.replace("old", "renamed")
+    );
+    assert_eq!(fs::read_to_string(&other).unwrap(), "use crate::renamed;");
+    assert_eq!(fs::read_to_string(backup).unwrap(), original);
+    assert_eq!(
+        fs::metadata(&lib).unwrap().permissions().mode() & 0o777,
+        0o754
+    );
+    assert_eq!(fs::read_dir(c.root.join("src")).unwrap().count(), 2);
+    assert!(
+        fixture
+            .docs
+            .invalidations
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(root, paths)| { root == &c.root && paths == &[lib.clone(), other.clone()] })
+    );
+    let outline = c
+        .call("context.outline", json!({"path":"src/lib.rs"}))
+        .await;
+    assert_eq!(outline["revision_id"], 2);
+    assert!(
+        fixture
+            .mock
+            .sync
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains(&other)
+    );
+    c.call("tests.run", json!({"mode":"affected"})).await;
+    assert_eq!(
+        fixture.mock.selections.lock().unwrap()[1].paths,
+        ["src/lib.rs", "src/other.rs"].map(PathBuf::from)
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn rename_rejects_escapes_and_invalid_or_overlapping_ranges_before_writing() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let outside = fixture.dir.join("outside.rs");
+    fs::write(&outside, "old").unwrap();
+    symlink(&outside, c.root.join("src/link.rs")).unwrap();
+    symlink(&fixture.dir, c.root.join("src/escape")).unwrap();
+    let other = c.root.join("src/z.rs");
+    fs::write(&other, "old\r\n").unwrap();
+    symlink(&other, c.root.join("src/alias.rs")).unwrap();
+    c.edit("fn old() {}");
+    c.trust().await;
+    for (invalid, expected) in [
+        (rename_edit("../outside.rs", (1, 1), (1, 4)), "traversal"),
+        (
+            rename_edit(outside.to_str().unwrap(), (1, 1), (1, 4)),
+            "outside workspace",
+        ),
+        (
+            rename_edit("src/link.rs", (1, 1), (1, 4)),
+            "outside workspace",
+        ),
+        (
+            rename_edit("src/escape/outside.rs", (1, 1), (1, 4)),
+            "outside workspace",
+        ),
+        (rename_edit("src/alias.rs", (1, 2), (1, 4)), "overlapping"),
+        (rename_edit("src/z.rs", (1, 4), (1, 2)), "reversed"),
+        (
+            rename_edit("src/z.rs", (0, 1), (1, 2)),
+            "invalid rename position",
+        ),
+        (
+            rename_edit("src/z.rs", (1, 0), (1, 2)),
+            "invalid rename position",
+        ),
+        (
+            rename_edit("src/z.rs", (1, 4), (1, 5)),
+            "invalid rename position",
+        ),
+        (
+            rename_edit("src/z.rs", (2, 1), (3, 1)),
+            "invalid rename position",
+        ),
+    ] {
+        *fixture.mock.rename_edits.lock().unwrap() = vec![
+            rename_edit("src/lib.rs", (1, 4), (1, 7)),
+            rename_edit("src/z.rs", (1, 1), (1, 4)),
+            invalid,
+        ];
+        let err = c
+            .rpc("context.rename", rename_params())
+            .await
+            .error
+            .unwrap();
+        assert!(err.message.contains(expected), "{err:?}");
+        assert_eq!(
+            fs::read_to_string(c.root.join("src/lib.rs")).unwrap(),
+            "fn old() {}"
+        );
+        assert_eq!(fs::read_to_string(&other).unwrap(), "old\r\n");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "old");
+    }
+    assert!(fixture.docs.invalidations.lock().unwrap().is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn rename_does_not_overwrite_a_newer_revision() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.edit("fn old() {}");
+    c.trust().await;
+    *fixture.mock.rename_edits.lock().unwrap() = vec![rename_edit("src/lib.rs", (1, 4), (1, 7))];
+    fixture.mock.lsp_hold.send_replace(true);
+    let pending = c.start("context.rename", rename_params());
+    eventually(|| fixture.mock.lsp_starts.load(SeqCst) == 1).await;
+    c.edit("fn new() {}");
+    fixture.mock.lsp_hold.send_replace(false);
+    let err = pending.await.unwrap().error.unwrap();
+    assert!(err.message.contains("workspace changed"), "{err:?}");
+    assert_eq!(
+        fs::read_to_string(c.root.join("src/lib.rs")).unwrap(),
+        "fn new() {}"
+    );
     fixture.stop().await;
 }
 

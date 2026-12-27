@@ -1,4 +1,4 @@
-//! Discovery outside the checkout. Only the caller may opt into trusted metadata.
+//! Host discovery and optional trusted workspace capabilities.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -11,10 +11,10 @@ use erythro_protocol::{
 use crate::metadata::{INSTALL, std_src};
 use crate::{Env, command};
 
-fn entries() -> Vec<CapabilityEntry> {
+fn entries(test_config: bool) -> Vec<CapabilityEntry> {
     [
         ("navigate", "context", "context", Some("rust_context"),
-         "Outline files, search APIs, look up symbols, references, implementations and macro expansions (1-based line/column)."),
+         r#"Outline files, search APIs, look up symbols, references, implementations and macro expansions (1-based line/column). Preview a rename with erythro context rename FILE LINE COL NEW_NAME or rust_context { kind: "rename", new_name: "..." }; apply explicitly with --apply or apply: true."#),
         ("check", "diagnostics", "check", Some("rust_check"),
          "Compile or lint (--clippy); pass changed paths and compare revisions for a diagnostic diff."),
         ("test", "tests", "test", Some("rust_test"),
@@ -22,7 +22,7 @@ fn entries() -> Vec<CapabilityEntry> {
         ("verify", "verification", "verify", Some("rust_verify"),
          "Discover harnesses; run scoped Miri, sanitizer, mutation, proptest, Loom or Kani checks."),
         ("docs", "context", "docs", Some("rust_docs"),
-         "Discover capabilities, list --crates, inspect Rust paths or --search local and locked docs (--crate NAME, --std)."),
+         r#"Discover capabilities, list --crates, inspect Rust paths or --search local and locked docs (--crate NAME, --std). Batch up to 32 paths with erythro docs PATH1 PATH2 or rust_docs { action: "items", paths: [...] }."#),
         ("effects", "context", "effects", Some("rust_context"),
          "Inspect a symbol's best-effort effects, direct unsafe sites, sources and incompleteness flags."),
         ("logs", "jobs", "logs", Some("rust_logs"),
@@ -35,7 +35,12 @@ fn entries() -> Vec<CapabilityEntry> {
          "Inspect host tools, installation hints and daemon reachability without workspace trust."),
     ].into_iter().map(|(name, category, cli, mcp, summary)| CapabilityEntry {
         name: name.into(), category: category.into(), cli: format!("erythro {cli}"),
-        mcp_tool: mcp.map(str::to_owned), summary: summary.into(),
+        mcp_tool: mcp.map(str::to_owned),
+        summary: if name == "test" && test_config {
+            format!("{summary} Workspace .erythro.toml can configure test setup and teardown hooks; skip hooks with --no-hooks or no_hooks: true.")
+        } else {
+            summary.into()
+        },
     }).collect()
 }
 
@@ -191,6 +196,7 @@ pub fn describe(rust: &mut RustCapabilities) {
 }
 
 pub async fn discover(
+    root: Option<&Path>,
     env: &Env,
     tc: Option<&ToolchainIdentity>,
     trusted: bool,
@@ -223,11 +229,22 @@ pub async fn discover(
     let rust_src_available = sysroot
         .as_ref()
         .is_some_and(|s| std_src(s, "std").is_file());
+    let test_config = trusted
+        && include_self
+        && root.is_some_and(|root| {
+            root.join(".erythro.toml")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        });
     DocsCapabilitiesResponse {
         erythro_version: env!("CARGO_PKG_VERSION").into(),
         revision_id: 0,
         trusted,
-        capabilities: include_self.then(entries).unwrap_or_default(),
+        capabilities: if include_self {
+            entries(test_config)
+        } else {
+            Vec::new()
+        },
         verdict_rules: include_self.then(rules).unwrap_or_default(),
         host_tools: if include_self {
             tools(env, sysroot.as_deref(), host.as_deref())

@@ -285,6 +285,12 @@ pub struct TestsRunParams {
     pub linker: Option<LinkerKind>,
     #[serde(default)]
     pub codegen: Option<CodegenKind>,
+    #[serde(default)]
+    pub test_threads: Option<usize>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub no_hooks: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -396,6 +402,30 @@ pub struct ContextExpandMacroResponse {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expanded: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextRenameParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    pub file: PathBuf,
+    pub line: u32,
+    pub col: u32,
+    pub new_name: String,
+    #[serde(default)]
+    pub apply: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextRenameResponse {
+    pub revision_id: RevisionId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_name: Option<String>,
+    pub new_name: String,
+    pub applied: bool,
+    pub files_changed: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<TextEditItem>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -582,6 +612,36 @@ pub struct DocsItemResponse {
     pub suggestions: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DocsItemsParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub max_children: Option<usize>,
+    #[serde(default)]
+    pub include_full_docs: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocsItemsEntry {
+    pub path: String,
+    pub found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<DocItemDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocsItemsResponse {
+    pub revision_id: RevisionId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<DocsItemsEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

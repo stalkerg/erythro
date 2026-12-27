@@ -253,3 +253,439 @@ fn language_highlights_require_both_version_and_edition() {
         assert!(features.contains("OnceLock"));
     }
 }
+
+fn workspace(name: &str, lib: &str) -> (Temp, RealDocsBackend) {
+    let temp = Temp::new();
+    let root = &temp.0;
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), lib).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n[workspace]\n"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.lock"),
+        format!("version = 4\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+    )
+    .unwrap();
+    let backend = RealDocsBackend::new(DocsBackendConfig {
+        cache_dir: root.join("cache"),
+    });
+    (temp, backend)
+}
+
+#[tokio::test]
+async fn oauth2_recursive_secret_type_is_public_at_its_invocation() {
+    let (temp, backend) = workspace("oauth2", "mod types; pub use crate::types::AccessToken;");
+    let source = include_str!("../tests/fixtures/oauth2_types.rs");
+    fs::write(temp.0.join("src/types.rs"), source).unwrap();
+    let line = source
+        .lines()
+        .position(|l| l.starts_with("new_secret_type!"))
+        .unwrap()
+        + 1;
+    let origin = format!("src/types.rs:{line}");
+    let tc = toolchain();
+    let env = Env::new();
+    let get = |path| backend.get_item(&temp.0, &env, &tc, path, 60, true);
+    let token = get("oauth2::AccessToken").await.unwrap();
+    assert!(token.found, "{token:?}");
+    let token = token.item.unwrap();
+    assert_eq!(token.kind, Kind::Struct);
+    assert_eq!(
+        token.docs.as_deref(),
+        Some("Access token returned by the token endpoint and used to access protected resources.")
+    );
+    assert_eq!(token.source.as_ref(), Some(&origin));
+    assert!(token.trait_impls.iter().any(|t| t == "Debug"));
+    assert_eq!(token.methods.len(), 3);
+    for (name, expected) in [
+        (
+            "new",
+            "Create a new `AccessToken` to wrap the given `String`.",
+        ),
+        (
+            "secret",
+            "Get the secret contained within this `AccessToken`.",
+        ),
+        (
+            "into_secret",
+            "Get the secret contained within this `AccessToken`.",
+        ),
+    ] {
+        let method = token.methods.iter().find(|m| m.name == name).unwrap();
+        assert_eq!(method.summary.as_deref(), Some(expected));
+        assert_eq!(method.source.as_ref(), Some(&origin));
+    }
+    let method = get("oauth2::AccessToken::secret").await.unwrap();
+    assert!(method.found, "{method:?}");
+    let method = method.item.unwrap();
+    assert_eq!(method.kind, Kind::Method);
+    assert_eq!(method.source.as_ref(), Some(&origin));
+    assert_eq!(
+        method.signature.as_deref(),
+        Some("pub fn secret(&self) -> &String")
+    );
+    assert_eq!(
+        method.docs.as_deref(),
+        Some(
+            "Get the secret contained within this `AccessToken`.\n\n# Security Warning\n\nLeaking this value may compromise the security of the OAuth2 flow."
+        )
+    );
+}
+
+#[tokio::test]
+async fn unresolved_local_reexports_explain_misses_without_suggesting_them() {
+    let (temp, backend) = workspace(
+        "doc-test",
+        r#"
+mod generated { external_proc_macro!(); }
+pub use crate::generated::Token;
+pub use self::generated::TokenBuilder;
+pub use generated::TokenRecord;
+pub struct Tokenizer;
+pub mod nested {
+    pub use super::generated::Token as OtherToken;
+}
+"#,
+    );
+    let tc = toolchain();
+    let env = Env::new();
+    let get = |path| backend.get_item(&temp.0, &env, &tc, path, 60, false);
+    for (path, target) in [
+        (" ::doc-test::Token:: ", "crate::generated::Token"),
+        ("doc_test::TokenBuilder", "self::generated::TokenBuilder"),
+        (
+            "doc_test::nested::OtherToken::new",
+            "super::generated::Token",
+        ),
+    ] {
+        let miss = get(path).await.unwrap();
+        assert!(!miss.found);
+        let note = miss.note.unwrap();
+        assert!(note.contains(target) && note.contains("rust_context search_api"));
+        for suggestion in miss.suggestions {
+            assert_eq!(suggestion, "doc_test::Tokenizer");
+        }
+    }
+    let miss = get("doc_test::Token").await.unwrap();
+    assert_eq!(miss.suggestions, ["doc_test::Tokenizer"]);
+    let root = get("doc_test").await.unwrap().item.unwrap();
+    assert_eq!(root.children.len(), 2);
+    assert!(
+        root.children
+            .iter()
+            .all(|c| c.name == "Tokenizer" || c.name == "nested")
+    );
+}
+
+#[tokio::test]
+async fn batch_preserves_order_duplicates_and_origins_and_enforces_limit_before_metadata() {
+    let temp = Temp::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let backend = RealDocsBackend::new(DocsBackendConfig {
+        cache_dir: temp.0.join("cache"),
+    });
+    let mut tc = toolchain();
+    tc.sysroot = temp.0.clone();
+    let src = std_src(&tc.sysroot, "std");
+    fs::create_dir_all(src.parent().unwrap()).unwrap();
+    fs::write(src, "pub struct Marker;").unwrap();
+    let env = Env::new();
+    let paths = [
+        "erythro-protocol::CheckSpec",
+        "::std::Marker",
+        "serde::Serialize",
+        "erythro_protocol::CheckSpelling",
+        "erythro-protocol::CheckSpec",
+        "core::missing",
+        "missing_crate::Thing",
+    ]
+    .map(str::to_owned);
+    let batch = backend
+        .get_items(&root, &env, &tc, &paths, 1, false)
+        .await
+        .unwrap();
+    assert_eq!(batch.items.len(), paths.len());
+    for (entry, path) in batch.items.iter().zip(&paths) {
+        assert_eq!(&entry.path, path);
+        let single = backend
+            .get_item(&root, &env, &tc, path, 1, false)
+            .await
+            .unwrap();
+        assert_eq!(entry.found, single.found);
+        assert_eq!(entry.item, single.item);
+        assert_eq!(entry.note, single.note);
+        assert_eq!(entry.suggestions, single.suggestions);
+    }
+    for (i, origin) in [
+        DocOrigin::Workspace,
+        DocOrigin::Stdlib,
+        DocOrigin::Dependency,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(batch.items[i].item.as_ref().unwrap().origin, origin);
+    }
+    assert!(!batch.items[3].found);
+    assert_eq!(batch.items[5].note.as_deref(), Some(NO_SRC));
+    let absent = temp.0.join("not-a-workspace");
+    let std_only = vec!["std::Marker".to_owned(); 32];
+    let batch = backend
+        .get_items(&absent, &env, &tc, &std_only, 60, false)
+        .await
+        .unwrap();
+    assert_eq!(batch.items.len(), 32);
+    assert!(batch.items.iter().all(|entry| entry.found));
+    let oversized = vec!["workspace::Thing".to_owned(); 33];
+    let error = backend
+        .get_items(&absent, &env, &tc, &oversized, 60, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BackendError::Execution(msg) if msg == "batch docs limit is 32 paths"));
+}
+
+#[tokio::test]
+async fn macro_scope_follows_source_order_and_module_boundaries() {
+    let (temp, backend) = workspace(
+        "scopes",
+        r#"make!(TooEarly);
+macro_rules! make { ($n:ident) => { pub struct $n; } }
+imported!(TooEarly);
+#[macro_use] mod definitions;
+pub mod inner {
+    make!(Inherited);
+    macro_rules! make { ($n:ident) => { pub enum $n { Value } } }
+    make!(Shadowed);
+    imported!(FromFile);
+    macro_rules! hidden { () => { pub struct Leaked; } }
+}
+hidden!();
+make!(Outer);
+imported!(First);
+#[macro_use] mod inline {
+    macro_rules! imported { ($n:ident) => { pub trait $n { fn run(&self); } } }
+}
+imported!(Second);
+crate::exported!(Third);
+pub mod child;
+"#,
+    );
+    fs::write(
+        temp.0.join("src/definitions.rs"),
+        r#"
+macro_rules! imported { ($name:ident) => { make![$name]; } }
+#[macro_export] macro_rules! exported { ($name:ident) => { pub fn $name() {} } }
+"#,
+    )
+    .unwrap();
+    fs::write(temp.0.join("src/child.rs"), "make!(FromParent);").unwrap();
+    let tc = toolchain();
+    let env = Env::new();
+    let get = |path| backend.get_item(&temp.0, &env, &tc, path, 60, true);
+    for path in ["scopes::TooEarly", "scopes::Leaked"] {
+        assert!(!get(path).await.unwrap().found);
+    }
+    for (path, kind, source) in [
+        ("scopes::inner::Inherited", Kind::Struct, "src/lib.rs:6"),
+        ("scopes::inner::Shadowed", Kind::Enum, "src/lib.rs:8"),
+        ("scopes::inner::FromFile", Kind::Enum, "src/lib.rs:9"),
+        ("scopes::Outer", Kind::Struct, "src/lib.rs:13"),
+        ("scopes::First", Kind::Struct, "src/lib.rs:14"),
+        ("scopes::Second::run", Kind::Method, "src/lib.rs:18"),
+        ("scopes::Third", Kind::Function, "src/lib.rs:19"),
+        ("scopes::exported", Kind::Macro, "src/definitions.rs:3"),
+        ("scopes::child::FromParent", Kind::Struct, "src/child.rs:1"),
+    ] {
+        let reply = get(path).await.unwrap();
+        assert!(reply.found, "{path}: {reply:?}");
+        let item = reply.item.unwrap();
+        assert_eq!(item.kind, kind, "{path}");
+        assert_eq!(item.source.as_deref(), Some(source));
+    }
+}
+
+#[tokio::test]
+async fn nested_bitflags_style_repetitions_and_rust_fragments() {
+    let (temp, backend) = workspace(
+        "generated",
+        r#"
+macro_rules! bitflags {
+    (
+        $(#[$outer:meta])*
+        $vis:vis struct $name:ident: $ty:ty {
+            $(
+                $(#[$inner:ident $($args:tt)*])*
+                const $flag:ident = $value:expr;
+            )+
+        }
+        $($tail:tt)*
+    ) => {
+        $(#[$outer])* $vis struct $name($ty);
+        impl $name {
+            $(
+                $(#[$inner $($args)*])*
+                pub fn $flag() -> $ty { $value }
+            )+
+        }
+        bitflags! { $($tail)* }
+    };
+    () => {};
+}
+bitflags! {
+    /// Flags API.
+    #[derive(Debug)]
+    pub struct Flags: u32 {
+        /// First flag.
+        #[inline]
+        const first = 1 << 0;
+        const second = 1 << 1;
+    }
+    struct Hidden: u32 { const internal = 0; }
+    pub struct More: u64 { const last = 4; }
+}
+macro_rules! typed {
+    (@make $id:ident ($p:path, $lt:lifetime, $pat:pat) [$b:block] $stmt:stmt; $item:item
+            $( $method:ident : $ty:ty $(= $doc:literal)? ),+ $(,)?) => {
+        $item
+        pub struct $id;
+        impl $p for $id {}
+        impl $id {
+            $( $(#[doc = $doc])? pub fn $method(&$lt self) -> $ty {
+                $stmt;
+                match 0 { $pat => $b, _ => unreachable!() }
+            } )+
+        }
+    };
+    ($($other:tt)*) => { pub struct WrongArm; };
+}
+typed!(@make Value (std::fmt::Debug, 'static, 0 | 1) [{ None }] let x = 1;
+       pub enum Mode { On, Off }
+       read: Result<u32, String> = "Read it.", write: Option<i32>,);
+macro_rules! single_tt {
+    ($op:tt, $lt:tt) => {
+        #[doc = concat!(stringify!($op), " ", stringify!($lt))]
+        pub struct Single;
+    }
+}
+single_tt!(=>, 'static);
+#[doc = concat!("A ", stringify!(Value), " ", concat!(2, '!', true), ".")]
+pub struct Plain;
+"#,
+    );
+    let tc = toolchain();
+    let env = Env::new();
+    let get = |path| backend.get_item(&temp.0, &env, &tc, path, 60, true);
+    for path in ["generated::Hidden", "generated::WrongArm"] {
+        assert!(!get(path).await.unwrap().found);
+    }
+    for (path, docs) in [
+        ("generated::Flags", Some("Flags API.")),
+        ("generated::Flags::first", Some("First flag.")),
+        ("generated::Flags::second", None),
+        ("generated::More::last", None),
+        ("generated::Value::read", Some("Read it.")),
+        ("generated::Value::write", None),
+        ("generated::Mode::On", None),
+        ("generated::Plain", Some("A Value 2!true.")),
+        ("generated::Single", Some("=> 'static")),
+    ] {
+        let reply = get(path).await.unwrap();
+        assert!(reply.found, "{path}: {reply:?}");
+        assert_eq!(reply.item.unwrap().docs.as_deref(), docs);
+    }
+    assert_eq!(
+        get("generated::Value")
+            .await
+            .unwrap()
+            .item
+            .unwrap()
+            .trait_impls,
+        ["Debug"]
+    );
+}
+
+#[tokio::test]
+async fn macro_limits_apply_across_recursion_and_preserve_siblings() {
+    let lib = r#"
+macro_rules! forever { () => { forever!(); } }
+forever!();
+macro_rules! chain {
+    ($head:ident $(,$tail:ident)*) => { pub struct $head; chain!($($tail),*); };
+    () => {};
+}
+chain!(One, Two, Three, Four, Five, Six, Seven, Eight, Nine);
+macro_rules! duplicate {
+    ($value:literal) => {
+        #[doc = concat!($value, $value)]
+        pub struct TooLarge;
+    }
+}
+duplicate!("PAYLOAD");
+macro_rules! sibling { ($n:ident, $v:literal) => { #[doc = $v] pub struct $n; } }
+macro_rules! branch {
+    ($v:literal) => { sibling!(First, $v); sibling!(Second, $v); }
+}
+branch!("BRANCH");
+macro_rules! empty { ($($v:vis)*) => { pub struct Empty; } }
+empty!(not_visibility);
+macro_rules! partial { () => { unsupported syntax; pub struct Survivor; } }
+partial!();
+pub struct After;
+"#
+    .replace("PAYLOAD", &"x".repeat(33 * 1024))
+    .replace("BRANCH", &"x".repeat(20 * 1024));
+    let (temp, backend) = workspace("limits", &lib);
+    let tc = toolchain();
+    let env = Env::new();
+    let get = |path| backend.get_item(&temp.0, &env, &tc, path, 60, true);
+    for path in [
+        "limits::Eight",
+        "limits::Survivor",
+        "limits::After",
+        "limits::First",
+    ] {
+        assert!(get(path).await.unwrap().found, "{path}");
+    }
+    for path in [
+        "limits::Nine",
+        "limits::TooLarge",
+        "limits::Empty",
+        "limits::Second",
+    ] {
+        assert!(!get(path).await.unwrap().found, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn capabilities_advertise_batch_and_rename_but_only_trusted_workspace_hooks() {
+    let (temp, backend) = workspace("example", "");
+    let tc = toolchain();
+    let env = Env::new();
+    let capabilities =
+        |trusted| backend.capabilities(Some(&temp.0), &env, trusted, Some(&tc), true, false);
+    for (configured, trusted) in [(false, true), (true, false), (true, true)] {
+        if configured {
+            fs::write(temp.0.join(".erythro.toml"), "[test]\nsetup = ['prepare']").unwrap();
+        }
+        let info = capabilities(trusted).await.unwrap();
+        let summary = |name| {
+            info.capabilities
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap()
+                .summary
+                .as_str()
+        };
+        assert!(summary("docs").contains("erythro docs PATH1 PATH2"));
+        assert!(summary("docs").contains(r#"action: "items""#));
+        assert!(summary("navigate").contains("erythro context rename"));
+        assert!(summary("navigate").contains(r#"kind: "rename""#));
+        assert_eq!(
+            summary("test").contains(".erythro.toml"),
+            configured && trusted
+        );
+    }
+}

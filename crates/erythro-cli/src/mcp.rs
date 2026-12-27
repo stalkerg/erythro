@@ -59,6 +59,9 @@ static TOOLS: LazyLock<[Value; 7]> = LazyLock::new(|| {
                 "mode":{"type":"string","enum":["filter","crate","workspace","affected"]},
                 "filter":string,"packages":strings,"include_doctests":flag,"features":strings,
                 "all_features":flag,"no_default_features":flag,"touched_paths":strings,"timeout_ms":number,
+                "test_threads":{"type":"integer","minimum":1,"description":"Override test concurrency, not build jobs."},
+                "extra_args":strings,
+                "no_hooks":{"type":"boolean","default":false,"description":"Skip workspace test setup and teardown."},
                 "linker":{"type":"string","enum":crate::LINKERS},
                 "codegen":{"type":"string","enum":["llvm","cranelift"]}
             }),
@@ -66,9 +69,10 @@ static TOOLS: LazyLock<[Value; 7]> = LazyLock::new(|| {
         ),
         tool(
             "rust_context",
-            "Use path for outline, query for search_api, file and optional line/col or symbol for best-effort effects, or file and 1-based line/col for other queries.",
+            "Use path for outline, query for search_api, file and optional line/col or symbol for effects, or file and 1-based line/col for other queries. Rename requires new_name and previews edits unless apply is true.",
             json!({
-                "kind":{"type":"string","enum":["outline","search_api","symbol","references","implementations","expand_macro","effects"]},
+                "kind":{"type":"string","enum":["outline","search_api","symbol","references","implementations","expand_macro","rename","effects"]},
+                "new_name":string,"apply":{"type":"boolean","default":false,"description":"Write the rename edits to disk."},
                 "path":string,"file":string,"line":position,"col":position,"symbol":string,"query":string,"include_deps":flag,"limit":number
             }),
             &["kind"],
@@ -98,8 +102,9 @@ static TOOLS: LazyLock<[Value; 7]> = LazyLock::new(|| {
             "rust_docs",
             "Discover erythro capabilities, active Rust toolchain/edition features, stdlib docs, workspace docs, and exact Cargo.lock dependency APIs & doc comments.",
             json!({
-                "action":{"type":"string","enum":["capabilities","crates","item","search"]},
-                "path":{"type":"string","description":"Required for item: Rust path, e.g. tokio::sync::watch::Sender or std::sync::OnceLock."},
+                "action":{"type":"string","enum":["capabilities","crates","item","items","search"]},
+                "path":{"type":"string","description":"One Rust path for item, e.g. tokio::sync::watch::Sender."},
+                "paths":{"type":"array","items":string,"minItems":1,"maxItems":crate::MAX_DOC_PATHS,"description":"Batch Rust paths in one request with action items (also accepted for item instead of path)."},
                 "query":{"type":"string","description":"Required for search: match names, signatures and doc comments."},
                 "crate_name":{"type":"string","description":"Restrict search to one crate."},
                 "include_self":{"type":"boolean","default":true,"description":"Include erythro capabilities and verdict rules."},
@@ -175,6 +180,7 @@ fn tool_request(
         }
         "rust_test" => {
             let mut p: TestsRunParams = serde_json::from_value(args)?;
+            ensure!(p.test_threads != Some(0), "test_threads must be positive");
             p.ctx = ctx;
             request("tests.run", p)
         }
@@ -211,7 +217,12 @@ fn tool_request(
             _ => bail!("expected action discover or run"),
         },
         "rust_context" => serde_json::from_value::<Context>(args)?.request(ctx),
-        "rust_docs" => serde_json::from_value::<DocsAction>(args)?.request(ctx, full),
+        "rust_docs" => {
+            if fields.contains_key("paths") && args["action"] == "item" {
+                args["action"] = json!("items");
+            }
+            serde_json::from_value::<DocsAction>(args)?.request(ctx, full)
+        }
         "rust_logs" => {
             let action = fields.remove("action").unwrap_or_else(|| json!("logs"));
             let p: BuildLogsParams = serde_json::from_value(args)?;
@@ -390,6 +401,18 @@ mod tests {
             json!(["default", "auto", "lld", "mold", "wild"])
         );
         assert_eq!(test["codegen"]["enum"], json!(["llvm", "cranelift"]));
+        assert_eq!(test["test_threads"]["minimum"], 1);
+        assert_eq!(test["extra_args"]["items"]["type"], "string");
+        assert_eq!(test["no_hooks"]["default"], false);
+        let context = &tools[3]["inputSchema"]["properties"];
+        assert!(
+            context["kind"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("rename"))
+        );
+        assert_eq!(context["new_name"]["type"], "string");
+        assert_eq!(context["apply"]["default"], false);
         let verify = &tools[5]["inputSchema"];
         assert_eq!(verify["required"], json!(["action"]));
         assert_eq!(
@@ -400,8 +423,10 @@ mod tests {
         assert_eq!(docs["required"], json!(["action"]));
         assert_eq!(
             docs["properties"]["action"]["enum"],
-            json!(["capabilities", "crates", "item", "search"])
+            json!(["capabilities", "crates", "item", "items", "search"])
         );
+        assert_eq!(docs["properties"]["paths"]["type"], "array");
+        assert_eq!(docs["properties"]["paths"]["items"]["type"], "string");
         for tool in tools {
             assert_eq!(tool["inputSchema"]["properties"]["root"]["type"], "string");
             assert_eq!(tool["inputSchema"]["properties"]["full"]["type"], "boolean");
@@ -519,6 +544,54 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_runner_options_are_validated_and_forwarded_verbatim() {
+        let args =
+            json!({"test_threads":1, "no_hooks":true, "extra_args":["--skip","with spaces"]});
+        let (req, _) = tool_request("rust_test", args.clone(), None).unwrap();
+        assert_eq!(req.method, "tests.run");
+        for key in ["test_threads", "no_hooks", "extra_args"] {
+            assert_eq!(req.params[key], args[key]);
+        }
+        for bad in [
+            json!({"test_threads":0}),
+            json!({"test_threads":-1}),
+            json!({"extra_args":["--skip",1]}),
+            json!({"no_hooks":"true"}),
+        ] {
+            assert!(tool_request("rust_test", bad, None).is_err());
+        }
+    }
+
+    #[test]
+    fn rename_requires_a_name_and_only_applies_when_requested() {
+        let args = json!({"kind":"rename","file":"lib.rs","line":3,"col":7,"new_name":"run"});
+        for apply in [false, true] {
+            let mut input = args.clone();
+            if apply {
+                input["apply"] = json!(true);
+            }
+            let (req, _) = tool_request("rust_context", input, None).unwrap();
+            assert_eq!(req.method, "context.rename");
+            assert_eq!(req.params["apply"], apply);
+            for key in ["file", "line", "col", "new_name"] {
+                assert_eq!(req.params[key], args[key]);
+            }
+        }
+        for bad in [
+            json!({"kind":"rename","file":"lib.rs","line":1,"col":1}),
+            json!({"kind":"rename","file":"lib.rs","line":1,"col":1,"new_name":" "}),
+            json!({"kind":"rename","file":"lib.rs","line":0,"col":1,"new_name":"run"}),
+            json!({"kind":"rename","file":"lib.rs","line":1,"col":1,"new_name":"run","apply":"true"}),
+            json!({"kind":"symbol","file":"lib.rs","line":1,"col":1,"apply":true}),
+        ] {
+            assert!(
+                tool_request("rust_context", bad.clone(), None).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -640,6 +713,28 @@ mod tests {
     }
 
     #[test]
+    fn docs_paths_batch_for_both_item_actions_including_singleton_arrays() {
+        for action in ["items", "item"] {
+            for paths in [json!(["pkg::A"]), json!(["pkg::B", "pkg::A"])] {
+                let (req, full) = tool_request(
+                    "rust_docs",
+                    json!({
+                        "action":action, "paths":paths, "limit":3, "full":true
+                    }),
+                    None,
+                )
+                .unwrap();
+                assert!(full);
+                assert_eq!(req.method, "docs.items");
+                assert_eq!(req.params["paths"], paths);
+                assert_eq!(req.params["max_children"], 3);
+                assert_eq!(req.params["include_full_docs"], true);
+                assert!(req.params.get("path").is_none());
+            }
+        }
+    }
+
+    #[test]
     fn docs_item_full_requests_unabridged_docs_and_returns_the_raw_response() {
         let raw = json!({
             "revision_id":42, "found":true,
@@ -679,6 +774,13 @@ mod tests {
             json!({"action":"item","path":"std","include_std":false}),
             json!({"action":"item","path":"std","limit":-1}),
             json!({"action":"item","path":"std","include_full_docs":true}),
+            json!({"action":"items","path":"std"}),
+            json!({"action":"item","paths":["std"],"path":"std"}),
+            json!({"action":"items","paths":[]}),
+            json!({"action":"items","paths":vec!["std";33]}),
+            json!({"action":"item","paths":["std"," "]}),
+            json!({"action":"items","paths":["std",1]}),
+            json!({"action":"search","query":"x","paths":["std"]}),
             json!({"action":"capabilities","include_self":"false"}),
             json!({"action":"crates","query":"watch"}),
             json!({"action":"search"}),

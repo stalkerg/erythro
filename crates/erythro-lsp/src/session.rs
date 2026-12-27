@@ -54,11 +54,13 @@ impl Session {
                 "window": {"workDoneProgress": true},
                 "workspace": {
                     "workspaceFolders": true,
+                    "workspaceEdit": {"documentChanges": true},
                     "configuration": true,
                     "diagnostics": {"refreshSupport": true}
                 },
                 "textDocument": {
                     "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+                    "rename": {"prepareSupport": true},
                     "hover": {"contentFormat": ["markdown", "plaintext"]},
                     "publishDiagnostics": {"versionSupport": true},
                     "diagnostic": {}

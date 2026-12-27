@@ -220,8 +220,10 @@ impl Ticket {
             response.complete &= full_workspace;
         }
         // Wait for optimistic validation and cancellation before retiring edits.
-        // The runner can finish a package, filter or failing suite completely.
+        // Even a completed workspace run may have been narrowed by opaque
+        // runner arguments (e.g. --skip). Keep affected-test hints in that case.
         if full_workspace
+            && spec.extra_args.is_empty()
             && response.complete
             && response.build_error.is_none()
             && response.summary.failed == 0
@@ -511,6 +513,8 @@ impl Scheduler {
                     timeout_ms: params.timeout_ms,
                     linker: params.linker,
                     codegen: params.codegen,
+                    test_threads: params.test_threads,
+                    no_hooks: params.no_hooks,
                 };
                 let result = self.cargo.run_l3(req, cancel).await?;
                 self.log(job, result.log);

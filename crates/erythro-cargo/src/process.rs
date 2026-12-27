@@ -64,8 +64,6 @@ pub(crate) fn cargo_command(
                 "pass",
                 "--build-jobs",
                 &jobs,
-                "--test-threads",
-                &jobs,
             ])
             .env("NEXTEST_EXPERIMENTAL_LIBTEST_JSON", "1");
         }
@@ -151,6 +149,24 @@ pub(crate) fn append_tail(tail: &mut String, text: &str, limit: usize) {
         let excess = (tail.len() + text.len()).saturating_sub(limit);
         tail.drain(..tail.ceil_char_boundary(excess));
         tail.push_str(text);
+    }
+}
+
+pub(crate) fn command_log(job_id: &str, cmd: &Command) -> BuildLogRecord {
+    let cmd = cmd.as_std();
+    let mut command = String::new();
+    for arg in std::iter::once(cmd.get_program()).chain(cmd.get_args()) {
+        if !command.is_empty() {
+            append_tail(&mut command, " ", LOG_LIMIT);
+        }
+        append_tail(&mut command, &arg.to_string_lossy(), LOG_LIMIT);
+    }
+    BuildLogRecord {
+        job_id: job_id.into(),
+        command,
+        exit_code: None,
+        stdout_tail: String::new(),
+        stderr_tail: String::new(),
     }
 }
 
@@ -284,13 +300,7 @@ impl Job {
         }
     }
 
-    pub(crate) async fn run(
-        &mut self,
-        job_id: &str,
-        cmd: &mut Command,
-        stdout_line: impl FnMut(&str),
-        stderr_line: impl FnMut(&str),
-    ) -> Result<BuildLogRecord, BackendError> {
+    pub(crate) fn check_running(&self) -> Result<(), BackendError> {
         if *self.cancel.borrow() {
             return Err(BackendError::Cancelled);
         }
@@ -299,6 +309,17 @@ impl Job {
         {
             return Err(BackendError::TimedOut(ms));
         }
+        Ok(())
+    }
+
+    pub(crate) async fn run(
+        &mut self,
+        job_id: &str,
+        cmd: &mut Command,
+        stdout_line: impl FnMut(&str),
+        stderr_line: impl FnMut(&str),
+    ) -> Result<BuildLogRecord, BackendError> {
+        self.check_running()?;
         cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null())
@@ -314,20 +335,7 @@ impl Job {
         }
         let mut child = cmd.spawn()?;
         let mut group = ProcessGroup(child.id().expect("just spawned") as libc::pid_t);
-        let cmd = cmd.as_std();
-        let mut log = BuildLogRecord {
-            job_id: job_id.into(),
-            command: String::new(),
-            exit_code: None,
-            stdout_tail: String::new(),
-            stderr_tail: String::new(),
-        };
-        for arg in std::iter::once(cmd.get_program()).chain(cmd.get_args()) {
-            if !log.command.is_empty() {
-                append_tail(&mut log.command, " ", LOG_LIMIT);
-            }
-            append_tail(&mut log.command, &arg.to_string_lossy(), LOG_LIMIT);
-        }
+        let mut log = command_log(job_id, cmd);
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let result = tokio::select! {

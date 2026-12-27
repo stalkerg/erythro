@@ -70,8 +70,8 @@ erythro status --pretty
 ```
 
 Check that the displayed root is the one you intend to authorize. Review the
-repository first: Cargo build scripts, procedural macros and tests execute
-code with your user privileges. An agent should ask the owner before trusting
+repository first: Cargo build scripts, procedural macros, tests and hooks in
+`.erythro.toml` run as your user. An agent should ask the owner before trusting
 an unfamiliar workspace. Once authorized:
 
 ```sh
@@ -113,6 +113,28 @@ Use `erythro context symbol FILE LINE COL` with 1-based positions from an
 outline; `refs`, `impls` and `expand` take the same arguments. Effects are
 best-effort review hints. An empty footprint is not evidence of purity.
 
+**Preview a semantic rename.** Start with `refs` on the declaration and
+`impls` on relevant traits. Then use `erythro context rename FILE LINE COL NEW_NAME`.
+For example, if the symbol in your project is at line 12, column 8:
+
+```sh
+erythro context refs src/lib.rs 12 8 --pretty
+erythro context rename src/lib.rs 12 8 load_token --pretty
+# After reviewing the proposed edits:
+erythro context rename src/lib.rs 12 8 load_token --apply
+erythro check --workspace
+erythro test --mode workspace --doctests
+```
+
+Lines and character columns start at 1. The default is a dry run
+(`applied: false`). `--apply` asks rust-analyzer for a fresh plan, validates all
+paths and ranges, then replaces each file atomically inside the trusted
+workspace. Review the diff and check the returned revision (`rev`). Check
+examples and doctests too: rust-analyzer can leave names in doc comments
+unchanged. For MCP,
+use `rust_context` with `{"kind":"rename","file":"src/lib.rs","line":12,"col":8,"new_name":"load_token"}`
+and add `"apply":true` only to write the edits.
+
 **Look up local documentation.** `erythro docs` (or `erythro docs --self`)
 shows erythro's commands, verdict rules and active Rust capabilities.
 In a trusted workspace, look up a Rust path against the versions in
@@ -123,13 +145,17 @@ erythro docs --pretty
 erythro docs --rust --pretty
 erythro docs --crates --no-deps --no-std
 erythro docs tokio::sync::watch::Sender --pretty
+erythro docs tokio::sync::watch::Sender tokio::sync::watch::Receiver --pretty
 erythro docs --search "channel" --crate tokio --limit 5
 erythro docs std::sync::OnceLock --full
 ```
 
-Use `--full` for the raw item with unabridged doc comments and
-`--max-children N` to adjust the child list. Search includes dependencies
-unless you pass `--no-deps`; add `--std` to search the standard library.
+Pass up to 32 paths in one command instead of a shell loop. The batch returns
+one `rev` and an ordered `items` array. Check each entry's `found`: a miss can
+include suggestions alongside successful lookups. Use `--full` for unabridged
+doc comments and `--max-children N` to set the child limit per item.
+Search includes dependencies unless you pass `--no-deps`; add `--std` to
+search the standard library.
 Standard library docs need `rust-src` for the active toolchain. Check
 `erythro docs --rust` for availability and an install hint.
 
@@ -166,6 +192,49 @@ Use `erythro doctor` to check the host. Explicit linker choices are
 `default|lld|mold|wild`; `--codegen llvm|cranelift` selects the code generator.
 Cranelift needs nightly and its codegen component. Leave overrides unset for
 final verification.
+
+### Project test setup and runner options
+
+If integration tests need a database, migrations or a particular Python
+environment, put the shared defaults in `.erythro.toml` at the workspace root.
+For example, adapt these commands to your project's scripts and omit any
+settings you don't need:
+
+```toml
+[test]
+setup = ["./scripts/test-db", "start-and-migrate"]
+teardown = ["./scripts/test-db", "stop"]
+test_threads = 1
+nextest_profile = "ci"
+extra_args = ["--nocapture"]
+
+[test.env]
+APP_ENV = "test"
+PYTHON = ".venv/bin/python"
+```
+
+- Each hook is one argument array, not a shell command string. Hooks run from
+  the workspace root. A failed setup prevents tests from starting. Teardown
+  is attempted even after a failure, so make it safe after partial setup.
+  Keep temporary fixture data outside the watched source tree.
+- `[test.env]` supplies string defaults to hooks and tests. Values forwarded
+  by the client take precedence. Keep secrets out of checked-in configuration.
+- `test_threads` sets test concurrency, not Cargo build jobs. Set it to `1`
+  for serial tests. `nextest_profile` selects an existing nextest profile;
+  omit it if you don't use one. `extra_args` is an array of test runner arguments.
+
+For a single run, `--test-threads N` overrides the configured value and
+arguments after `--` are appended to `extra_args`. If you already manage the
+fixture externally, `--no-hooks` skips setup and teardown but keeps the other
+defaults. For example, to skip slow tests during development:
+
+```sh
+erythro test --test-threads 1 --no-hooks -- --skip slow
+```
+
+The equivalent `rust_test` arguments are
+`{"test_threads":1,"no_hooks":true,"extra_args":["--skip","slow"]}`.
+Remove such filters for final verification.
 
 ## 4. Connect an MCP client
 
@@ -274,7 +343,8 @@ Restart or reconnect the client. Expect exactly seven tools:
 
 Use `rust_docs` with `{"action":"capabilities"}` for discovery. After trust,
 try `{"action":"crates"}`, `{"action":"search","query":"channel","crate_name":"tokio"}`
-or `{"action":"item","path":"tokio::sync::watch::Sender"}`.
+or `{"action":"item","path":"tokio::sync::watch::Sender"}`. Batch known paths with
+`{"action":"items","paths":["tokio::sync::watch::Sender","tokio::sync::watch::Receiver"]}`.
 
 Once authorized, ask for `rust_check` with `{"command":"check"}` or
 `rust_verify` with `{"action":"discover"}`. Every call can set `root` and
@@ -307,9 +377,9 @@ target checkout for [Codex](https://developers.openai.com/codex/skills),
 [Claude Code](https://code.claude.com/docs/en/skills). OpenCode also supports
 `.opencode/skills/erythro/SKILL.md`; use just one copy per client.
 Start a new conversation and ask the agent to use the erythro skill.
-Keep edits, formatting, dependency changes, running programs, Git and custom
+Keep manual edits, formatting, dependency changes, running programs, Git and custom
 tasks in the native editor or shell. Send checks, tests, documentation
-lookups, navigation, logs and deep verification through erythro.
+lookups, semantic renames, navigation, logs and deep verification through erythro.
 
 ## 6. Run targeted deep verification
 

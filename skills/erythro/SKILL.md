@@ -1,6 +1,6 @@
 ---
 name: erythro
-description: Use erythro MCP tools or CLI to discover Rust capabilities, read local and locked dependency docs, navigate, check, lint, test and deeply verify Rust workspaces.
+description: Use erythro MCP tools or CLI to discover Rust capabilities, batch local and locked dependency docs, navigate and rename symbols, check, lint, test and deeply verify Rust workspaces.
 ---
 
 # Rust work with erythro
@@ -8,8 +8,9 @@ description: Use erythro MCP tools or CLI to discover Rust capabilities, read lo
 Choose the intended worktree with `root` (CLI: `--root PATH`) or run from it.
 Check trust with `rust_workspace` action `status`. Before the first build, trust
 the reviewed workspace once with action `trust` or `erythro trust`. This permits
-build scripts and proc macros to run. Ask the owner first if authorization is
-unclear. Never silently trust a repository or bypass a trust refusal.
+build scripts, proc macros and project test hooks to run. Ask the owner first
+if authorization is unclear. Never silently trust a repository or bypass a
+trust refusal.
 
 ## Routing table
 
@@ -27,12 +28,14 @@ Use `--pretty` instead of `--full` for a human-readable CLI summary.
 | Discover erythro, verdict rules and active Rust features | `rust_docs { "action": "capabilities" }`; add `"include_self": false` for Rust only | `erythro docs` or `erythro docs --self`; `erythro docs --rust` |
 | List workspace, locked and standard library crates | `rust_docs`: `action: "crates"` | `erythro docs --crates [--no-deps] [--no-std]` |
 | Crate, module, type or method docs at the exact `Cargo.lock` version | `rust_docs`: `action: "item"`, `path: "tokio::sync::watch::Sender"`, optional `limit` | `erythro docs tokio::sync::watch::Sender [--max-children N]` |
+| Multiple API lookups in one request | `rust_docs { "action": "items", "paths": ["secrecy::SecretString", "secrecy::ExposeSecret::expose_secret"] }` | `erythro docs PATH1 PATH2` |
 | Search names, signatures and doc comments | `rust_docs`: `action: "search"`, `query`, optional `crate_name`, `include_std`, `limit` | `erythro docs --search QUERY [--crate NAME] [--std] [--limit N]` |
 | Compile or lint | `rust_check`: `command: "check"` or `"clippy"` | `erythro check [--clippy]` |
 | Fast tests after edits | `rust_test`: `mode: "affected"`, `touched_paths` | `erythro test --mode affected --touched src/lib.rs` |
 | Filtered, crate or workspace tests | `rust_test`: `mode` = `filter`, `crate`, `workspace` | `erythro test --mode filter --filter NAME -p PKG`; `erythro test --mode workspace --doctests` |
 | File outline or symbol name lookup | `rust_context`: `outline` + `path`; `search_api` + `query`, `include_deps: true` | `erythro context outline PATH`; `erythro context search QUERY` |
 | Symbol, references, implementations, expansion | `rust_context`: `symbol`, `references`, `implementations`, `expand_macro` + `file`, `line`, `col` (1-based) | `erythro context {symbol,refs,impls,expand} FILE LINE COL` |
+| Preview a semantic rename; write only when requested | `rust_context`: `kind: "rename"`, `file`, `line`, `col`, `new_name`, optional `apply: true` | `erythro context rename FILE LINE COL NEW_NAME [--apply]` |
 | Best-effort effect footprint | `rust_context(kind="effects", file="src/lib.rs", symbol="load")`; optional 1-based `line`, `col` | `erythro effects FILE [--line N --col N] [--symbol NAME]` |
 | Discover harnesses and Miri candidates | `rust_verify`: `action: "discover"`, optional `packages` | `erythro verify discover [-p PKG]` |
 | Undefined behavior or races | `rust_verify`: `action: "run"`, `kind: "miri"` or `"sanitizer"`, optional `target` test filter | `erythro verify miri -p PKG --target TEST`; `erythro verify sanitizer --sanitizer address -p PKG` (or `thread`) |
@@ -43,12 +46,21 @@ Use `--pretty` instead of `--full` for a human-readable CLI summary.
 
 ## Edit and verify
 
-- Before assuming an API exists, look up its Rust path with `rust_docs` action
-  `item`. If the path is unknown, use `search` first, then pass a hit's `path`
-  to `item`. Search includes dependencies by default; use `include_deps: false`
+- **Batch known paths instead of looping.** Use `rust_docs` action `items` with
+  up to 32 `paths` or `erythro docs PATH1 PATH2`. Check each item's `found`
+  and suggestions.
+  Use `item` for a single API and `search` to discover paths.
+  Search includes dependencies by default; use `include_deps: false`
   (CLI: `--no-deps`) for workspace-only searches. For standard library docs
   such as `std::sync::OnceLock`, check `rust_src` and report any install hint.
   Use `full: true` for unabridged item docs.
+- **Start refactors with `rust_context`, before `rg` or `sed`.** For symbol
+  renames, struct field changes or type migrations such as `String -> SecretString`,
+  use `references` on the declaration and `implementations` on relevant traits
+  to find compiler-resolved call sites. Preview name changes with `rename`.
+  Review the edits before opting into `apply: true` or `--apply`. Check doctests
+  and examples for leftover names. Rename changes names, not types; update
+  conversions and callers separately, then run L2.
 - Edit normally. On the next check or test, pass **all** edited paths in
   `touched_paths` (repeat `--touched PATH`), including manifests and build inputs.
 - For noisy refactors, pass the previous `rev` (full: `current_revision`) as
@@ -62,6 +74,11 @@ Use `--pretty` instead of `--full` for a human-readable CLI summary.
   (disable with `retry_superseded: false`). CLI: opt in with
   `erythro check --retry-superseded`. If edits keep interrupting checks,
   inspect generators and concurrent writers. Never accept a stale result.
+- For integration tests, inspect `.erythro.toml` `[test]` for setup/teardown
+  hooks, environment and runner defaults. Use `--test-threads 1` to serialize
+  tests and `-- <extra_args>` for runner arguments. Use `--no-hooks` only
+  when setup and cleanup are handled separately. MCP `rust_test` equivalents:
+  `test_threads`, `extra_args` (string array) and `no_hooks`.
 - `--mode affected` prunes packages and, when possible, individual Cargo
   targets **before** building (e.g. a single edited integration test).
   Inspect `sel` and `fallback`. A pruned run reports `complete: false`, `ok: false`

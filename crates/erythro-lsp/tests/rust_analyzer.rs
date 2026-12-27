@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use erythro_lsp::{LspBackendConfig, RustAnalyzerBackend};
 use erythro_protocol::{
-    Diagnostic, DiagnosticSeverity, EffectCompleteness, EffectTag, SemanticBackend, SemanticState,
-    SourceSpan, ToolchainIdentity,
+    BackendError, Diagnostic, DiagnosticSeverity, EffectCompleteness, EffectTag, SemanticBackend,
+    SemanticState, SourceSpan, ToolchainIdentity,
 };
 use serde_json::Value;
 
@@ -245,6 +245,97 @@ async fn real_rust_analyzer_navigation_diagnostics_and_stop() -> Result<()> {
     backend.stop_worktree(id).await?;
     assert_eq!(backend.state(id).await, SemanticState::Stopped);
     assert_group_gone(pid).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rename_validates_the_target_before_contacting_a_worker() {
+    let backend = RustAnalyzerBackend::new(LspBackendConfig::default());
+    for name in ["", "two words", "trailing\u{2003}", "bad\nname", "\u{7f}"] {
+        let result = backend
+            .rename("unstarted", Path::new("."), Path::new("lib.rs"), 1, 1, name)
+            .await;
+        assert!(matches!(
+            result,
+            Err(BackendError::Execution(message)) if message == "invalid rename target"
+        ));
+    }
+}
+
+#[tokio::test]
+async fn real_rust_analyzer_rename_previews_exact_cross_crate_edits() -> Result<()> {
+    let sandbox = Sandbox::new()?;
+    let root = &sandbox.0;
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks/fixtures/erythro-bench-ws");
+    copy_tree(&fixture, root)?;
+    let core = Path::new("crates/core/src/lib.rs");
+    let leaf_a = Path::new("crates/leaf-a/src/lib.rs");
+    let leaf_b = Path::new("crates/leaf-b/src/lib.rs");
+    // Force byte, UTF-16 and Unicode scalar offsets to differ at the cursor.
+    let prefix = "/* 🦀 */ pub fn ";
+    let source =
+        fs::read_to_string(root.join(core))?.replace("pub fn scaled", &format!("{prefix}scaled"));
+    fs::write(root.join(core), &source)?;
+    let line = source
+        .lines()
+        .position(|line| line.starts_with(prefix))
+        .unwrap() as u32
+        + 1;
+    let col = prefix.chars().count() as u32 + 1;
+    let originals = BTreeMap::from([
+        (core, source),
+        (leaf_a, fs::read_to_string(root.join(leaf_a))?),
+        (leaf_b, fs::read_to_string(root.join(leaf_b))?),
+    ]);
+    let backend = RustAnalyzerBackend::new(LspBackendConfig {
+        request_timeout_ms: 45_000,
+        ..Default::default()
+    });
+    let id = "rename";
+    let toolchain = sandbox.launcher("exec rust-analyzer")?;
+    backend
+        .ensure_started(id, root, &toolchain, &env("rename.pid"))
+        .await?;
+    let preview = backend
+        .rename(id, root, core, line, col, "scale_units")
+        .await?;
+    assert_eq!(preview.revision_id, 0);
+    assert!(!preview.applied);
+    assert_eq!(preview.old_name.as_deref(), Some("scaled"));
+    assert_eq!(preview.new_name, "scale_units");
+    assert_eq!(preview.files_changed, originals.len());
+    assert!(
+        preview
+            .edits
+            .iter()
+            .any(|e| { Path::new(&e.file) == core && (e.line_start, e.col_start) == (line, col) })
+    );
+    for (&file, source) in &originals {
+        assert_eq!(&fs::read_to_string(root.join(file))?, source);
+        assert!(
+            preview
+                .edits
+                .iter()
+                .any(|edit| Path::new(&edit.file) == file)
+        );
+    }
+    for edit in &preview.edits {
+        assert_eq!(edit.new_text, "scale_units");
+        assert_eq!(edit.line_start, edit.line_end);
+        let source = &originals[Path::new(&edit.file)];
+        let line = source.lines().nth(edit.line_start as usize - 1).unwrap();
+        let chars: Vec<_> = line.chars().collect();
+        let range = edit.col_start as usize - 1..edit.col_end as usize - 1;
+        let occurrence: String = chars[range].iter().collect();
+        assert_eq!(occurrence, "scaled", "{edit:?}");
+    }
+    let error = backend
+        .rename(id, root, core, 1, 9, "nothing")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BackendError::Execution(_)), "{error}");
+    backend.stop_worktree(id).await?;
     Ok(())
 }
 

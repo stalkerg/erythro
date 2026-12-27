@@ -42,6 +42,7 @@ pub fn compact(method: &str, result: Value) -> Result<Value> {
         "docs.capabilities" => docs::capabilities(serde_json::from_value(result)?),
         "docs.crates" => docs::crates(serde_json::from_value(result)?),
         "docs.item" => docs::item(serde_json::from_value(result)?),
+        "docs.items" => docs::items(serde_json::from_value(result)?),
         "docs.search" => docs::search(serde_json::from_value(result)?),
         "context.outline" => {
             let r: ContextOutlineResponse = serde_json::from_value(result)?;
@@ -95,6 +96,14 @@ pub fn compact(method: &str, result: Value) -> Result<Value> {
             let r: ContextExpandMacroResponse = serde_json::from_value(result)?;
             sparse(json!({"rev":r.revision_id, "name":r.name, "code":r.expanded}))
         }
+        "context.rename" => {
+            let r: ContextRenameResponse = serde_json::from_value(result)?;
+            let edits: Vec<_> = r.edits.iter().map(rename_edit).collect();
+            json!({
+                "rev":r.revision_id, "applied":r.applied, "old":r.old_name,
+                "new":r.new_name, "files":r.files_changed, "edits":edits
+            })
+        }
         "effects.inspect" => {
             let r: EffectsInspectResponse = serde_json::from_value(result)?;
             let sources: Vec<_> = r
@@ -113,6 +122,13 @@ pub fn compact(method: &str, result: Value) -> Result<Value> {
 
 fn location(loc: &LocationItem) -> String {
     format!("{}:{}:{}", loc.file, loc.line, loc.col)
+}
+
+fn rename_edit(edit: &TextEditItem) -> String {
+    format!(
+        "{}:{}:{}-{}:{} => {:?}",
+        edit.file, edit.line_start, edit.col_start, edit.line_end, edit.col_end, edit.new_text
+    )
 }
 
 /// Omit optional fields only. Keep false and zero, including empty diffs.
@@ -565,6 +581,7 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
         }
         "docs.crates" => docs::pretty_crates(&mut text, serde_json::from_value(result)?)?,
         "docs.item" => docs::pretty_item(&mut text, serde_json::from_value(result)?)?,
+        "docs.items" => docs::pretty_items(&mut text, serde_json::from_value(result)?)?,
         "docs.search" => docs::pretty_search(&mut text, serde_json::from_value(result)?)?,
         "build.logs" => {
             let r: BuildLogsResponse = serde_json::from_value(result)?;
@@ -611,6 +628,25 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
             return Ok(r
                 .expanded
                 .unwrap_or_else(|| "No expansion available".into()));
+        }
+        "context.rename" => {
+            let r: ContextRenameResponse = serde_json::from_value(result)?;
+            let status = if r.applied { "Applied" } else { "Dry run" };
+            writeln!(
+                text,
+                "{status}: {} → {} @ {} · edits: {}, files: {}",
+                r.old_name.as_deref().unwrap_or("<symbol>"),
+                r.new_name,
+                r.revision_id,
+                r.edits.len(),
+                r.files_changed
+            )?;
+            for edit in &r.edits {
+                writeln!(text, "  {}", rename_edit(edit))?;
+            }
+            if !r.applied && !r.edits.is_empty() {
+                writeln!(text, "Use --apply to write these changes.")?;
+            }
         }
         "context.symbol" => {
             let r: ContextSymbolResponse = serde_json::from_value(result)?;

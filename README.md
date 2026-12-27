@@ -31,10 +31,10 @@ Measured on a 12-crate Rust workspace (GPUI, `libsql`, build scripts, proc macro
 
 ## What it does
 
-- **Docs (`erythro docs`)** — Query exact APIs, signatures, methods, and doc comments across your workspace, `Cargo.lock` dependencies, and `std` by path or keyword — plus `erythro docs --self` so coding agents can discover `erythro`'s tools and your project's Rust edition/features in one call.
-- **Navigate (`rust-analyzer`)** — Instant definitions, references, trait impls, macro expansion, and locked-crate API search per worktree. Idle workers shut down automatically and free all their RAM.
+- **Docs (`erythro docs`)** — Query exact APIs, methods, macro-generated types, and doc comments across your workspace, `Cargo.lock` dependencies, and `std` (single or batch `erythro docs PATH1 PATH2`) — plus `erythro docs --self` so coding agents discover `erythro`'s tools and your project's Rust edition/features in one call.
+- **Navigate & Rename (`rust-analyzer`)** — Instant definitions, references, trait impls, macro expansion, and worktree-scoped semantic rename (`erythro context rename`) per worktree. Idle workers shut down automatically and free all their RAM.
 - **Check (`cargo check` & `clippy`)** — Starts checking the moment edits land on disk. By the time your agent asks, the result is already waiting — or it joins the in-flight build instead of fighting locks.
-- **Test (`nextest` / `cargo test`)** — Inspects the Cargo graph *before compiling* and runs only the affected crates and targets (`--test`, `--bin`, `--lib`) during iteration, with full workspace + doctests when you're ready to commit.
+- **Test (`nextest` / `cargo test`)** — Inspects the Cargo graph *before compiling* and runs only affected crates and targets (`--test`, `--bin`, `--lib`), with optional `.erythro.toml` setup/teardown hooks, custom env, and `--test-threads` for integration suites.
 - **Verify (`miri`, sanitizers, `cargo-mutants`, `proptest`, `loom`, `kani`)** — Deep verification on demand behind the same CLI and MCP tools.
 
 ## Why you can trust the green

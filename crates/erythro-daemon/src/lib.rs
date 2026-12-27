@@ -9,6 +9,7 @@ use erythro_protocol::{
     CargoBackend, DocsBackend, NoopDocsBackend, SemanticBackend, default_socket_path,
 };
 
+mod rename;
 mod scheduler;
 mod server;
 mod transport;

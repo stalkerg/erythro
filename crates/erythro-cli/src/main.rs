@@ -231,6 +231,15 @@ struct Test {
     /// Override the codegen backend for this test build.
     #[arg(long, value_parser = choices::<CodegenKind>(&["llvm","cranelift"]))]
     codegen: Option<CodegenKind>,
+    /// Override test concurrency (not the Cargo build job count).
+    #[arg(long, value_name = "N")]
+    test_threads: Option<NonZeroUsize>,
+    /// Skip the workspace's test setup and teardown hooks.
+    #[arg(long)]
+    no_hooks: bool,
+    /// Additional arguments for the test runner.
+    #[arg(last = true)]
+    extra_args: Vec<String>,
 }
 
 impl Test {
@@ -250,6 +259,9 @@ impl Test {
             lockfile_mode: None,
             linker: self.linker,
             codegen: self.codegen,
+            test_threads: self.test_threads.map(NonZeroUsize::get),
+            extra_args: self.extra_args,
+            no_hooks: self.no_hooks,
         }
     }
 }
@@ -378,16 +390,16 @@ impl Verify {
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("mode").args(["path", "show_self", "rust", "crates", "search"])))]
+#[command(group(ArgGroup::new("mode").args(["paths", "show_self", "rust", "crates", "search"])))]
 #[command(group(ArgGroup::new("search_options")
     .args(["crate_name", "std", "limit"])
     .multiple(true)
     .requires("search")
-    .conflicts_with_all(["path", "show_self", "rust", "crates"])))]
+    .conflicts_with_all(["paths", "show_self", "rust", "crates"])))]
 struct Docs {
-    /// Rust path, e.g. tokio::sync::watch::Sender or std::sync::OnceLock.
-    /// Use "erythro" or "self" for capabilities.
-    path: Option<String>,
+    /// Rust paths to look up together (up to 32). Use "erythro" or "self" alone for capabilities.
+    #[arg(value_name = "PATH")]
+    paths: Vec<String>,
     /// Show erythro and active Rust/workspace capabilities (default).
     #[arg(long = "self")]
     show_self: bool,
@@ -407,7 +419,7 @@ struct Docs {
     #[arg(long, requires = "catalog")]
     no_deps: bool,
     /// Exclude the standard library from --crates.
-    #[arg(long, requires = "crates", conflicts_with_all = ["path", "show_self", "rust", "search"])]
+    #[arg(long, requires = "crates", conflicts_with_all = ["paths", "show_self", "rust", "search"])]
     no_std: bool,
     /// Include the standard library in --search.
     #[arg(long)]
@@ -415,8 +427,8 @@ struct Docs {
     /// Maximum search hits.
     #[arg(long, value_name = "N")]
     limit: Option<usize>,
-    /// Maximum children to show for a Rust path.
-    #[arg(long, requires = "path", conflicts_with_all = ["show_self", "rust", "catalog"], value_name = "N")]
+    /// Maximum children to show per Rust path.
+    #[arg(long, requires = "paths", conflicts_with_all = ["show_self", "rust", "catalog"], value_name = "N")]
     max_children: Option<usize>,
     #[arg(from_global)]
     full: bool,
@@ -437,7 +449,12 @@ impl Docs {
                 include_std: self.std,
                 limit: self.limit,
             }
-        } else if let Some(path) = self.path
+        } else if self.paths.len() > 1 {
+            DocsAction::Items {
+                paths: self.paths,
+                limit: self.max_children,
+            }
+        } else if let Some(path) = self.paths.into_iter().next()
             && !matches!(path.as_str(), "erythro" | "self")
         {
             DocsAction::Item {
@@ -462,6 +479,8 @@ fn default_true() -> bool {
     true
 }
 
+const MAX_DOC_PATHS: usize = 32;
+
 // CLI modes and MCP actions share validation and protocol translation.
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -480,6 +499,10 @@ enum DocsAction {
     },
     Item {
         path: String,
+        limit: Option<usize>,
+    },
+    Items {
+        paths: Vec<String>,
         limit: Option<usize>,
     },
     Search {
@@ -525,6 +548,25 @@ impl DocsAction {
                     DocsItemParams {
                         ctx,
                         path,
+                        max_children: limit,
+                        include_full_docs: full,
+                    },
+                )
+            }
+            Self::Items { paths, limit } => {
+                ensure!(
+                    (1..=MAX_DOC_PATHS).contains(&paths.len()),
+                    "expected 1 to {MAX_DOC_PATHS} paths"
+                );
+                ensure!(
+                    paths.iter().all(|p| !p.trim().is_empty()),
+                    "path must not be empty"
+                );
+                request(
+                    "docs.items",
+                    DocsItemsParams {
+                        ctx,
+                        paths,
                         max_children: limit,
                         include_full_docs: full,
                     },
@@ -616,6 +658,17 @@ enum Context {
     /// Expand a macro at a source position.
     #[command(name = "expand")]
     ExpandMacro(Position),
+    /// Preview a semantic rename. Only --apply writes the edits to disk.
+    Rename {
+        #[command(flatten)]
+        #[serde(flatten)]
+        pos: Position,
+        new_name: String,
+        /// Write the edits to disk instead of previewing them.
+        #[arg(long)]
+        #[serde(default)]
+        apply: bool,
+    },
     // MCP routes effects through rust_context; the CLI exposes a top-level command.
     #[command(skip)]
     Effects(Effects),
@@ -660,6 +713,24 @@ impl Context {
                     col: p.col.get(),
                 },
             ),
+            Self::Rename {
+                pos,
+                new_name,
+                apply,
+            } => {
+                ensure!(!new_name.trim().is_empty(), "new_name must not be empty");
+                request(
+                    "context.rename",
+                    ContextRenameParams {
+                        ctx,
+                        file: pos.file,
+                        line: pos.line.get(),
+                        col: pos.col.get(),
+                        new_name,
+                        apply,
+                    },
+                )
+            }
             Self::Effects(p) => request(
                 "effects.inspect",
                 EffectsInspectParams {
@@ -949,6 +1020,39 @@ mod tests {
     }
 
     #[test]
+    fn test_runner_overrides_and_trailing_args_are_opt_in() {
+        let defaults = rpc("test").params;
+        assert!(defaults["test_threads"].is_null());
+        assert_eq!(defaults["extra_args"], json!([]));
+        assert_eq!(defaults["no_hooks"], false);
+        let req = rpc("test --test-threads 2 --no-hooks -- --skip slow --exact");
+        let p: TestsRunParams = serde_json::from_value(req.params).unwrap();
+        assert_eq!(p.test_threads, Some(2));
+        assert!(p.no_hooks);
+        assert_eq!(p.extra_args, ["--skip", "slow", "--exact"]);
+        assert!(Cli::try_parse_from(["erythro", "test", "--test-threads", "0"]).is_err());
+        assert!(Cli::try_parse_from(["erythro", "test", "--skip", "slow"]).is_err());
+    }
+
+    #[test]
+    fn context_rename_is_a_preview_unless_apply_is_explicit() {
+        for apply in [false, true] {
+            let flag = if apply { " --apply" } else { "" };
+            let req = rpc(&format!("context rename src/lib.rs 3 9 new_name{flag}"));
+            assert_eq!(req.method, "context.rename");
+            let p: ContextRenameParams = serde_json::from_value(req.params).unwrap();
+            assert_eq!(p.file, PathBuf::from("src/lib.rs"));
+            assert_eq!((p.line, p.col), (3, 9));
+            assert_eq!(p.new_name, "new_name");
+            assert_eq!(p.apply, apply);
+        }
+        assert!(
+            Cli::try_parse_from(["erythro", "context", "rename", "lib.rs", "1", "0", "x"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["erythro", "context", "rename", "lib.rs", "1", "1"]).is_err());
+    }
+
+    #[test]
     fn test_accelerators_are_opt_in_and_typed() {
         let baseline = rpc("test");
         assert!(baseline.params["linker"].is_null() && baseline.params["codegen"].is_null());
@@ -1077,10 +1181,30 @@ mod tests {
     }
 
     #[test]
+    fn docs_batches_multiple_paths_in_order_even_with_capability_aliases() {
+        let req = rpc("docs tokio::sync::watch::Sender tokio::sync::watch::Receiver");
+        assert_eq!(req.method, "docs.items");
+        assert_eq!(
+            req.params["paths"],
+            json!(["tokio::sync::watch::Sender", "tokio::sync::watch::Receiver"])
+        );
+        assert!(req.params["max_children"].is_null());
+        assert_eq!(req.params["include_full_docs"], false);
+        let req = rpc("--full docs self erythro pkg::Thing --max-children 7");
+        assert_eq!(req.method, "docs.items");
+        let p: DocsItemsParams = serde_json::from_value(req.params).unwrap();
+        assert_eq!(p.paths, ["self", "erythro", "pkg::Thing"]);
+        assert_eq!(p.max_children, Some(7));
+        assert!(p.include_full_docs);
+    }
+
+    #[test]
     fn docs_rejects_conflicting_modes_and_misplaced_options() {
         for args in [
             "--self --rust",
             "--rust std",
+            "--crates std tokio",
+            "std tokio --self",
             "--crates --search send",
             "std --search send",
             "--std",

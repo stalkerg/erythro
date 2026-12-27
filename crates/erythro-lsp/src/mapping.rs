@@ -3,14 +3,207 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use erythro_protocol::{Diagnostic, DiagnosticSeverity, LocationItem, SourceSpan, SymbolItem};
+use erythro_protocol::{
+    BackendError, Diagnostic, DiagnosticSeverity, LocationItem, SourceSpan, SymbolItem,
+    TextEditItem,
+};
 use serde_json::Value;
 
+use crate::source::Point;
 use crate::uri::{display_path, file_path};
 
 pub fn position(pos: &Value) -> Option<(u32, u32)> {
     let one_based = |v: &Value| u32::try_from(v.as_u64()?).ok()?.checked_add(1);
     Some((one_based(&pos["line"])?, one_based(&pos["character"])?))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PositionEncoding {
+    Utf16,
+    Utf32,
+}
+
+fn invalid_range() -> BackendError {
+    BackendError::Execution("invalid rename range".into())
+}
+
+impl PositionEncoding {
+    // Take a prefix ending at a one-based column, never splitting a surrogate pair.
+    fn prefix(self, line: &str, col: u32) -> Result<&str, BackendError> {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let mut remaining = col.checked_sub(1).ok_or_else(invalid_range)?;
+        let mut bytes = 0;
+        for c in line.chars() {
+            if remaining == 0 {
+                break;
+            }
+            let width = match self {
+                Self::Utf16 => c.len_utf16() as u32,
+                Self::Utf32 => 1,
+            };
+            remaining = remaining.checked_sub(width).ok_or_else(invalid_range)?;
+            bytes += c.len_utf8();
+        }
+        (remaining == 0)
+            .then_some(&line[..bytes])
+            .ok_or_else(invalid_range)
+    }
+
+    pub fn rename_column(self, text: &str, (line, col): Point) -> Result<u32, BackendError> {
+        if self == Self::Utf32 {
+            return Ok(col);
+        }
+        let line = text
+            .split('\n')
+            .nth(line as usize - 1)
+            .ok_or_else(invalid_range)?;
+        let prefix = Self::Utf32.prefix(line, col)?;
+        u32::try_from(prefix.encode_utf16().count() + 1).map_err(|_| invalid_range())
+    }
+}
+
+fn cannot_rename() -> BackendError {
+    BackendError::Execution("symbol at position cannot be renamed".into())
+}
+
+pub fn prepared_name(
+    result: &Value,
+    text: &str,
+    encoding: PositionEncoding,
+) -> Result<Option<String>, BackendError> {
+    if result.is_null() {
+        return Err(cannot_rename());
+    }
+    if let Some(name) = result["placeholder"].as_str() {
+        return Ok(Some(name.to_owned()));
+    }
+    if result["defaultBehavior"] == true {
+        return Ok(None);
+    }
+    let range = result.get("range").unwrap_or(result);
+    let offset = |pos: &Value| -> Result<usize, BackendError> {
+        let (line, col) = position(pos).ok_or_else(invalid_range)?;
+        let start = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+            .nth(line as usize - 1)
+            .ok_or_else(invalid_range)?;
+        let line = text[start..].split('\n').next().unwrap();
+        Ok(start + encoding.prefix(line, col)?.len())
+    };
+    let name = text
+        .get(offset(&range["start"])?..offset(&range["end"])?)
+        .ok_or_else(invalid_range)?;
+    Ok(Some(name.to_owned()))
+}
+
+fn invalid_edit() -> BackendError {
+    BackendError::Execution("invalid rename workspace edit".into())
+}
+
+fn outside_workspace() -> BackendError {
+    BackendError::Execution("cannot rename symbol outside workspace".into())
+}
+
+fn text_edit(
+    file: &str,
+    item: &Value,
+    utf16_lines: Option<&[&str]>,
+) -> Result<TextEditItem, BackendError> {
+    let point = |pos: &Value| -> Result<Point, BackendError> {
+        let (line, mut col) = position(pos).ok_or_else(invalid_range)?;
+        if let Some(lines) = utf16_lines {
+            let s = lines.get(line as usize - 1).ok_or_else(invalid_range)?;
+            let prefix = PositionEncoding::Utf16.prefix(s, col)?;
+            col = prefix.chars().count() as u32 + 1;
+        }
+        Ok((line, col))
+    };
+    let (line_start, col_start) = point(&item["range"]["start"])?;
+    let (line_end, col_end) = point(&item["range"]["end"])?;
+    if (line_start, col_start) > (line_end, col_end) {
+        return Err(invalid_range());
+    }
+    Ok(TextEditItem {
+        file: file.to_owned(),
+        line_start,
+        col_start,
+        line_end,
+        col_end,
+        new_text: item["newText"]
+            .as_str()
+            .ok_or_else(invalid_edit)?
+            .to_owned(),
+    })
+}
+
+pub async fn workspace_edits(
+    root: &Path,
+    result: &Value,
+    encoding: PositionEncoding,
+) -> Result<Vec<TextEditItem>, BackendError> {
+    let mut documents = Vec::new();
+    if !result["changes"].is_null() {
+        for (uri, items) in result["changes"].as_object().ok_or_else(invalid_edit)? {
+            documents.push((uri.as_str(), items));
+        }
+    }
+    if !result["documentChanges"].is_null() {
+        for change in result["documentChanges"]
+            .as_array()
+            .ok_or_else(invalid_edit)?
+        {
+            if let Some(kind) = change.get("kind") {
+                return Err(BackendError::Execution(format!(
+                    "unsupported rename resource operation: {kind}"
+                )));
+            }
+            let uri = change["textDocument"]["uri"]
+                .as_str()
+                .ok_or_else(invalid_edit)?;
+            documents.push((uri, &change["edits"]));
+        }
+    }
+
+    let mut edits = Vec::new();
+    for (uri, items) in documents {
+        let path = file_path(uri).ok_or_else(outside_workspace)?;
+        let path = tokio::fs::canonicalize(path)
+            .await
+            .map_err(|_| outside_workspace())?;
+        let file = path
+            .strip_prefix(root)
+            .map_err(|_| outside_workspace())?
+            .to_str()
+            .ok_or_else(invalid_edit)?;
+        if !tokio::fs::metadata(&path).await?.is_file() {
+            return Err(invalid_edit());
+        }
+        // Our preferred UTF-32 encoding already counts Unicode scalars. Only
+        // UTF-16 servers need the document to translate their column offsets.
+        let text = if encoding == PositionEncoding::Utf16 {
+            Some(tokio::fs::read_to_string(&path).await?)
+        } else {
+            None
+        };
+        let lines = text.as_ref().map(|s| s.split('\n').collect::<Vec<_>>());
+        for item in items.as_array().ok_or_else(invalid_edit)? {
+            edits.push(text_edit(file, item, lines.as_deref())?);
+        }
+    }
+    if edits.is_empty() {
+        return Err(cannot_rename());
+    }
+    fn key(edit: &TextEditItem) -> (&str, u32, u32, u32, u32) {
+        (
+            &edit.file,
+            edit.line_start,
+            edit.col_start,
+            edit.line_end,
+            edit.col_end,
+        )
+    }
+    edits.sort_by(|a, b| key(a).cmp(&key(b)));
+    Ok(edits)
 }
 
 fn span(file: String, range: &Value, label: Option<String>) -> Option<SourceSpan> {
@@ -261,7 +454,138 @@ pub fn hover(contents: &Value) -> (Option<String>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uri::file_uri;
     use serde_json::json;
+
+    fn edit(line: u32, start: u32, end: u32) -> Value {
+        json!({
+            "range": {
+                "start": {"line":line, "character":start},
+                "end": {"line":line, "character":end}
+            },
+            "newText": "renamed"
+        })
+    }
+
+    #[tokio::test]
+    async fn workspace_edits_sort_both_document_formats() -> anyhow::Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
+        let lib = file_uri(&root.join("src/lib.rs"))?;
+        let mapping = file_uri(&root.join("src/mapping.rs"))?;
+        let items = [edit(2, 0, 3), edit(0, 12, 19), edit(0, 0, 4)];
+        let mut annotated = edit(0, 1, 4);
+        annotated["annotationId"] = json!("annotation");
+        annotated["newText"] = json!("other");
+        let changes = json!({"changes": {(mapping.clone()): [annotated], (lib.clone()): items}});
+        let documents = json!({"documentChanges": [
+            {"textDocument":{"uri":mapping,"version":null},"edits":[annotated]},
+            {"textDocument":{"uri":lib,"version":7},"edits":items}
+        ]});
+        for (result, encoding) in [
+            (changes, PositionEncoding::Utf16),
+            (documents, PositionEncoding::Utf32),
+        ] {
+            let edits = workspace_edits(&root, &result, encoding).await?;
+            let actual: Vec<_> = edits
+                .iter()
+                .map(|e| {
+                    (
+                        e.file.as_str(),
+                        e.line_start,
+                        e.col_start,
+                        e.line_end,
+                        e.col_end,
+                        e.new_text.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                actual,
+                [
+                    ("src/lib.rs", 1, 1, 1, 5, "renamed"),
+                    ("src/lib.rs", 1, 13, 1, 20, "renamed"),
+                    ("src/lib.rs", 3, 1, 3, 4, "renamed"),
+                    ("src/mapping.rs", 1, 2, 1, 5, "other"),
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rename_positions_round_trip_utf16_and_slice_the_synced_text() -> anyhow::Result<()> {
+        let source = "intro\r\n🦀 λfoo";
+        let lines = ["intro\r", "🦀 λfoo"];
+        let encoding = PositionEncoding::Utf16;
+        let item = edit(1, 4, 7);
+        let range = &item["range"];
+        assert_eq!(encoding.rename_column(source, (2, 4))?, 5);
+        let converted = text_edit("lib.rs", &item, Some(&lines))?;
+        assert_eq!((converted.line_start, converted.col_start), (2, 4));
+        assert_eq!((converted.line_end, converted.col_end), (2, 7));
+        assert_eq!(
+            prepared_name(range, source, encoding)?.as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            prepared_name(
+                &json!({"range":range, "placeholder":"alias"}),
+                source,
+                encoding
+            )?
+            .as_deref(),
+            Some("alias")
+        );
+        assert_eq!(
+            prepared_name(&edit(1, 3, 6), source, PositionEncoding::Utf32)?.as_deref(),
+            Some("foo")
+        );
+        assert!(text_edit("lib.rs", &edit(1, 1, 7), Some(&lines)).is_err());
+        assert!(matches!(
+            prepared_name(&Value::Null, source, encoding),
+            Err(BackendError::Execution(s)) if s == "symbol at position cannot be renamed"
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rename_rejects_external_uris_and_partial_or_empty_plans() -> anyhow::Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .canonicalize()?;
+        let local = file_uri(&root.join("lib.rs"))?;
+        let valid = json!({"textDocument":{"uri":local}, "edits":[edit(0,0,1)]});
+        let encoding = PositionEncoding::Utf32;
+        for uri in [
+            file_uri(&root.join("../Cargo.toml"))?,
+            "file://host/lib.rs".into(),
+        ] {
+            let result = json!({"documentChanges":[
+                valid, {"textDocument":{"uri":uri},"edits":[edit(0,0,1)]}
+            ]});
+            assert!(matches!(
+                workspace_edits(&root, &result, encoding).await,
+                Err(BackendError::Execution(s)) if s == "cannot rename symbol outside workspace"
+            ));
+        }
+        for kind in ["create", "rename", "delete"] {
+            let result = json!({"documentChanges":[valid, {"kind":kind}]});
+            assert!(matches!(
+                workspace_edits(&root, &result, encoding).await,
+                Err(BackendError::Execution(s)) if s.contains("unsupported rename resource operation")
+            ));
+        }
+        for result in [
+            Value::Null,
+            json!({"changes": {}}),
+            json!({"documentChanges": [valid, {}]}),
+            json!({"changes": {(local.clone()): [edit(0,0,1), edit(0,2,1)]}}),
+            json!({"changes": {(local): [edit(0,0,1), {"range":edit(0,1,2)["range"]}]}}),
+        ] {
+            assert!(workspace_edits(&root, &result, encoding).await.is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn markdown_keeps_examples_but_not_the_module_path() {

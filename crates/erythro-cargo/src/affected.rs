@@ -10,6 +10,7 @@ use crate::rust_source::tokens;
 use crate::{FileStamp, RealCargoBackend, blocking, file_stamp};
 
 const CONFIG: &[&str] = &[
+    ".erythro.toml",
     ".cargo/config.toml",
     ".cargo/config",
     "rust-toolchain",

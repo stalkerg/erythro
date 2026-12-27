@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use crate::{lanes::Lease, process::Job};
 
 type Env = BTreeMap<String, String>;
 
-pub(crate) fn command(program: &str, root: &Path, env: &Env) -> Command {
+pub(crate) fn command(program: impl AsRef<OsStr>, root: &Path, env: &Env) -> Command {
     let mut cmd = Command::new(program);
     // A client snapshot must not accidentally inherit a previous client's
     // RUSTFLAGS, RUSTUP_TOOLCHAIN, build-script switches, etc. from the daemon.

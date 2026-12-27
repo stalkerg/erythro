@@ -48,6 +48,10 @@ impl Changes {
                 let Ok(relative) = path.strip_prefix(root) else {
                     continue;
                 };
+                // Only the replacement target belongs in affected-test selection.
+                if crate::rename::is_staging_file(relative) {
+                    continue;
+                }
                 if relative
                     .components()
                     .any(|c| matches!(c.as_os_str().to_str(), Some(".git" | "target" | ".erythro")))

@@ -1,16 +1,16 @@
 //! Query only the public API tree, retaining the requested path through aliases.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use erythro_protocol::{
     BackendError, DocEntrySummary, DocItemDetail, DocItemKind as Kind, DocMethodSummary, DocOrigin,
-    DocSearchHit, DocsItemResponse,
+    DocSearchHit, DocsItemResponse, DocsItemsEntry, DocsItemsResponse,
 };
 
 use crate::cache::Cache;
 use crate::index::{Entry, Index, join};
-use crate::metadata::{Graph, NO_SRC, Package, normalize};
+use crate::metadata::{Graph, NO_SRC, Package, STD, normalize};
 use crate::parser::{Export, summary};
 
 const COMPACT_DOCS: usize = 2000;
@@ -19,27 +19,65 @@ fn split(path: &str) -> (&str, &str) {
     path.split_once("::").unwrap_or((path, ""))
 }
 
+fn clean(path: &str) -> &str {
+    path.trim().trim_matches(':')
+}
+
+pub fn is_std(path: &str) -> bool {
+    STD.contains(&split(clean(path)).0)
+}
+
+// A batch observes one snapshot per package. In particular we do not stat all
+// workspace source files again for each method of the same type.
+pub struct Lookup<'a> {
+    cache: &'a Cache,
+    indices: HashMap<String, Arc<Index>>,
+}
+
+impl<'a> Lookup<'a> {
+    pub fn new(cache: &'a Cache) -> Self {
+        Self {
+            cache,
+            indices: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, package: &Package) -> Result<Arc<Index>, BackendError> {
+        if let Some(index) = self.indices.get(&package.id) {
+            return Ok(index.clone());
+        }
+        let index = self.cache.get(package)?;
+        self.indices.insert(package.id.clone(), index.clone());
+        Ok(index)
+    }
+}
+
 fn forward<'a>(graph: &'a Graph, from: &Package, export: &Export) -> Option<(&'a Package, String)> {
     let (name, rest) = split(&export.target);
     Some((graph.dependency(from, name)?, rest.to_owned()))
 }
 
+enum Resolution {
+    Found(Arc<Index>, String),
+    Missing { reexport: Option<String> },
+}
+
 fn resolve(
-    cache: &Cache,
+    cache: &mut Lookup<'_>,
     graph: &Graph,
     package: &Package,
     path: &str,
     depth: usize,
-) -> Result<Option<(Arc<Index>, String)>, BackendError> {
+) -> Result<Resolution, BackendError> {
     if depth > 8 {
-        return Ok(None);
+        return Ok(Resolution::Missing { reexport: None });
     }
     let index = cache.get(package)?;
     let mut key = String::new();
     let mut rest = path;
     while !rest.is_empty() {
         let Some(parent) = index.entries.get(&key) else {
-            return Ok(None);
+            return Ok(Resolution::Missing { reexport: None });
         };
         let (name, tail) = split(rest);
         if let Some(target) = parent.children.get(name) {
@@ -49,25 +87,35 @@ fn resolve(
         }
         // Follow the exact resolved dependency edge, including renamed and
         // version-disambiguated crates. A glob forwards the whole remaining path.
+        let mut reexport = parent.unresolved.get(name).cloned();
         for export in &parent.external {
             if export.alias.as_deref().is_some_and(|alias| alias != name) {
                 continue;
             }
-            if let Some((dep, prefix)) = forward(graph, package, export) {
+            let target = forward(graph, package, export);
+            if export.alias.is_some() && (tail.is_empty() || target.is_none()) {
+                reexport.get_or_insert_with(|| export.target.clone());
+            }
+            if let Some((dep, prefix)) = target {
                 let suffix = if export.alias.is_some() { tail } else { rest };
                 let path = if suffix.is_empty() {
                     prefix
                 } else {
                     join(&prefix, suffix)
                 };
-                if let Some(found) = resolve(cache, graph, dep, &path, depth + 1)? {
-                    return Ok(Some(found));
+                match resolve(cache, graph, dep, &path, depth + 1)? {
+                    found @ Resolution::Found(..) => return Ok(found),
+                    Resolution::Missing { reexport: nested } => reexport = reexport.or(nested),
                 }
             }
         }
-        return Ok(None);
+        return Ok(Resolution::Missing { reexport });
     }
-    Ok(index.entries.contains_key(&key).then_some((index, key)))
+    Ok(if index.entries.contains_key(&key) {
+        Resolution::Found(index, key)
+    } else {
+        Resolution::Missing { reexport: None }
+    })
 }
 
 fn card(
@@ -158,6 +206,9 @@ fn suggest(query: &str, paths: impl IntoIterator<Item = String>) -> Vec<String> 
     let needle = query.rsplit("::").next().unwrap_or_default().to_lowercase();
     let mut scores = Vec::new();
     for path in paths {
+        if path == query {
+            continue;
+        }
         let name = path.rsplit("::").next().unwrap_or_default().to_lowercase();
         let prefix = name
             .chars()
@@ -183,7 +234,7 @@ fn suggest(query: &str, paths: impl IntoIterator<Item = String>) -> Vec<String> 
 }
 
 pub fn item(
-    cache: &Cache,
+    cache: &mut Lookup<'_>,
     graph: &Graph,
     path: &str,
     max: usize,
@@ -196,7 +247,7 @@ pub fn item(
         suggestions: Vec::new(),
         note: None,
     };
-    let (name, rest) = split(path);
+    let (name, rest) = split(clean(path));
     let Some(package) = graph.find(&normalize(name)) else {
         result.suggestions = suggest(
             &normalize(name),
@@ -209,30 +260,66 @@ pub fn item(
         result.note = Some(NO_SRC.into());
         return Ok(result);
     }
-    if let Some((index, key)) = resolve(cache, graph, package, rest, 0)? {
-        let path = if rest.is_empty() {
-            package.name.clone()
-        } else {
-            join(&package.name, rest)
-        };
-        result.found = true;
-        result.item = Some(card(package, path, &index, &index.entries[&key], max, full));
-    } else {
-        let index = cache.get(package)?;
-        let candidates = paths(&index, &package.name, "").flat_map(|(path, key)| {
-            let aliases = index
-                .entries
-                .get(key)
-                .into_iter()
-                .flat_map(|entry| &entry.external)
-                .filter_map(|export| export.alias.as_ref())
-                .map(|name| join(&path, name))
-                .collect::<Vec<_>>();
-            std::iter::once(path).chain(aliases)
-        });
-        result.suggestions = suggest(rest, candidates);
+    match resolve(cache, graph, package, rest, 0)? {
+        Resolution::Found(index, key) => {
+            let path = if rest.is_empty() {
+                package.name.clone()
+            } else {
+                join(&package.name, rest)
+            };
+            result.found = true;
+            result.item = Some(card(package, path, &index, &index.entries[&key], max, full));
+        }
+        Resolution::Missing { reexport } => {
+            let index = cache.get(package)?;
+            if let Some(target) = reexport {
+                result.note = Some(format!(
+                    "Item is re-exported from {target} (possibly macro-generated); try rust_context search_api"
+                ));
+            }
+            let candidates = paths(&index, &package.name, "").flat_map(|(path, key)| {
+                let aliases = index
+                    .entries
+                    .get(key)
+                    .into_iter()
+                    .flat_map(|entry| &entry.external)
+                    .filter(|export| forward(graph, package, export).is_some())
+                    .filter_map(|export| export.alias.as_ref())
+                    .map(|name| join(&path, name))
+                    .collect::<Vec<_>>();
+                std::iter::once(path).chain(aliases)
+            });
+            result.suggestions = suggest(&join(&package.name, rest), candidates);
+        }
     }
     Ok(result)
+}
+
+pub fn items(
+    cache: &Cache,
+    workspace: &Graph,
+    stdlib: &Graph,
+    paths: Vec<String>,
+    max: usize,
+    full: bool,
+) -> Result<DocsItemsResponse, BackendError> {
+    let mut lookup = Lookup::new(cache);
+    let mut items = Vec::with_capacity(paths.len());
+    for path in paths {
+        let graph = if is_std(&path) { stdlib } else { workspace };
+        let reply = item(&mut lookup, graph, &path, max, full)?;
+        items.push(DocsItemsEntry {
+            path,
+            found: reply.found,
+            item: reply.item,
+            suggestions: reply.suggestions,
+            note: reply.note,
+        });
+    }
+    Ok(DocsItemsResponse {
+        revision_id: 0,
+        items,
+    })
 }
 
 // Breadth-first traversal prefers the shortest API path. Visit a re-exported
@@ -328,6 +415,7 @@ pub fn search(
     terms: &[String],
     scoped: bool,
 ) -> Result<Vec<Ranked>, BackendError> {
+    let mut cache = Lookup::new(cache);
     let index = cache.get(package)?;
     let mut best = BTreeMap::new();
     for (path, key) in paths(&index, &package.name, "") {
@@ -359,7 +447,7 @@ pub fn search(
                     continue;
                 }
             }
-            if let Some((external, key)) = resolve(cache, graph, dep, &prefix, 1)? {
+            if let Resolution::Found(external, key) = resolve(&mut cache, graph, dep, &prefix, 1)? {
                 // A named export includes the item; a glob includes only its children.
                 for (p, k) in paths(&external, base, &key).skip(usize::from(alias.is_none())) {
                     if let Some(entry) = external.entries.get(k)

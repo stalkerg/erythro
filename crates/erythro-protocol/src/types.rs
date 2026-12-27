@@ -563,6 +563,17 @@ pub struct LocationItem {
     pub preview: Option<String>,
 }
 
+/// Concrete single-range text edit returned by semantic rename (1-based line and column).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextEditItem {
+    pub file: String,
+    pub line_start: u32,
+    pub col_start: u32,
+    pub line_end: u32,
+    pub col_end: u32,
+    pub new_text: String,
+}
+
 /// Snapshot of a workspace's watched files used for `fs-sync barrier` and optimistic validation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {

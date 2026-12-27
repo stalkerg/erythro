@@ -9,8 +9,9 @@ use erythro_protocol::{BackendError, DocEntrySummary, DocItemKind as Kind};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::Files;
+use crate::macros::{Budget, Scope};
 use crate::metadata::Package;
-use crate::parser::{Decl, Export, Implementation, Module, summary};
+use crate::parser::{self, Decl, Event, Export, Implementation, Module, Submodule, summary};
 
 #[derive(Serialize, Deserialize)]
 pub struct Entry {
@@ -23,6 +24,9 @@ pub struct Entry {
     pub fields: Vec<DocEntrySummary>,
     pub traits: Vec<String>,
     pub external: Vec<Export>,
+    /// Retained only to explain a miss, never advertised as a public child.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unresolved: BTreeMap<String, String>,
 }
 
 impl Entry {
@@ -36,6 +40,7 @@ impl Entry {
             fields: Vec::new(),
             traits: Vec::new(),
             external: Vec::new(),
+            unresolved: BTreeMap::new(),
         }
     }
 }
@@ -53,6 +58,15 @@ pub fn join(parent: &str, name: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Location<'a> {
+    file: &'a Path,
+    dir: &'a Path,
+    path_dir: &'a Path,
+    depth: usize,
+    macro_depth: usize,
+}
+
 struct Builder<'a> {
     base: &'a Path,
     files: &'a mut Files,
@@ -62,6 +76,7 @@ struct Builder<'a> {
     exports: Vec<(String, Export)>,
     implementations: Vec<(String, String, Implementation)>,
     remaining: usize,
+    macros: Scope,
 }
 
 impl Index {
@@ -81,6 +96,7 @@ impl Index {
             implementations: Vec::new(),
             index: Self::default(),
             remaining: 4096,
+            macros: Scope::default(),
         };
         let source = builder.source(&package.src);
         builder.index.entries.insert(
@@ -93,7 +109,18 @@ impl Index {
             ),
         );
         let dir = package.src.parent().unwrap_or(&package.base);
-        builder.module("", &root, &package.src, dir, dir, 0);
+        builder.module(
+            "",
+            &root,
+            Location {
+                file: &package.src,
+                dir,
+                path_dir: dir,
+                depth: 0,
+                macro_depth: 0,
+            },
+            &mut Budget::default(),
+        );
         builder.link();
         Ok(builder.index)
     }
@@ -181,20 +208,8 @@ impl Builder<'_> {
         key
     }
 
-    fn module(
-        &mut self,
-        key: &str,
-        module: &Module,
-        file: &Path,
-        dir: &Path,
-        path_dir: &Path,
-        depth: usize,
-    ) {
-        if depth > 32 || self.remaining == 0 {
-            return;
-        }
-        self.remaining -= 1;
-        let source = self.source(file);
+    fn module(&mut self, key: &str, module: &Module, loc: Location<'_>, budget: &mut Budget) {
+        let source = self.source(loc.file);
         for decl in &module.items {
             self.insert(key, decl, &source, true);
         }
@@ -206,69 +221,130 @@ impl Builder<'_> {
                 .iter()
                 .map(|i| (key.to_owned(), source.clone(), i.clone())),
         );
-        for call in &module.calls {
-            if let Some(body) = module.definitions.get(call) {
-                self.module(key, body, file, dir, path_dir, depth + 1);
-            }
-        }
-
-        for child in &module.modules {
-            let name = child.decl.name.trim_start_matches("r#");
-            let subkey = self.insert(key, &child.decl, &source, child.public);
-            let explicit = child.path.as_ref().map(|p| path_dir.join(p));
-            if let Some(inline) = &child.inline {
-                let next = explicit.unwrap_or_else(|| dir.join(name));
-                self.module(&subkey, inline, file, &next, &next, depth + 1);
-                continue;
-            }
-            let (path, next) = if let Some(path) = explicit {
-                let Some(parent) = path.parent() else {
-                    continue;
-                };
-                (path.clone(), parent.to_owned())
-            } else {
-                let flat = dir.join(format!("{name}.rs"));
-                let next = dir.join(name);
-                let path = if self.files.exists(&flat) {
-                    flat
-                } else {
-                    next.join("mod.rs")
-                };
-                (path, next)
-            };
-            // The same file may be declared twice in mutually exclusive
-            // cfg branches, or deliberately reused under two different names.
-            if !self.visited.insert((path.clone(), subkey.clone())) {
-                continue;
-            }
-            let Some(sub) = self.files.load(&path) else {
-                continue;
-            };
-            let Ok(path) = path.canonicalize() else {
-                continue;
-            };
-            if !self.active.insert(path.clone()) {
-                continue;
-            }
-            if let Some(entry) = self.index.entries.get_mut(&subkey) {
-                if !entry.docs.is_empty() && !sub.docs.is_empty() {
-                    entry.docs.push_str("\n\n");
+        for event in &module.events {
+            match event {
+                Event::Define {
+                    name,
+                    rules,
+                    exported,
+                } => self.macros.define(name, rules, *exported),
+                Event::Invoke { name, args, line } => {
+                    let tokens = self.macros.expand(name, args, loc.macro_depth, budget);
+                    if let Some(expanded) = parser::expanded(tokens, *line) {
+                        self.module(
+                            key,
+                            &expanded,
+                            Location {
+                                macro_depth: loc.macro_depth + 1,
+                                ..loc
+                            },
+                            budget,
+                        );
+                    }
                 }
-                entry.docs.push_str(&sub.docs);
-            }
-            if child.macro_use {
-                for call in &module.calls {
-                    if !module.definitions.contains_key(call)
-                        && let Some(body) = sub.definitions.get(call)
-                    {
-                        self.module(key, body, &path, dir, path_dir, depth + 1);
+                Event::Module(child) => {
+                    // #[macro_use] extends the parent's textual scope. A normal
+                    // module inherits but does not leak its own definitions.
+                    if !child.macro_use {
+                        self.macros.enter();
+                    }
+                    let subkey = self.insert(key, &child.decl, &source, child.public);
+                    self.submodule(
+                        &subkey,
+                        child,
+                        Location {
+                            depth: loc.depth + 1,
+                            ..loc
+                        },
+                        budget,
+                    );
+                    if !child.macro_use {
+                        self.macros.leave();
                     }
                 }
             }
-            let path_dir = path.parent().unwrap_or(&next);
-            self.module(&subkey, &sub, &path, &next, path_dir, depth + 1);
-            self.active.remove(&path);
         }
+    }
+
+    fn submodule(
+        &mut self,
+        subkey: &str,
+        child: &Submodule,
+        loc: Location<'_>,
+        budget: &mut Budget,
+    ) {
+        if loc.depth > 32 || self.remaining == 0 {
+            return;
+        }
+        self.remaining -= 1;
+        let name = child.decl.name.trim_start_matches("r#");
+        let dir = loc.dir;
+        let explicit = child.path.as_ref().map(|p| loc.path_dir.join(p));
+        if let Some(inline) = &child.inline {
+            let next = explicit.unwrap_or_else(|| dir.join(name));
+            self.module(
+                subkey,
+                inline,
+                Location {
+                    dir: &next,
+                    path_dir: &next,
+                    ..loc
+                },
+                budget,
+            );
+            return;
+        }
+        let (path, next) = if let Some(path) = explicit {
+            let Some(parent) = path.parent() else {
+                return;
+            };
+            (path.clone(), parent.to_owned())
+        } else {
+            let flat = dir.join(format!("{name}.rs"));
+            let next = dir.join(name);
+            let path = if self.files.exists(&flat) {
+                flat
+            } else {
+                next.join("mod.rs")
+            };
+            (path, next)
+        };
+        // The same file may be declared twice in mutually exclusive
+        // cfg branches, or deliberately reused under two different names.
+        if !self.visited.insert((path.clone(), subkey.to_owned())) {
+            return;
+        }
+        let Some(sub) = self.files.load(&path) else {
+            return;
+        };
+        let Ok(path) = path.canonicalize() else {
+            return;
+        };
+        if !self.active.insert(path.clone()) {
+            return;
+        }
+        if let Some(entry) = self.index.entries.get_mut(subkey) {
+            if !entry.docs.is_empty() && !sub.docs.is_empty() {
+                entry.docs.push_str("\n\n");
+            }
+            entry.docs.push_str(&sub.docs);
+        }
+        let path_dir = path.parent().unwrap_or(&next);
+        self.module(
+            subkey,
+            &sub,
+            Location {
+                file: &path,
+                dir: &next,
+                path_dir,
+                macro_depth: 0,
+                ..loc
+            },
+            // A generated mod declaration can load a real file. Calls inside
+            // that file are separate source invocations with their own limits.
+            &mut Budget::default(),
+        );
+        self.active.remove(&path);
     }
 
     fn link(&mut self) {
@@ -303,13 +379,19 @@ impl Builder<'_> {
             }
         }
         for (key, export) in self.exports.drain(..) {
-            if self.index.local(&key, &export.target).is_none() {
-                self.index
-                    .entries
-                    .get_mut(&key)
-                    .unwrap()
-                    .external
-                    .push(export);
+            if self.index.local(&key, &export.target).is_some() {
+                continue;
+            }
+            let first = export.target.split("::").next().unwrap_or_default();
+            let local = matches!(first, "crate" | "self" | "super")
+                || self.index.local(&key, first).is_some();
+            let entry = self.index.entries.get_mut(&key).unwrap();
+            if local {
+                if let Some(name) = export.alias {
+                    entry.unresolved.insert(name, export.target);
+                }
+            } else {
+                entry.external.push(export);
             }
         }
         for (key, source, item) in std::mem::take(&mut self.implementations) {

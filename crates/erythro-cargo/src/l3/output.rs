@@ -37,6 +37,23 @@ fn nextest_name(name: &str) -> (&str, &str) {
 }
 
 impl Nextest {
+    pub fn uncaptured_line(&mut self, line: &str) {
+        // With --nocapture, nextest forwards arbitrary test stdout alongside
+        // its own events. Only parse the libtest-json records.
+        if !line.starts_with(r#"{"type":"#) {
+            return;
+        }
+        // nextest 0.9.154 emits a literal newline before the closing quote
+        // of this placeholder. Omit it so the failure uses the stderr tail.
+        if let Some(prefix) =
+            line.strip_suffix(r#","stdout":"(stdout not captured)\n(stderr not captured)"#)
+        {
+            self.line(&format!("{prefix}}}"));
+        } else {
+            self.line(line);
+        }
+    }
+
     pub fn line(&mut self, line: &str) {
         if line.is_empty() {
             return;
@@ -129,12 +146,22 @@ pub(super) struct Libtest {
     tests: Vec<TestCaseResult>,
     suites: Vec<usize>,
     capture: Option<usize>,
+    serial_uncaptured: bool,
+    pending: Option<String>,
 }
 
 impl Libtest {
+    pub fn new(serial_uncaptured: bool) -> Self {
+        Self {
+            serial_uncaptured,
+            ..Self::default()
+        }
+    }
+
     pub fn line(&mut self, line: &str) {
         if line == "failures:" || line.starts_with("test result:") {
             self.capture = None;
+            self.pending = None;
         } else if let Some(name) = line
             .strip_prefix("---- ")
             .and_then(|s| s.strip_suffix(" stdout ----"))
@@ -155,13 +182,21 @@ impl Libtest {
         } else if let Some((name, result)) = line
             .strip_prefix("test ")
             .and_then(|s| s.rsplit_once(" ... "))
+            .or_else(|| self.pending.as_deref().map(|name| (name, line)))
         {
             let status = match result {
                 "ok" => TestOutcome::Passed,
                 "FAILED" => TestOutcome::Failed,
                 "TIMEOUT" | "timed out" => TestOutcome::TimedOut,
                 _ if result.starts_with("ignored") => TestOutcome::Skipped,
-                _ => return,
+                _ => {
+                    // In serial --nocapture mode, the harness prints the name
+                    // before running the test, then its status after stdout.
+                    if self.serial_uncaptured && self.pending.is_none() {
+                        self.pending = Some(name.into());
+                    }
+                    return;
+                }
             };
             self.tests.push(TestCaseResult {
                 binary_id: String::new(),
@@ -171,6 +206,7 @@ impl Libtest {
                 duration_ms: 0,
                 failure_tail: None,
             });
+            self.pending = None;
         }
     }
 
@@ -205,6 +241,23 @@ pub(super) fn binary_id(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncaptured_output_does_not_hide_failure_events() {
+        let mut output = Nextest::default();
+        for line in [
+            "running 1 test",
+            "test failing ... FAILED",
+            r#"{"type":"test","event":"failed","name":"pkg$failing","stdout":"(stdout not captured)\n(stderr not captured)"#,
+            r#""}"#,
+        ] {
+            output.uncaptured_line(line);
+        }
+        assert!(!output.malformed);
+        assert_eq!(output.tests.len(), 1);
+        assert_eq!(output.tests[0].status, TestOutcome::Failed);
+        assert_eq!(output.tests[0].name, "failing");
+    }
 
     #[test]
     fn parses_nextest_events_and_timeouts() {

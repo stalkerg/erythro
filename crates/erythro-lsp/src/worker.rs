@@ -135,6 +135,7 @@ pub struct LspWorker {
     outgoing: mpsc::Sender<Outbound>,
     sync_lock: AsyncMutex<()>,
     pull_diagnostics: bool,
+    pub encoding: mapping::PositionEncoding,
     shutdown: watch::Sender<()>,
     supervisor: Mutex<Option<JoinHandle<io::Result<()>>>>,
 }
@@ -164,6 +165,31 @@ impl Drop for Pending<'_> {
 
 fn notification(method: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0", "method":method, "params":params})
+}
+
+/// Only MethodNotFound is optional. A successful null result is still Some(Null).
+fn request_result(method: &str, mut response: Value) -> Result<Option<Value>, BackendError> {
+    if let Some(error) = response.get("error") {
+        let code = error["code"].as_i64();
+        if code == Some(-32601) {
+            return Ok(None);
+        }
+        // RA uses InvalidParams for an unrenameable token. This is a
+        // rejected refactoring, not an unavailable semantic worker.
+        if matches!(method, "textDocument/prepareRename" | "textDocument/rename")
+            && matches!(code, Some(-32602 | -32803))
+        {
+            let message = error["message"].as_str().unwrap_or("rename failed");
+            return Err(BackendError::Execution(message.to_owned()));
+        }
+        return Err(BackendError::SemanticUnavailable(format!(
+            "{method}: {error}"
+        )));
+    }
+    let result = response.get_mut("result").ok_or_else(|| {
+        BackendError::SemanticUnavailable(format!("{method}: missing LSP result"))
+    })?;
+    Ok(Some(result.take()))
 }
 
 impl LspWorker {
@@ -212,6 +238,7 @@ impl LspWorker {
             outgoing,
             sync_lock: AsyncMutex::new(()),
             pull_diagnostics: false,
+            encoding: mapping::PositionEncoding::Utf16,
             shutdown,
             supervisor: Mutex::new(Some(supervisor)),
         };
@@ -233,6 +260,10 @@ impl LspWorker {
         }
         let provider = &result["capabilities"]["diagnosticProvider"];
         self.pull_diagnostics = provider.is_object() || provider == true;
+        // LSP defaults to UTF-16 when the server omits positionEncoding.
+        if result["capabilities"]["positionEncoding"] == "utf-32" {
+            self.encoding = mapping::PositionEncoding::Utf32;
+        }
         self.notify("initialized", json!({})).await
     }
 
@@ -331,6 +362,16 @@ impl LspWorker {
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, BackendError> {
+        self.optional_request(method, params)
+            .await?
+            .ok_or_else(|| BackendError::SemanticUnavailable(format!("{method}: method not found")))
+    }
+
+    pub async fn optional_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Option<Value>, BackendError> {
         self.bounded(async {
             loop {
                 let id = self.seq.fetch_add(1, Ordering::Relaxed);
@@ -342,20 +383,13 @@ impl LspWorker {
                     .send((msg, None))
                     .await
                     .map_err(|_| disconnected())?;
-                let mut response = rx.await.map_err(|_| disconnected())?;
-                if let Some(error) = response.get("error") {
-                    // RA can invalidate its analysis snapshot while a query is running.
-                    if matches!(error["code"].as_i64(), Some(-32802..=-32800)) {
-                        sleep(Duration::from_millis(10)).await;
-                        continue;
-                    }
-                    return Err(BackendError::SemanticUnavailable(format!(
-                        "{method}: {error}"
-                    )));
+                let response = rx.await.map_err(|_| disconnected())?;
+                // RA can invalidate its analysis snapshot while a query is running.
+                if matches!(response["error"]["code"].as_i64(), Some(-32802..=-32800)) {
+                    sleep(Duration::from_millis(10)).await;
+                    continue;
                 }
-                return response.get_mut("result").map(Value::take).ok_or_else(|| {
-                    BackendError::SemanticUnavailable(format!("{method}: missing LSP result"))
-                });
+                return request_result(method, response);
             }
         })
         .await
@@ -467,5 +501,23 @@ impl LspWorker {
             Ok(report.as_ref().unwrap().clone())
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_missing_prepare_method_allows_falling_back_to_rename() {
+        let prepare = |response| request_result("textDocument/prepareRename", response);
+        assert_eq!(prepare(json!({"error":{"code":-32601}})).unwrap(), None);
+        assert_eq!(prepare(json!({"result":null})).unwrap(), Some(Value::Null));
+        assert!(matches!(
+            prepare(json!({"error":{"code":-32602,"message":"No references found at position"}})),
+            Err(BackendError::Execution(_))
+        ));
+        assert!(prepare(json!({"error":{"code":-32603}})).is_err());
+        assert!(prepare(json!({})).is_err());
     }
 }

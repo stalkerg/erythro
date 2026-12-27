@@ -2,6 +2,19 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.4.0] - 2026-12-27
+
+### Added
+
+- **Declarative `macro_rules!` documentation expansion (`erythro-docs`)**: bounded expansion of parameterized and recursive `macro_rules!` definitions (such as `oauth2`'s `new_secret_type!`/`new_url_type!` and `bitflags!`) plus evaluation of `concat!` and `stringify!` inside `#[doc = ...]` attributes, enabling direct lookups like `erythro docs oauth2::AccessToken` and `erythro docs oauth2::AccessToken::secret`.
+- **Batch documentation queries (`erythro docs PATH1 PATH2 ...` / MCP `rust_docs { action: "items", paths: [...] }`)**: inspect up to 32 Rust paths in one call sharing a single resolved dependency graph.
+- **Project test hooks & runner options (`.erythro.toml`, `--test-threads`, `--no-hooks`, `-- <extra_args>`)**: trusted workspaces can define `[test]` (`env`, `test_threads`, `nextest_profile`, `extra_args`, `setup`, `teardown` with guaranteed cleanup even on failure or cancellation) in `.erythro.toml`.
+- **Semantic rename (`erythro context rename FILE LINE COL NEW_NAME [--apply]` / MCP `rust_context { kind: "rename" }`)**: compiler-accurate rename previews via `rust-analyzer` (`prepareRename` + `rename`) strictly bounded to the worktree, with opt-in atomic `--apply` and revision/docs refresh.
+
+### Fixed
+
+- **Unresolved re-export suggestions (`erythro-docs`)**: failed lookups no longer echo the exact failed path back as suggestion #1 and instead report when an item is an unexpanded re-export; bumped disk cache version to rebuild stale crate caches automatically.
+
 ## [0.3.2] - 2026-12-27
 
 ### Fixed

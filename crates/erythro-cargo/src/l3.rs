@@ -1,3 +1,4 @@
+mod hooks;
 mod output;
 
 use std::path::PathBuf;
@@ -10,6 +11,7 @@ use tokio::sync::watch;
 
 use crate::CargoBackendConfig;
 use crate::affected::selection_reason;
+use crate::config::{self, TestConfig};
 use crate::lanes::Lease;
 use crate::process::{
     Job, LOG_LIMIT, Stage, append_tail, build_error, cargo_command, lockfile_error,
@@ -189,6 +191,7 @@ async fn run_step(
     job: &mut Job,
     lease: &Lease,
     stage: Stage,
+    nextest_profile: Option<&str>,
 ) -> Result<Step, BackendError> {
     let mut cmd = cargo_command(
         stage,
@@ -198,12 +201,19 @@ async fn run_step(
         lease,
         req.codegen == Some(CodegenKind::Cranelift),
     );
-    if stage != Stage::Nextest || req.filter.is_some() || !req.spec.extra_args.is_empty() {
-        cmd.arg("--");
-    }
-    if stage != Stage::Nextest {
-        cmd.args(["--format", "pretty", "--test-threads"])
-            .arg(req.jobs.max(1).to_string());
+    cmd.env("ERYTHRO_WORKTREE_ROOT", &req.root);
+    let threads = req.test_threads.unwrap_or(req.jobs.max(1));
+    if stage == Stage::Nextest {
+        if let Some(profile) = nextest_profile {
+            cmd.args(["--profile", profile]);
+        }
+        cmd.arg("--test-threads").arg(threads.to_string());
+        if req.filter.is_some() || !req.spec.extra_args.is_empty() {
+            cmd.arg("--");
+        }
+    } else {
+        cmd.args(["--", "--format", "pretty", "--test-threads"])
+            .arg(threads.to_string());
     }
     cmd.args(&req.spec.extra_args);
     if let Some(filter) = &req.filter {
@@ -211,8 +221,13 @@ async fn run_step(
         cmd.arg("--").arg(filter);
     }
 
+    let uncaptured = req
+        .spec
+        .extra_args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--nocapture" | "--no-capture"));
     let mut json = Nextest::default();
-    let mut plain = Libtest::default();
+    let mut plain = Libtest::new(uncaptured && threads == 1);
     let mut binaries = Vec::new();
     let mut locked = false;
     let mut format_error = false;
@@ -221,7 +236,9 @@ async fn run_step(
             &req.job_id,
             &mut cmd,
             |line| {
-                if stage == Stage::Nextest {
+                if stage == Stage::Nextest && uncaptured {
+                    json.uncaptured_line(line);
+                } else if stage == Stage::Nextest {
                     json.line(line);
                 } else {
                     plain.line(line);
@@ -277,6 +294,7 @@ pub(crate) async fn run_l3(
     cancel: watch::Receiver<bool>,
 ) -> Result<L3ExecutionResult, BackendError> {
     let mut job = Job::new(cancel, req.timeout_ms);
+    job.check_running()?;
     let selection = match req.mode {
         TestRunMode::Workspace => {
             req.spec.workspace = true;
@@ -310,6 +328,8 @@ pub(crate) async fn run_l3(
             format!("filter: {filter}")
         }
     };
+    let mut cfg = config::load(&req.root).await?;
+    apply_defaults(&mut req, &mut cfg)?;
     let mut lease = Lease::acquire(config, &req.lane).await?;
     accelerators(&mut req, &mut job, &mut lease).await?;
     let mut fallback_reason = None;
@@ -321,16 +341,20 @@ pub(crate) async fn run_l3(
         fallback_reason = Some("cargo-nextest not found on PATH".into());
         Stage::Test
     };
-    let mut step = run_step(&req, &mut job, &lease, stage).await?;
-    if step.unsupported {
-        fallback_reason = Some("cargo-nextest rejected the libtest-json invocation".into());
-        stage = Stage::Test;
-        step = run_step(&req, &mut job, &lease, stage).await?;
-    }
-    if req.include_doctests && stage != Stage::Doctest && step.error.is_none() {
-        let docs = run_step(&req, &mut job, &lease, Stage::Doctest).await?;
-        step.merge_docs(docs);
-    }
+    let step = hooks::with_hooks(&req, &cfg, &mut job, &lease, async |job| {
+        let mut step = run_step(&req, job, &lease, stage, cfg.nextest_profile.as_deref()).await?;
+        if step.unsupported {
+            fallback_reason = Some("cargo-nextest rejected the libtest-json invocation".into());
+            stage = Stage::Test;
+            step = run_step(&req, job, &lease, stage, None).await?;
+        }
+        if req.include_doctests && stage != Stage::Doctest && step.error.is_none() {
+            let docs = run_step(&req, job, &lease, Stage::Doctest, None).await?;
+            step.merge_docs(docs);
+        }
+        Ok(step)
+    })
+    .await?;
 
     let mut summary = TestSummary {
         duration_ms: job.elapsed_ms(),
@@ -362,4 +386,18 @@ pub(crate) async fn run_l3(
         build_error: step.error,
         log: step.log,
     })
+}
+
+fn apply_defaults(req: &mut L3RunRequest, cfg: &mut TestConfig) -> Result<(), BackendError> {
+    req.test_threads = req.test_threads.or(cfg.test_threads);
+    if req.test_threads == Some(0) {
+        return Err(BackendError::Execution(
+            "test_threads must be a positive integer".into(),
+        ));
+    }
+    cfg.env.append(&mut req.env);
+    req.env = std::mem::take(&mut cfg.env);
+    cfg.extra_args.append(&mut req.spec.extra_args);
+    req.spec.extra_args = std::mem::take(&mut cfg.extra_args);
+    Ok(())
 }

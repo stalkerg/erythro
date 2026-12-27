@@ -135,6 +135,8 @@ impl Sandbox {
             timeout_ms: Some(60_000),
             linker: None,
             codegen: None,
+            test_threads: None,
+            no_hooks: false,
         }
     }
 
@@ -224,6 +226,7 @@ async fn affected_falls_back_for_ambiguous_or_graph_changing_inputs() -> Result<
     for path in [
         "Cargo.toml",
         "Cargo.lock",
+        ".erythro.toml",
         ".cargo/config",
         ".cargo/config.toml",
         "crates/leaf-a/.cargo/config.local",
@@ -742,6 +745,8 @@ async fn l3_deadline_is_enforced_even_without_cancel_sender() -> Result<()> {
     Ok(())
 }
 
+#[path = "backend/hooks.rs"]
+mod hooks;
 #[path = "backend/targets.rs"]
 mod targets;
 #[path = "backend/verification.rs"]

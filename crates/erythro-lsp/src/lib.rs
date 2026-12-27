@@ -89,16 +89,16 @@ impl RustAnalyzerBackend {
         file: &Path,
         line: u32,
         col: u32,
-    ) -> Result<(Arc<LspWorker>, Value), BackendError> {
+    ) -> Result<(Arc<LspWorker>, Value, Arc<str>), BackendError> {
         if line == 0 || col == 0 {
             return Err(BackendError::Execution(
                 "line and column must be one-based".into(),
             ));
         }
         let worker = self.ready(id, root).await?;
-        let uri = worker.sync_file(file).await?;
+        let (uri, text) = worker.sync_source(file).await?;
         let params = source::params(&uri, (line, col));
-        Ok((worker, params))
+        Ok((worker, params, text))
     }
 
     /// Called under `lifecycle`. Evict stopped sessions first, then the least recently used.
@@ -316,7 +316,7 @@ impl SemanticBackend for RustAnalyzerBackend {
         line: u32,
         col: u32,
     ) -> Result<ContextSymbolResponse, BackendError> {
-        let (worker, params) = self.at_position(worktree_id, root, file, line, col).await?;
+        let (worker, params, _) = self.at_position(worktree_id, root, file, line, col).await?;
         let (hover, definition, references) = tokio::try_join!(
             worker.request("textDocument/hover", params.clone()),
             worker.request("textDocument/definition", params.clone()),
@@ -343,7 +343,7 @@ impl SemanticBackend for RustAnalyzerBackend {
         col: u32,
         limit: usize,
     ) -> Result<Vec<LocationItem>, BackendError> {
-        let (worker, params) = self.at_position(worktree_id, root, file, line, col).await?;
+        let (worker, params, _) = self.at_position(worktree_id, root, file, line, col).await?;
         let result = find_references(&worker, params).await?;
         Ok(mapping::locations(worker.root(), &result, limit).await)
     }
@@ -357,7 +357,7 @@ impl SemanticBackend for RustAnalyzerBackend {
         col: u32,
         limit: usize,
     ) -> Result<Vec<LocationItem>, BackendError> {
-        let (worker, params) = self.at_position(worktree_id, root, file, line, col).await?;
+        let (worker, params, _) = self.at_position(worktree_id, root, file, line, col).await?;
         let result = worker
             .request("textDocument/implementation", params)
             .await?;
@@ -372,12 +372,53 @@ impl SemanticBackend for RustAnalyzerBackend {
         line: u32,
         col: u32,
     ) -> Result<ContextExpandMacroResponse, BackendError> {
-        let (worker, params) = self.at_position(worktree_id, root, file, line, col).await?;
+        let (worker, params, _) = self.at_position(worktree_id, root, file, line, col).await?;
         let result = worker.request("rust-analyzer/expandMacro", params).await?;
         Ok(ContextExpandMacroResponse {
             revision_id: 0,
             name: result["name"].as_str().map(str::to_owned),
             expanded: result["expansion"].as_str().map(str::to_owned),
+        })
+    }
+
+    async fn rename(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+        line: u32,
+        col: u32,
+        new_name: &str,
+    ) -> Result<ContextRenameResponse, BackendError> {
+        if new_name.is_empty()
+            || new_name
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(BackendError::Execution("invalid rename target".into()));
+        }
+        let (worker, mut params, text) =
+            self.at_position(worktree_id, root, file, line, col).await?;
+        let encoding = worker.encoding;
+        params["position"]["character"] = json!(encoding.rename_column(&text, (line, col))? - 1);
+        let old_name = match worker
+            .optional_request("textDocument/prepareRename", params.clone())
+            .await?
+        {
+            Some(result) => mapping::prepared_name(&result, &text, encoding)?,
+            None => None,
+        };
+        params["newName"] = json!(new_name);
+        let result = worker.request("textDocument/rename", params).await?;
+        let edits = mapping::workspace_edits(worker.root(), &result, encoding).await?;
+        let files_changed = edits.chunk_by(|a, b| a.file == b.file).count();
+        Ok(ContextRenameResponse {
+            revision_id: 0,
+            old_name,
+            new_name: new_name.to_owned(),
+            applied: false,
+            files_changed,
+            edits,
         })
     }
 

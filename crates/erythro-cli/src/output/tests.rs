@@ -226,6 +226,31 @@ fn compact_navigation_and_effects_preserve_locations_and_incompleteness() {
 }
 
 #[test]
+fn rename_reports_exact_edits_and_distinguishes_preview_from_apply() {
+    let mut raw = json!({
+        "revision_id":7,"new_name":"load","old_name":"read","files_changed":1,
+        "edits":[{"file":"lib.rs","line_start":3,"col_start":5,"line_end":3,"col_end":9,
+                  "new_text":"load: read"}]
+    });
+    for applied in [false, true] {
+        raw["applied"] = json!(applied);
+        let v = compact("context.rename", raw.clone()).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "applied":applied,"rev":7,"new":"load","old":"read","files":1,
+                "edits":["lib.rs:3:5-3:9 => \"load: read\""]
+            })
+        );
+        let text = pretty("context.rename", raw.clone()).unwrap();
+        assert!(text.contains(if applied { "Applied" } else { "Dry run" }));
+        assert_eq!(text.contains("--apply"), !applied);
+        assert!(text.contains("read → load") && text.contains("lib.rs:3:5-3:9"));
+        assert!(text.contains("load: read"));
+    }
+}
+
+#[test]
 fn docs_capabilities_keep_verdict_rules_tool_status_and_the_active_toolchain() {
     let raw = json!({
         "revision_id":11,"erythro_version":"0.3.0","trusted":true,
@@ -375,6 +400,43 @@ fn docs_item_preserves_signature_documentation_members_and_truncation() {
         "Clone",
         "Debug",
         "Truncated",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn docs_batch_shares_one_revision_and_keeps_ordered_hits_misses_and_aliases() {
+    let raw = json!({
+        "revision_id":8, "items":[
+            {"path":"api::Sender","found":true,"item":{
+                "kind":"struct","path":"queue::Sender","crate_name":"queue","crate_version":"1.0.0",
+                "origin":"dependency","signature":"pub struct Sender<T>","docs":"Sends values."
+            }},
+            {"path":"queue::Missing","found":false,"suggestions":["queue::Receiver"],"note":"Not exported."}
+        ]
+    });
+    let v = compact("docs.items", raw.clone()).unwrap();
+    assert_eq!(
+        v,
+        json!({
+            "rev":8, "items":[
+                {"query":"api::Sender","path":"queue::Sender","found":true,"kind":"struct",
+                 "crate":"queue@1.0.0","origin":"dependency","sig":"pub struct Sender<T>","docs":"Sends values."},
+                {"path":"queue::Missing","found":false,"suggestions":["queue::Receiver"],"note":"Not exported."}
+            ]
+        })
+    );
+    let text = pretty("docs.items", raw).unwrap();
+    for expected in [
+        "2 lookups @ 8",
+        "[1] api::Sender",
+        "queue::Sender",
+        "pub struct Sender<T>",
+        "Sends values.",
+        "[2] queue::Missing: Item not found.",
+        "queue::Receiver",
+        "Not exported.",
     ] {
         assert!(text.contains(expected), "{text}");
     }

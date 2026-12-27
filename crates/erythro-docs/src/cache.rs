@@ -18,7 +18,7 @@ use crate::parser::{self, Module};
 
 const MAX_FILE: u64 = 2 * 1024 * 1024;
 const MAX_INDEX: u64 = 64 * 1024 * 1024;
-const SCHEMA: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 struct ParsedFile {
     hash: blake3::Hash,
@@ -250,7 +250,7 @@ impl Cache {
         // Registry and git package IDs pin immutable sources. Unlike those IDs,
         // a path package's version need not change when a module is edited.
         let mut hash = blake3::Hasher::new();
-        hash.update(&SCHEMA.to_le_bytes());
+        hash.update(&CACHE_VERSION.to_le_bytes());
         hash.update(package.id.as_bytes());
         let mut include = |path: &Path| {
             hash.update(path.as_os_str().as_encoded_bytes());

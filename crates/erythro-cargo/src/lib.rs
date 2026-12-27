@@ -1,6 +1,7 @@
 //! Cargo execution, toolchain resolution, fs-sync barrier, artifact lanes, and process-tree memory tracking.
 
 mod affected;
+mod config;
 mod fs_sync;
 mod l2;
 mod l3;

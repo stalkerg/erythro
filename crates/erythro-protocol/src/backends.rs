@@ -79,6 +79,8 @@ pub struct L3RunRequest {
     pub timeout_ms: Option<u64>,
     pub linker: Option<LinkerKind>,
     pub codegen: Option<CodegenKind>,
+    pub test_threads: Option<usize>,
+    pub no_hooks: bool,
 }
 
 /// Parameters for executing an L4 deep verification run.
@@ -336,6 +338,21 @@ pub trait SemanticBackend: Send + Sync {
             "effects inspection not implemented".into(),
         ))
     }
+
+    /// Semantically rename a symbol via `rust-analyzer` (`textDocument/rename`), returning exact edits.
+    async fn rename(
+        &self,
+        _worktree_id: &str,
+        _root: &Path,
+        _file: &Path,
+        _line: u32,
+        _col: u32,
+        _new_name: &str,
+    ) -> Result<ContextRenameResponse, BackendError> {
+        Err(BackendError::SemanticUnavailable(
+            "semantic rename not implemented".into(),
+        ))
+    }
 }
 
 /// Incremental workspace, `Cargo.lock` dependency, stdlib, and self-capability documentation backend.
@@ -372,6 +389,35 @@ pub trait DocsBackend: Send + Sync {
         max_children: usize,
         include_full_docs: bool,
     ) -> Result<DocsItemResponse, BackendError>;
+
+    /// Batch-inspect multiple Rust paths in one request, sharing the resolved graph and cache.
+    async fn get_items(
+        &self,
+        root: &Path,
+        env: &BTreeMap<String, String>,
+        toolchain: &ToolchainIdentity,
+        paths: &[String],
+        max_children: usize,
+        include_full_docs: bool,
+    ) -> Result<DocsItemsResponse, BackendError> {
+        let mut items = Vec::with_capacity(paths.len());
+        for path in paths {
+            let reply = self
+                .get_item(root, env, toolchain, path, max_children, include_full_docs)
+                .await?;
+            items.push(DocsItemsEntry {
+                path: path.clone(),
+                found: reply.found,
+                item: reply.item,
+                suggestions: reply.suggestions,
+                note: reply.note,
+            });
+        }
+        Ok(DocsItemsResponse {
+            revision_id: 0,
+            items,
+        })
+    }
 
     /// Search across item names, signatures, and doc comments.
     #[allow(clippy::too_many_arguments)]

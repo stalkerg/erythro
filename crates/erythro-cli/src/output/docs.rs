@@ -99,7 +99,38 @@ fn doc_text(item: &DocItemDetail) -> Option<&str> {
 }
 
 pub(super) fn item(r: DocsItemResponse) -> Value {
-    let mut out = if let Some(i) = r.item {
+    let mut out = card(r.found, r.item, r.suggestions, r.note);
+    out["rev"] = json!(r.revision_id);
+    out
+}
+
+pub(super) fn items(r: DocsItemsResponse) -> Value {
+    let cards = r
+        .items
+        .into_iter()
+        .map(|entry| {
+            let mut out = card(entry.found, entry.item, entry.suggestions, entry.note);
+            // Keep misses identifiable, and preserve both paths for re-exports.
+            if out["path"].is_null() {
+                out["path"] = Value::String(entry.path);
+            } else if out["path"] != entry.path {
+                out["query"] = Value::String(entry.path);
+            }
+            out
+        })
+        .collect();
+    let mut out = json!({"rev":r.revision_id});
+    out["items"] = Value::Array(cards);
+    out
+}
+
+fn card(
+    found: bool,
+    item: Option<DocItemDetail>,
+    suggestions: Vec<String>,
+    note: Option<String>,
+) -> Value {
+    let mut out = if let Some(i) = item {
         json!({
             "kind":i.kind, "path":i.path, "crate":format!("{}@{}", i.crate_name, i.crate_version),
             "origin":i.origin, "sig":i.signature, "at":i.source, "docs":doc_text(&i),
@@ -109,10 +140,9 @@ pub(super) fn item(r: DocsItemResponse) -> Value {
     } else {
         json!({})
     };
-    out["rev"] = json!(r.revision_id);
-    out["found"] = json!(r.found);
-    out["suggestions"] = json!(r.suggestions);
-    out["note"] = json!(r.note);
+    out["found"] = json!(found);
+    out["suggestions"] = json!(suggestions);
+    out["note"] = json!(note);
     sparse(out)
 }
 
@@ -230,7 +260,28 @@ pub(super) fn pretty_crates(text: &mut String, r: DocsCratesResponse) -> fmt::Re
 }
 
 pub(super) fn pretty_item(text: &mut String, r: DocsItemResponse) -> fmt::Result {
-    if let Some(i) = r.item {
+    pretty_card(text, r.item, &r.suggestions, r.note)
+}
+
+pub(super) fn pretty_items(text: &mut String, r: DocsItemsResponse) -> fmt::Result {
+    writeln!(text, "{} lookups @ {}", r.items.len(), r.revision_id)?;
+    for (index, entry) in r.items.into_iter().enumerate() {
+        write!(text, "\n[{}] ", index + 1)?;
+        if entry.item.as_ref().is_none_or(|i| i.path != entry.path) {
+            write!(text, "{}: ", entry.path)?;
+        }
+        pretty_card(text, entry.item, &entry.suggestions, entry.note)?;
+    }
+    Ok(())
+}
+
+fn pretty_card(
+    text: &mut String,
+    item: Option<DocItemDetail>,
+    suggestions: &[String],
+    note: Option<String>,
+) -> fmt::Result {
+    if let Some(i) = item {
         writeln!(
             text,
             "{:?} {} ({}@{}, {:?})",
@@ -257,8 +308,8 @@ pub(super) fn pretty_item(text: &mut String, r: DocsItemResponse) -> fmt::Result
     } else {
         writeln!(text, "Item not found.")?;
     }
-    section(text, "Suggestions", &r.suggestions)?;
-    if let Some(note) = r.note {
+    section(text, "Suggestions", suggestions)?;
+    if let Some(note) = note {
         writeln!(text, "Note: {note}")?;
     }
     Ok(())

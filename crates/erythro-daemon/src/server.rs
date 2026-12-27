@@ -430,6 +430,7 @@ impl Coordinator {
     async fn tests(self: &Arc<Self>, p: TestsRunParams) -> Result<TestsRunResponse> {
         let tree = self.open(&p.ctx).await?;
         let session = pull(&tree, &p.ctx).await?;
+        ensure!(p.test_threads != Some(0), "test_threads must be positive");
         let (snapshot, edits_through) = tree
             .scan_touched(self.server.cargo.as_ref(), &p.touched_paths)
             .await?;
@@ -454,6 +455,7 @@ impl Coordinator {
             ..Default::default()
         };
         let mut spec = tree.check_spec(&check, toolchain.id());
+        spec.extra_args = p.extra_args.clone();
         let selection = if p.mode == Some(TestRunMode::Affected) && p.packages.is_empty() {
             let changed_paths = tree.changed_for_tests().await;
             let selection = self
@@ -605,6 +607,26 @@ impl Coordinator {
         Ok(response)
     }
 
+    async fn docs_items(self: &Arc<Self>, p: DocsItemsParams) -> Result<DocsItemsResponse> {
+        let tree = self.open(&p.ctx).await?;
+        let _session = pull(&tree, &p.ctx).await?;
+        let (revision_id, toolchain) = self.docs_inputs(&tree, &p.ctx).await?;
+        let mut response = self
+            .server
+            .docs
+            .get_items(
+                &tree.root,
+                &p.ctx.env,
+                &toolchain,
+                &p.paths,
+                p.max_children.unwrap_or(60),
+                p.include_full_docs,
+            )
+            .await?;
+        response.revision_id = revision_id;
+        Ok(response)
+    }
+
     async fn docs_search(self: &Arc<Self>, p: DocsSearchParams) -> Result<DocsSearchResponse> {
         let tree = self.open(&p.ctx).await?;
         let _session = pull(&tree, &p.ctx).await?;
@@ -672,6 +694,19 @@ impl Coordinator {
                 result.revision_id = revision_id;
                 to_value(result)?
             }
+            Query::Rename(p) => {
+                ensure!(p.line > 0 && p.col > 0, "positions are 1-based");
+                ensure!(!p.new_name.trim().is_empty(), "new_name must not be empty");
+                let mut result = lsp
+                    .rename(id, root, &p.file, p.line, p.col, &p.new_name)
+                    .await?;
+                result.revision_id = revision_id;
+                result.applied = false;
+                if p.apply {
+                    result = crate::rename::apply(&tree, cargo.as_ref(), result).await?;
+                }
+                to_value(result)?
+            }
             Query::Effects(p) => {
                 let mut result = lsp
                     .inspect_effects(id, root, &p.file, p.line, p.col, p.symbol.as_deref())
@@ -718,6 +753,7 @@ impl Coordinator {
             "docs.capabilities" => to_value(self.docs_capabilities(from_value(params)?).await?)?,
             "docs.crates" => to_value(self.docs_crates(from_value(params)?).await?)?,
             "docs.item" => to_value(self.docs_item(from_value(params)?).await?)?,
+            "docs.items" => to_value(self.docs_items(from_value(params)?).await?)?,
             "docs.search" => to_value(self.docs_search(from_value(params)?).await?)?,
             "build.logs" => {
                 let p: BuildLogsParams = from_value(params)?;
@@ -741,6 +777,7 @@ impl Coordinator {
                     .await?
             }
             "context.expand_macro" => self.context(Query::Expand(from_value(params)?)).await?,
+            "context.rename" => self.context(Query::Rename(from_value(params)?)).await?,
             "effects.inspect" => self.context(Query::Effects(from_value(params)?)).await?,
             _ => bail!(UnknownMethod),
         })
@@ -772,6 +809,7 @@ enum Query {
     References(ContextLocationsParams),
     Implementations(ContextLocationsParams),
     Expand(ContextExpandMacroParams),
+    Rename(ContextRenameParams),
     Effects(EffectsInspectParams),
 }
 
@@ -785,6 +823,7 @@ impl Query {
                 (&p.ctx, std::slice::from_ref(&p.file))
             }
             Self::Expand(p) => (&p.ctx, std::slice::from_ref(&p.file)),
+            Self::Rename(p) => (&p.ctx, std::slice::from_ref(&p.file)),
             Self::Effects(p) => (&p.ctx, std::slice::from_ref(&p.file)),
         }
     }

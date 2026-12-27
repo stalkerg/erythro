@@ -1,22 +1,39 @@
 //! Lower one source file to owned declarations. No syn nodes or spans enter a cache.
 
-use std::collections::HashMap;
+use std::sync::Arc;
 
 use erythro_protocol::DocItemKind as Kind;
 use proc_macro2::{Delimiter, Ident, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
 use serde::{Deserialize, Serialize};
+use syn::parse::{ParseStream, Parser, discouraged::Speculative};
 use syn::{Attribute, Expr, ImplItem, Item, Lit, Meta, TraitItem, Type, UseTree, Visibility};
+
+use crate::macros::{MAX_BYTES, MAX_DEPTH, Rules, shallow};
 
 #[derive(Default)]
 pub struct Module {
     pub docs: String,
     pub items: Vec<Decl>,
-    pub modules: Vec<Submodule>,
     pub exports: Vec<Export>,
     pub implementations: Vec<Implementation>,
-    pub definitions: HashMap<String, Module>,
-    pub calls: Vec<String>,
+    pub events: Vec<Event>,
+}
+
+// Only these declarations interact with lexical macro scope. Keep their exact
+// source order, even when several of them occur on the same line.
+pub enum Event {
+    Module(Box<Submodule>),
+    Define {
+        name: String,
+        rules: Arc<Rules>,
+        exported: bool,
+    },
+    Invoke {
+        name: String,
+        args: String,
+        line: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -58,12 +75,47 @@ fn public(vis: &Visibility) -> bool {
 fn literal(attr: &Attribute, name: &str) -> Option<String> {
     if attr.path().is_ident(name)
         && let Meta::NameValue(value) = &attr.meta
-        && let Expr::Lit(expr) = &value.value
-        && let Lit::Str(s) = &expr.lit
     {
-        return Some(s.value());
+        if name == "doc" {
+            return doc_expr(&value.value, 0);
+        }
+        if let Expr::Lit(expr) = &value.value
+            && let Lit::Str(s) = &expr.lit
+        {
+            return Some(s.value());
+        }
     }
     None
+}
+
+// Evaluate only pure, local built-ins. Never follow include_str! or read env!.
+fn doc_expr(expr: &Expr, depth: usize) -> Option<String> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    match expr {
+        Expr::Lit(lit) => match &lit.lit {
+            Lit::Str(s) => Some(s.value()),
+            Lit::Char(c) => Some(c.value().to_string()),
+            Lit::Bool(b) => Some(b.value.to_string()),
+            Lit::Int(n) => Some(n.base10_digits().to_owned()),
+            Lit::Float(n) => Some(n.base10_digits().to_owned()),
+            _ => None,
+        },
+        Expr::Paren(e) => doc_expr(&e.expr, depth + 1),
+        Expr::Group(e) => doc_expr(&e.expr, depth + 1),
+        Expr::Macro(e) if e.mac.path.is_ident("stringify") => Some(render(&e.mac.tokens)),
+        Expr::Macro(e) if e.mac.path.is_ident("concat") => {
+            let args = e
+                .mac
+                .parse_body_with(
+                    syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated,
+                )
+                .ok()?;
+            args.iter().map(|arg| doc_expr(arg, depth + 1)).collect()
+        }
+        _ => None,
+    }
 }
 
 fn docs(attrs: &[Attribute]) -> String {
@@ -247,7 +299,7 @@ impl Module {
                         sub.collect(items, depth + 1);
                         sub
                     });
-                    self.modules.push(Submodule {
+                    self.events.push(Event::Module(Box::new(Submodule {
                         decl: decl(
                             Kind::Module,
                             &m.ident,
@@ -258,7 +310,7 @@ impl Module {
                         path: m.attrs.iter().find_map(|a| literal(a, "path")),
                         inline,
                         macro_use: m.attrs.iter().any(|a| a.path().is_ident("macro_use")),
-                    });
+                    })));
                     continue;
                 }
                 Item::Struct(s) if public(&s.vis) => {
@@ -359,7 +411,7 @@ impl Module {
                     continue;
                 }
                 Item::Macro(m) => {
-                    self.collect_macro(m, depth);
+                    self.collect_macro(m);
                     continue;
                 }
                 _ => continue,
@@ -368,14 +420,13 @@ impl Module {
         }
     }
 
-    fn collect_macro(&mut self, m: &syn::ItemMacro, depth: usize) {
-        let Some(name) = m.mac.path.get_ident() else {
-            return;
-        };
-        if name == "macro_rules"
+    fn collect_macro(&mut self, m: &syn::ItemMacro) {
+        let path = &m.mac.path;
+        if path.is_ident("macro_rules")
             && let Some(id) = &m.ident
         {
-            if m.attrs.iter().any(|a| a.path().is_ident("macro_export")) {
+            let exported = m.attrs.iter().any(|a| a.path().is_ident("macro_export"));
+            if exported {
                 self.items.push(decl(
                     Kind::Macro,
                     id,
@@ -383,34 +434,67 @@ impl Module {
                     format!("macro_rules! {id}"),
                 ));
             }
-            // Some crates put their entire API in a literal () => { items }
-            // block. Read only that syntax, without executing or expanding macros.
-            if let Some(body) = literal_body(m.mac.tokens.clone()) {
-                self.definitions
-                    .insert(id.to_string(), Self::from_file(body, depth + 1));
-            }
-        } else if m.mac.tokens.is_empty() {
-            self.calls.push(name.to_string());
-        } else if name.to_string().starts_with("cfg_")
-            && let Ok(file) = syn::parse2::<syn::File>(m.mac.tokens.clone())
+            self.events.push(Event::Define {
+                name: id.to_string(),
+                rules: Arc::new(Rules::parse(m.mac.tokens.clone())),
+                exported,
+            });
+        } else if (path.get_ident().is_some()
+            || (path.segments.len() == 2 && path.segments[0].ident == "crate"))
+            && shallow(m.mac.tokens.clone())
         {
-            self.collect(&file.items, depth + 1);
+            let args = m.mac.tokens.to_string();
+            if args.len() <= MAX_BYTES {
+                self.events.push(Event::Invoke {
+                    name: render(path),
+                    args,
+                    line: path.segments[0].ident.span().start().line,
+                });
+            }
+        }
+    }
+
+    fn at_invocation(&mut self, line: usize) {
+        for decl in self
+            .items
+            .iter_mut()
+            .chain(self.implementations.iter_mut().flat_map(|i| &mut i.methods))
+        {
+            decl.line = line;
+            for member in &mut decl.members {
+                member.line = line;
+            }
+        }
+        for event in &mut self.events {
+            match event {
+                Event::Module(child) => {
+                    child.decl.line = line;
+                    if let Some(inline) = &mut child.inline {
+                        inline.at_invocation(line);
+                    }
+                }
+                Event::Invoke { line: origin, .. } => *origin = line,
+                Event::Define { .. } => {}
+            }
         }
     }
 }
 
-fn literal_body(tokens: TokenStream) -> Option<syn::File> {
-    let mut it = tokens.into_iter();
-    if let TokenTree::Group(args) = it.next()?
-        && args.delimiter() == Delimiter::Parenthesis
-        && args.stream().is_empty()
-        && matches!(it.next(), Some(TokenTree::Punct(p)) if p.as_char() == '=')
-        && matches!(it.next(), Some(TokenTree::Punct(p)) if p.as_char() == '>')
-        && let TokenTree::Group(body) = it.next()?
-    {
-        return syn::parse2(body.stream()).ok();
-    }
-    None
+pub fn expanded(tokens: Option<TokenStream>, line: usize) -> Option<Module> {
+    let result = tokens.and_then(|tokens| {
+        if !shallow(tokens.clone()) {
+            return None;
+        }
+        let file = syn::parse2::<syn::File>(tokens.clone())
+            .or_else(|_| recover.parse2(tokens))
+            .ok()?;
+        let mut module = Module::from_file(file, 0);
+        module.at_invocation(line);
+        Some(module)
+    });
+    // Even unsuccessful matches may have allocated source locations.
+    proc_macro2::extra::invalidate_current_thread_spans();
+    result
 }
 
 pub fn parse(text: &str) -> Module {
@@ -426,33 +510,33 @@ pub fn parse(text: &str) -> Module {
 
 // Salvage complete top-level declarations on either side of syntax that syn
 // does not understand, then handle even incomplete token streams line by line.
-fn fallback(text: &str) -> Module {
-    use syn::parse::{ParseStream, Parser, discouraged::Speculative};
-    let recover = |input: ParseStream<'_>| {
-        let attrs = input.call(Attribute::parse_inner)?;
-        let mut items = Vec::new();
-        while !input.is_empty() {
-            let fork = input.fork();
-            if let Ok(item) = fork.parse::<Item>() {
-                input.advance_to(&fork);
-                items.push(item);
-            } else {
-                while !input.is_empty() {
-                    match input.parse::<TokenTree>()? {
-                        TokenTree::Punct(p) if p.as_char() == ';' => break,
-                        TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => break,
-                        _ => {}
-                    }
+fn recover(input: ParseStream<'_>) -> syn::Result<syn::File> {
+    let attrs = input.call(Attribute::parse_inner)?;
+    let mut items = Vec::new();
+    while !input.is_empty() {
+        let fork = input.fork();
+        if let Ok(item) = fork.parse::<Item>() {
+            input.advance_to(&fork);
+            items.push(item);
+        } else {
+            while !input.is_empty() {
+                match input.parse::<TokenTree>()? {
+                    TokenTree::Punct(p) if p.as_char() == ';' => break,
+                    TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => break,
+                    _ => {}
                 }
             }
         }
-        Ok(syn::File {
-            frontmatter: None,
-            shebang: None,
-            attrs,
-            items,
-        })
-    };
+    }
+    Ok(syn::File {
+        frontmatter: None,
+        shebang: None,
+        attrs,
+        items,
+    })
+}
+
+fn fallback(text: &str) -> Module {
     if let Ok(file) = recover.parse_str(text) {
         return Module::from_file(file, 0);
     }
@@ -473,13 +557,16 @@ fn fallback(text: &str) -> Module {
                 for d in part
                     .items
                     .iter_mut()
-                    .chain(part.modules.iter_mut().map(|m| &mut m.decl))
+                    .chain(part.events.iter_mut().filter_map(|event| match event {
+                        Event::Module(m) => Some(&mut m.decl),
+                        _ => None,
+                    }))
                 {
                     d.docs = comments.join("\n");
                     d.line = i + 1;
                 }
                 module.items.extend(part.items);
-                module.modules.extend(part.modules);
+                module.events.extend(part.events);
                 module.exports.extend(part.exports);
             }
             comments.clear();
