@@ -32,7 +32,7 @@
   </g>
 
   <text id="tagline" x="204" y="164" fill="#C9D1D9"
-        font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="500">Rust checks. Code intelligence. No compiler fork.</text>
+        font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="500">Rust feedback at agent speed.</text>
   <text id="levels" x="204" y="198" fill="#8B949E"
         font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14"><tspan fill="#C9D1D9" font-weight="600">L1</tspan> rust-analyzer<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9" fill="#C9D1D9" font-weight="600">L2</tspan> speculative cargo<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9" fill="#C9D1D9" font-weight="600">L3</tspan> affected nextest<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9" fill="#C9D1D9" font-weight="600">L4</tspan> miri/mutants<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9">MCP &amp; CLI</tspan></text>
 </svg>
