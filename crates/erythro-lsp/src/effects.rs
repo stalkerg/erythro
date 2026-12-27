@@ -462,10 +462,9 @@ fn select<'d>(
     let mut candidates = doc.items.iter().filter(|item| {
         symbol.is_none_or(|s| s == item.name)
             && line.is_none_or(|l| {
-                col.map_or_else(
-                    || item.start.0 <= l && l <= item.end.0,
-                    |c| item.contains((l, c)),
-                )
+                col.map_or(item.start.0 <= l && l <= item.end.0, |c| {
+                    item.contains((l, c))
+                })
             })
     });
     let item = if symbol.is_some() {
