@@ -1,6 +1,6 @@
 ---
 name: erythro
-description: Use erythro MCP tools or CLI to check, lint, test, deeply verify and navigate Rust workspaces and their locked dependencies after native edits.
+description: Use erythro MCP tools or CLI to discover Rust capabilities, read local and locked dependency docs, navigate, check, lint, test and deeply verify Rust workspaces.
 ---
 
 # Rust work with erythro
@@ -24,10 +24,14 @@ Use `--pretty` instead of `--full` for a human-readable CLI summary.
 |---|---|---|
 | Local tools, install hints and daemon reachability | CLI only, no trust required | `erythro doctor` |
 | Crates, toolchain, jobs, trust | `rust_workspace`: `overview`, `status`, `trust` | `erythro overview`, `status`, `trust [--untrust]` |
+| Discover erythro, verdict rules and active Rust features | `rust_docs { "action": "capabilities" }`; add `"include_self": false` for Rust only | `erythro docs` or `erythro docs --self`; `erythro docs --rust` |
+| List workspace, locked and standard library crates | `rust_docs`: `action: "crates"` | `erythro docs --crates [--no-deps] [--no-std]` |
+| Crate, module, type or method docs at the exact `Cargo.lock` version | `rust_docs`: `action: "item"`, `path: "tokio::sync::watch::Sender"`, optional `limit` | `erythro docs tokio::sync::watch::Sender [--max-children N]` |
+| Search names, signatures and doc comments | `rust_docs`: `action: "search"`, `query`, optional `crate_name`, `include_std`, `limit` | `erythro docs --search QUERY [--crate NAME] [--std] [--limit N]` |
 | Compile or lint | `rust_check`: `command: "check"` or `"clippy"` | `erythro check [--clippy]` |
 | Fast tests after edits | `rust_test`: `mode: "affected"`, `touched_paths` | `erythro test --mode affected --touched src/lib.rs` |
 | Filtered, crate or workspace tests | `rust_test`: `mode` = `filter`, `crate`, `workspace` | `erythro test --mode filter --filter NAME -p PKG`; `erythro test --mode workspace --doctests` |
-| File outline or locked API lookup | `rust_context`: `outline` + `path`; `search_api` + `query`, `include_deps: true` | `erythro context outline PATH`; `erythro context search QUERY` |
+| File outline or symbol name lookup | `rust_context`: `outline` + `path`; `search_api` + `query`, `include_deps: true` | `erythro context outline PATH`; `erythro context search QUERY` |
 | Symbol, references, implementations, expansion | `rust_context`: `symbol`, `references`, `implementations`, `expand_macro` + `file`, `line`, `col` (1-based) | `erythro context {symbol,refs,impls,expand} FILE LINE COL` |
 | Best-effort effect footprint | `rust_context(kind="effects", file="src/lib.rs", symbol="load")`; optional 1-based `line`, `col` | `erythro effects FILE [--line N --col N] [--symbol NAME]` |
 | Discover harnesses and Miri candidates | `rust_verify`: `action: "discover"`, optional `packages` | `erythro verify discover [-p PKG]` |
@@ -39,6 +43,12 @@ Use `--pretty` instead of `--full` for a human-readable CLI summary.
 
 ## Edit and verify
 
+- Before assuming an API exists, look up its Rust path with `rust_docs` action
+  `item`. If the path is unknown, use `search` first, then pass a hit's `path`
+  to `item`. Search includes dependencies by default; use `include_deps: false`
+  (CLI: `--no-deps`) for workspace-only searches. For standard library docs
+  such as `std::sync::OnceLock`, check `rust_src` and report any install hint.
+  Use `full: true` for unabridged item docs.
 - Edit normally. On the next check or test, pass **all** edited paths in
   `touched_paths` (repeat `--touched PATH`), including manifests and build inputs.
 - For noisy refactors, pass the previous `rev` (full: `current_revision`) as

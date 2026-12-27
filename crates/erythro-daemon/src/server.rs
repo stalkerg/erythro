@@ -19,7 +19,7 @@ use crate::scheduler::{
 use crate::transport;
 use crate::trust::TrustStore;
 use crate::watcher::Watching;
-use crate::workspace::{Workspace, discover_root};
+use crate::workspace::{Workspace, discover_cargo_root, discover_root};
 
 impl DaemonServer {
     /// Serve clients until a daemon.shutdown request.
@@ -83,17 +83,24 @@ impl Coordinator {
         }
     }
 
-    async fn tree(&self, ctx: &ClientContext) -> Result<Arc<Workspace>> {
-        let root = discover_root(ctx).await?;
+    fn tree(&self, root: PathBuf) -> Arc<Workspace> {
         let mut trees = self.trees.lock().unwrap();
-        Ok(trees
+        trees
             .entry(root.clone())
-            .or_insert_with(|| Arc::new(Workspace::new(root)))
-            .clone())
+            .or_insert_with(|| Arc::new(Workspace::new(root, self.server.docs.clone())))
+            .clone()
     }
 
     async fn open(self: &Arc<Self>, ctx: &ClientContext) -> Result<Arc<Workspace>> {
-        let tree = self.tree(ctx).await?;
+        self.open_root(discover_root(ctx).await?, ctx).await
+    }
+
+    async fn open_root(
+        self: &Arc<Self>,
+        root: PathBuf,
+        ctx: &ClientContext,
+    ) -> Result<Arc<Workspace>> {
+        let tree = self.tree(root);
         if tree.session.read().await.is_none() {
             let mut session = tree.session.write().await;
             if session.is_none() && self.trust.lock().await.is_trusted(&tree.root) {
@@ -131,7 +138,7 @@ impl Coordinator {
     }
 
     async fn trust(self: &Arc<Self>, p: WorkspaceTrustParams) -> Result<WorkspaceTrustResponse> {
-        let tree = self.tree(&p.ctx).await?;
+        let tree = self.tree(discover_root(&p.ctx).await?);
         let mut session = tree.session.write().await;
         // Register first so a watcher error cannot leave a silent persistent
         // grant. Speculation cannot acquire its read lease until commit.
@@ -506,6 +513,111 @@ impl Coordinator {
         ticket.verify().await
     }
 
+    async fn docs_inputs(
+        &self,
+        tree: &Workspace,
+        ctx: &ClientContext,
+    ) -> Result<(RevisionId, ToolchainIdentity)> {
+        let cargo = &self.server.cargo;
+        let revision_id = tree.scan(cargo.as_ref(), &[]).await?.revision_id;
+        let toolchain = cargo.resolve_toolchain(&tree.root, &ctx.env).await?;
+        Ok((revision_id, toolchain))
+    }
+
+    async fn docs_capabilities(
+        self: &Arc<Self>,
+        p: DocsCapabilitiesParams,
+    ) -> Result<DocsCapabilitiesResponse> {
+        let tree = match discover_cargo_root(&p.ctx).await {
+            Some(root) => Some(self.open_root(root, &p.ctx).await?),
+            None => None,
+        };
+        // Keep the trust lease through the backend call, just as for other pulls.
+        let (session, revision_id, toolchain) = if let Some(tree) = &tree
+            && let Ok(session) = pull(tree, &p.ctx).await
+        {
+            let (rev, toolchain) = self.docs_inputs(tree, &p.ctx).await?;
+            (Some(session), rev, Some(toolchain))
+        } else {
+            (None, 0, None)
+        };
+        let mut response = self
+            .server
+            .docs
+            .capabilities(
+                tree.as_ref().map(|tree| tree.root.as_path()),
+                &p.ctx.env,
+                session.is_some(),
+                toolchain.as_ref(),
+                p.include_self,
+                p.include_rust,
+            )
+            .await?;
+        response.revision_id = revision_id;
+        Ok(response)
+    }
+
+    async fn docs_crates(self: &Arc<Self>, p: DocsCratesParams) -> Result<DocsCratesResponse> {
+        let tree = self.open(&p.ctx).await?;
+        let _session = pull(&tree, &p.ctx).await?;
+        let (revision_id, toolchain) = self.docs_inputs(&tree, &p.ctx).await?;
+        let mut response = self
+            .server
+            .docs
+            .list_crates(
+                &tree.root,
+                &p.ctx.env,
+                &toolchain,
+                p.include_deps,
+                p.include_std,
+            )
+            .await?;
+        response.revision_id = revision_id;
+        Ok(response)
+    }
+
+    async fn docs_item(self: &Arc<Self>, p: DocsItemParams) -> Result<DocsItemResponse> {
+        let tree = self.open(&p.ctx).await?;
+        let _session = pull(&tree, &p.ctx).await?;
+        let (revision_id, toolchain) = self.docs_inputs(&tree, &p.ctx).await?;
+        let mut response = self
+            .server
+            .docs
+            .get_item(
+                &tree.root,
+                &p.ctx.env,
+                &toolchain,
+                &p.path,
+                p.max_children.unwrap_or(60),
+                p.include_full_docs,
+            )
+            .await?;
+        response.revision_id = revision_id;
+        Ok(response)
+    }
+
+    async fn docs_search(self: &Arc<Self>, p: DocsSearchParams) -> Result<DocsSearchResponse> {
+        let tree = self.open(&p.ctx).await?;
+        let _session = pull(&tree, &p.ctx).await?;
+        let (revision_id, toolchain) = self.docs_inputs(&tree, &p.ctx).await?;
+        let mut response = self
+            .server
+            .docs
+            .search(
+                &tree.root,
+                &p.ctx.env,
+                &toolchain,
+                &p.query,
+                p.crate_name.as_deref(),
+                p.include_deps,
+                p.include_std,
+                p.limit.unwrap_or(20),
+            )
+            .await?;
+        response.revision_id = revision_id;
+        Ok(response)
+    }
+
     async fn context(self: &Arc<Self>, query: Query) -> Result<Value> {
         let (ctx, paths) = query.inputs();
         let tree = self.open(ctx).await?;
@@ -594,6 +706,10 @@ impl Coordinator {
             "tests.run" => to_value(self.tests(from_value(params)?).await?)?,
             "verify.discover" => to_value(self.discover_verifiers(from_value(params)?).await?)?,
             "verify.run" => to_value(self.verify(from_value(params)?).await?)?,
+            "docs.capabilities" => to_value(self.docs_capabilities(from_value(params)?).await?)?,
+            "docs.crates" => to_value(self.docs_crates(from_value(params)?).await?)?,
+            "docs.item" => to_value(self.docs_item(from_value(params)?).await?)?,
+            "docs.search" => to_value(self.docs_search(from_value(params)?).await?)?,
             "build.logs" => {
                 let p: BuildLogsParams = from_value(params)?;
                 let tree = self.open(&p.ctx).await?;

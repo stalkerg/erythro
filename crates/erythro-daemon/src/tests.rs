@@ -139,6 +139,20 @@ fn diagnostic(severity: DiagnosticSeverity, message: &str) -> Diagnostic {
     }
 }
 
+fn mock_toolchain() -> ToolchainIdentity {
+    ToolchainIdentity {
+        rustc_path: "rustc".into(),
+        cargo_path: "cargo".into(),
+        clippy_path: None,
+        rust_analyzer_path: None,
+        nextest_path: None,
+        rustc_version: "mock".into(),
+        commit_hash: "sha".into(),
+        host: "host".into(),
+        sysroot: "sysroot".into(),
+    }
+}
+
 #[async_trait]
 impl CargoBackend for Mock {
     async fn resolve_workspace_root(&self, path: &Path) -> Backend<PathBuf> {
@@ -148,17 +162,7 @@ impl CargoBackend for Mock {
 
     async fn resolve_toolchain(&self, _: &Path, _: &Env) -> Backend<ToolchainIdentity> {
         self.tools.fetch_add(1, SeqCst);
-        Ok(ToolchainIdentity {
-            rustc_path: "rustc".into(),
-            cargo_path: "cargo".into(),
-            clippy_path: None,
-            rust_analyzer_path: None,
-            nextest_path: None,
-            rustc_version: "mock".into(),
-            commit_hash: "sha".into(),
-            host: "host".into(),
-            sysroot: "sysroot".into(),
-        })
+        Ok(mock_toolchain())
     }
 
     async fn load_metadata(&self, _: &Path, _: &Env) -> Backend<Vec<CrateInfo>> {
@@ -573,6 +577,149 @@ impl SemanticBackend for Mock {
     }
 }
 
+#[derive(Default)]
+struct FakeDocs {
+    calls: Mutex<Vec<Value>>,
+    invalidations: Mutex<Vec<(PathBuf, Vec<PathBuf>)>>,
+}
+
+impl FakeDocs {
+    fn record(
+        &self,
+        method: &str,
+        root: Option<&Path>,
+        env: &Env,
+        toolchain: Option<&ToolchainIdentity>,
+        args: Value,
+    ) {
+        self.calls.lock().unwrap().push(json!({
+            "method": method, "root": root, "env": env, "toolchain": toolchain, "args": args,
+        }));
+    }
+
+    fn take_call(&self) -> Value {
+        let mut calls = self.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        calls.pop().unwrap()
+    }
+}
+
+#[async_trait]
+impl DocsBackend for FakeDocs {
+    async fn capabilities(
+        &self,
+        root: Option<&Path>,
+        env: &Env,
+        trusted: bool,
+        toolchain: Option<&ToolchainIdentity>,
+        include_self: bool,
+        include_rust: bool,
+    ) -> Backend<DocsCapabilitiesResponse> {
+        self.record(
+            "docs.capabilities",
+            root,
+            env,
+            toolchain,
+            json!({"trusted": trusted, "include_self": include_self, "include_rust": include_rust}),
+        );
+        Ok(DocsCapabilitiesResponse {
+            erythro_version: "mock".into(),
+            trusted,
+            revision_id: 999,
+            capabilities: vec![],
+            verdict_rules: vec![],
+            host_tools: vec![],
+            rust: None,
+        })
+    }
+
+    async fn list_crates(
+        &self,
+        root: &Path,
+        env: &Env,
+        toolchain: &ToolchainIdentity,
+        include_deps: bool,
+        include_std: bool,
+    ) -> Backend<DocsCratesResponse> {
+        self.record(
+            "docs.crates",
+            Some(root),
+            env,
+            Some(toolchain),
+            json!({"include_deps": include_deps, "include_std": include_std}),
+        );
+        Ok(DocsCratesResponse {
+            revision_id: 999,
+            workspace: vec![],
+            dependencies: vec![],
+            stdlib: vec![],
+            rust_src_available: false,
+            rust_src_hint: None,
+        })
+    }
+
+    async fn get_item(
+        &self,
+        root: &Path,
+        env: &Env,
+        toolchain: &ToolchainIdentity,
+        path: &str,
+        max_children: usize,
+        include_full_docs: bool,
+    ) -> Backend<DocsItemResponse> {
+        self.record(
+            "docs.item",
+            Some(root),
+            env,
+            Some(toolchain),
+            json!({"path": path, "max_children": max_children, "include_full_docs": include_full_docs}),
+        );
+        Ok(DocsItemResponse {
+            revision_id: 999,
+            found: false,
+            item: None,
+            suggestions: vec![],
+            note: None,
+        })
+    }
+
+    async fn search(
+        &self,
+        root: &Path,
+        env: &Env,
+        toolchain: &ToolchainIdentity,
+        query: &str,
+        crate_name: Option<&str>,
+        include_deps: bool,
+        include_std: bool,
+        limit: usize,
+    ) -> Backend<DocsSearchResponse> {
+        self.record(
+            "docs.search",
+            Some(root),
+            env,
+            Some(toolchain),
+            json!({
+                "query": query, "crate_name": crate_name, "include_deps": include_deps,
+                "include_std": include_std, "limit": limit,
+            }),
+        );
+        Ok(DocsSearchResponse {
+            revision_id: 999,
+            query: query.into(),
+            hits: vec![],
+            note: None,
+        })
+    }
+
+    async fn invalidate_paths(&self, root: &Path, paths: &[PathBuf]) {
+        self.invalidations
+            .lock()
+            .unwrap()
+            .push((root.to_owned(), paths.to_vec()));
+    }
+}
+
 async fn eventually(mut condition: impl FnMut() -> bool) {
     timeout(DEADLINE, async {
         while !condition() {
@@ -652,6 +799,7 @@ struct Fixture {
     config: DaemonConfig,
     client: Client,
     mock: Arc<Mock>,
+    docs: Arc<FakeDocs>,
     server: Option<JoinHandle<anyhow::Result<()>>>,
 }
 
@@ -682,6 +830,7 @@ impl Fixture {
             config,
             dir,
             mock: Arc::new(Mock::default()),
+            docs: Arc::new(FakeDocs::default()),
             server: None,
         };
         fixture.start().await;
@@ -703,6 +852,7 @@ impl Fixture {
 
     fn daemon(&self) -> DaemonServer {
         DaemonServer::new(self.config.clone(), self.mock.clone(), self.mock.clone())
+            .with_docs(self.docs.clone())
     }
 
     async fn start(&mut self) {
@@ -787,6 +937,211 @@ async fn trust_is_canonical_persistent_and_required_for_all_execution() {
     c.edit("after revoke");
     sleep(Duration::from_millis(75)).await;
     assert_eq!(fixture.mock.checks(), 2);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn docs_capabilities_never_probes_cargo_without_a_trusted_manifest() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    // Even an explicitly trusted directory is not a Cargo workspace by itself.
+    let outside = fixture.dir.join("outside");
+    fs::create_dir_all(outside.join(".git")).unwrap();
+    c.call("workspace.trust", json!({"root": outside})).await;
+    for (cwd, root) in [
+        (c.root.join("src"), Some(&c.root)),
+        (outside.clone(), None),
+        (outside.join("missing"), None),
+    ] {
+        let response = c
+            .call(
+                "docs.capabilities",
+                json!({"cwd": cwd, "env": {"CC": "clang"}, "include_self": false}),
+            )
+            .await;
+        assert_eq!(response["trusted"], false);
+        assert_eq!(response["revision_id"], 0);
+        assert_eq!(
+            fixture.docs.take_call(),
+            json!({
+                "method": "docs.capabilities", "root": root, "env": {"CC": "clang"},
+                "toolchain": null,
+                "args": {"trusted": false, "include_self": false, "include_rust": true},
+            })
+        );
+    }
+    assert_eq!(fixture.mock.tools.load(SeqCst), 0);
+    assert!(fixture.mock.scans.lock().unwrap().is_empty());
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn trusted_docs_capabilities_resolves_the_toolchain_and_stamps_each_snapshot() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    for revision in 1..=2 {
+        c.edit(&format!("revision {revision}"));
+        let include_rust = revision == 1;
+        let response = c
+            .call(
+                "docs.capabilities",
+                json!({"cwd": c.root.join("src"), "env": {"CC": "clang"}, "include_rust": include_rust}),
+            )
+            .await;
+        assert_eq!(response["trusted"], true);
+        assert_eq!(response["revision_id"], revision);
+        assert_eq!(
+            fixture.docs.take_call(),
+            json!({
+                "method": "docs.capabilities", "root": c.root, "env": {"CC": "clang"},
+                "toolchain": mock_toolchain(),
+                "args": {"trusted": true, "include_self": true, "include_rust": include_rust},
+            })
+        );
+    }
+    c.call("workspace.trust", json!({"trusted": false})).await;
+    let revoked = c.call("docs.capabilities", json!({})).await;
+    assert_eq!(revoked["trusted"], false);
+    assert_eq!(revoked["revision_id"], 0);
+    assert!(fixture.docs.take_call()["toolchain"].is_null());
+    assert_eq!(fixture.mock.tools.load(SeqCst), 2);
+    assert_eq!(fixture.mock.scans.lock().unwrap().len(), 2);
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn docs_queries_require_trust_and_forward_arguments_at_the_synced_revision() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let requests = [
+        (
+            "docs.crates",
+            json!({"include_deps": false, "include_std": true}),
+        ),
+        (
+            "docs.item",
+            json!({"path": "pkg::Thing", "max_children": 3, "include_full_docs": true}),
+        ),
+        (
+            "docs.search",
+            json!({
+                "query": "sender", "crate_name": "std", "include_deps": false,
+                "include_std": true, "limit": 7,
+            }),
+        ),
+    ];
+    for (method, args) in &requests {
+        let error = c.rpc(method, args.clone()).await.error.unwrap();
+        assert_eq!(error.code, -32002);
+        assert!(error.message.starts_with("untrusted_workspace"));
+    }
+    assert!(fixture.docs.calls.lock().unwrap().is_empty());
+    assert!(fixture.mock.scans.lock().unwrap().is_empty());
+    assert_eq!(fixture.mock.tools.load(SeqCst), 0);
+
+    c.trust().await;
+    for (index, (method, args)) in requests.into_iter().enumerate() {
+        c.edit(method);
+        let mut params = args.clone();
+        params["env"] = json!({"CC": "clang"});
+        params["cwd"] = json!(c.root.join("src"));
+        let response = c.call(method, params).await;
+        assert_eq!(response["revision_id"], index + 1);
+        assert_eq!(
+            fixture.docs.take_call(),
+            json!({
+                "method": method, "root": c.root, "env": {"CC": "clang"},
+                "toolchain": mock_toolchain(), "args": args,
+            })
+        );
+    }
+    c.call("docs.crates", json!({"include_std": false})).await;
+    assert_eq!(
+        fixture.docs.take_call()["args"],
+        json!({"include_deps": true, "include_std": false})
+    );
+    c.call("docs.item", json!({"path": "pkg"})).await;
+    assert_eq!(
+        fixture.docs.take_call()["args"],
+        json!({"path": "pkg", "max_children": 60, "include_full_docs": false})
+    );
+    c.call("docs.search", json!({"query": "send"})).await;
+    assert_eq!(
+        fixture.docs.take_call()["args"],
+        json!({
+            "query": "send", "crate_name": null, "include_deps": true,
+            "include_std": false, "limit": 20,
+        })
+    );
+    assert_eq!(fixture.mock.tools.load(SeqCst), 6);
+    assert_eq!(fixture.mock.scans.lock().unwrap().len(), 6);
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn watcher_invalidates_docs_without_a_client_pull() {
+    let mut fixture = Fixture::launch(25).await;
+    let c = &fixture.client;
+    c.trust().await;
+    c.call("docs.item", json!({"path": "pkg"})).await;
+    c.edit("new docs");
+    let path = c.root.join("src/lib.rs");
+    eventually(|| {
+        fixture
+            .docs
+            .invalidations
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(root, paths)| *root == c.root && paths.contains(&path))
+    })
+    .await;
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn explicit_edits_invalidate_only_distinct_workspace_docs_inputs() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    c.check(json!({"touched_paths": [
+        "src/deleted.rs", "Cargo.lock", "member/Cargo.toml", c.root.join("Cargo.lock"),
+        "README.md", "../another.rs", fixture.dir.join("another.rs"),
+    ]}))
+    .await;
+    assert_eq!(
+        *fixture.docs.invalidations.lock().unwrap(),
+        [(
+            c.root.clone(),
+            vec![
+                c.root.join("Cargo.lock"),
+                c.root.join("member/Cargo.toml"),
+                c.root.join("src/deleted.rs"),
+            ]
+        )]
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn docs_pull_revalidates_a_changed_snapshot_even_without_watcher_hints() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let params = json!({"path": "pkg"});
+    c.trust().await;
+    assert_eq!(c.call("docs.item", params.clone()).await["revision_id"], 1);
+    c.call("workspace.trust", json!({"trusted": false})).await;
+    c.edit("edited while the watcher was stopped");
+    c.trust().await;
+    assert_eq!(c.call("docs.item", params).await["revision_id"], 2);
+    assert_eq!(
+        *fixture.docs.invalidations.lock().unwrap(),
+        [(c.root.clone(), vec![])]
+    );
     fixture.stop().await;
 }
 
@@ -1896,7 +2251,7 @@ async fn an_explicit_pull_cancels_the_debounce_timer() {
     let c = &fixture.client;
     c.trust().await;
     c.edit("changed");
-    // Wait for the actual watcher event rather than assuming delivery order.
+    // Wait for the actual watcher event for src/lib.rs rather than assuming delivery order.
     timeout(DEADLINE, async {
         loop {
             c.call("workspace.status", json!({})).await;
@@ -1906,7 +2261,7 @@ async fn an_explicit_pull_cancels_the_debounce_timer() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|paths| !paths.is_empty())
+                .any(|paths| paths.contains(&c.root.join("src/lib.rs")))
             {
                 break;
             }

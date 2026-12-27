@@ -19,6 +19,7 @@ anyhow.workspace = true
 clap.workspace = true
 erythro-cargo.workspace = true
 erythro-daemon.workspace = true
+erythro-docs.workspace = true
 erythro-lsp.workspace = true
 erythro-protocol.workspace = true
 serde.workspace = true

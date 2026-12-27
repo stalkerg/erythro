@@ -477,3 +477,120 @@ pub struct VerifyRunResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_id: Option<JobId>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocsCapabilitiesParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    #[serde(default = "default_true")]
+    pub include_self: bool,
+    #[serde(default = "default_true")]
+    pub include_rust: bool,
+}
+
+impl Default for DocsCapabilitiesParams {
+    fn default() -> Self {
+        Self {
+            ctx: ClientContext::default(),
+            include_self: true,
+            include_rust: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocsCapabilitiesResponse {
+    pub erythro_version: String,
+    pub trusted: bool,
+    pub revision_id: RevisionId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<CapabilityEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verdict_rules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_tools: Vec<HostToolStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rust: Option<RustCapabilities>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocsCratesParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    #[serde(default = "default_true")]
+    pub include_deps: bool,
+    #[serde(default = "default_true")]
+    pub include_std: bool,
+}
+
+impl Default for DocsCratesParams {
+    fn default() -> Self {
+        Self {
+            ctx: ClientContext::default(),
+            include_deps: true,
+            include_std: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocsCratesResponse {
+    pub revision_id: RevisionId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace: Vec<DocCrateInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<DocCrateInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stdlib: Vec<DocCrateInfo>,
+    pub rust_src_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rust_src_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DocsItemParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    pub path: String,
+    #[serde(default)]
+    pub max_children: Option<usize>,
+    #[serde(default)]
+    pub include_full_docs: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocsItemResponse {
+    pub revision_id: RevisionId,
+    pub found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<DocItemDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocsSearchParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    pub query: String,
+    #[serde(default)]
+    pub crate_name: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_deps: bool,
+    #[serde(default)]
+    pub include_std: bool,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocsSearchResponse {
+    pub revision_id: RevisionId,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hits: Vec<DocSearchHit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}

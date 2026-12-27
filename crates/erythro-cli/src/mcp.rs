@@ -13,11 +13,11 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::task::JoinSet;
 
 use crate::client::{self, capture_client_context, request};
-use crate::{Command, Context, output};
+use crate::{Command, Context, DocsAction, output};
 
 fn tool(name: &str, description: &str, mut properties: Value, required: &[&str]) -> Value {
     properties["root"] = json!({"type": "string", "description": "Workspace root; defaults to the client workspace."});
-    properties["full"] = json!({"type":"boolean","description":"Return the full daemon result instead of compact JSON."});
+    properties["full"] = json!({"type":"boolean","default":false,"description":"Return the full daemon result instead of compact JSON."});
     json!({
         "name": name,
         "description": description,
@@ -25,7 +25,7 @@ fn tool(name: &str, description: &str, mut properties: Value, required: &[&str])
     })
 }
 
-static TOOLS: LazyLock<[Value; 6]> = LazyLock::new(|| {
+static TOOLS: LazyLock<[Value; 7]> = LazyLock::new(|| {
     let string = json!({"type":"string"});
     let strings = json!({"type":"array","items":string});
     let flag = json!({"type":"boolean"});
@@ -91,6 +91,22 @@ static TOOLS: LazyLock<[Value; 6]> = LazyLock::new(|| {
                 "files":{"type":"array","items":string,"description":"Source files for mutants only."},
                 "cases":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Generated proptest cases (harness only)."},
                 "timeout_ms":number
+            }),
+            &["action"],
+        ),
+        tool(
+            "rust_docs",
+            "Discover erythro capabilities, active Rust toolchain/edition features, stdlib docs, workspace docs, and exact Cargo.lock dependency APIs & doc comments.",
+            json!({
+                "action":{"type":"string","enum":["capabilities","crates","item","search"]},
+                "path":{"type":"string","description":"Required for item: Rust path, e.g. tokio::sync::watch::Sender or std::sync::OnceLock."},
+                "query":{"type":"string","description":"Required for search: match names, signatures and doc comments."},
+                "crate_name":{"type":"string","description":"Restrict search to one crate."},
+                "include_self":{"type":"boolean","default":true,"description":"Include erythro capabilities and verdict rules."},
+                "include_rust":{"type":"boolean","default":true,"description":"Include Rust and workspace capabilities."},
+                "include_deps":{"type":"boolean","default":true,"description":"Include locked dependencies in crates or search."},
+                "include_std":{"type":"boolean","description":"Include the standard library (default true for crates, false for search)."},
+                "limit":{"type":"integer","minimum":0,"description":"Maximum search hits or item children."}
             }),
             &["action"],
         ),
@@ -195,6 +211,7 @@ fn tool_request(
             _ => bail!("expected action discover or run"),
         },
         "rust_context" => serde_json::from_value::<Context>(args)?.request(ctx),
+        "rust_docs" => serde_json::from_value::<DocsAction>(args)?.request(ctx, full),
         "rust_logs" => {
             let action = fields.remove("action").unwrap_or_else(|| json!("logs"));
             let p: BuildLogsParams = serde_json::from_value(args)?;
@@ -345,7 +362,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_exactly_the_six_public_tools() {
+    async fn lists_exactly_the_seven_public_tools() {
         let reply = handle(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
             .await
             .unwrap();
@@ -361,6 +378,7 @@ mod tests {
                 "rust_context",
                 "rust_logs",
                 "rust_verify",
+                "rust_docs",
             ]
         );
         let retry = &tools[1]["inputSchema"]["properties"]["retry_superseded"];
@@ -377,6 +395,12 @@ mod tests {
         assert_eq!(
             verify["properties"]["action"]["enum"],
             json!(["discover", "run"])
+        );
+        let docs = &tools[6]["inputSchema"];
+        assert_eq!(docs["required"], json!(["action"]));
+        assert_eq!(
+            docs["properties"]["action"]["enum"],
+            json!(["capabilities", "crates", "item", "search"])
         );
         for tool in tools {
             assert_eq!(tool["inputSchema"]["properties"]["root"]["type"], "string");
@@ -555,6 +579,116 @@ mod tests {
             assert!(
                 tool_request("rust_verify", value.clone(), root).is_err(),
                 "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn docs_dispatches_all_actions_with_scoped_defaults() {
+        let root = Some(Path::new("/default"));
+        for (args, method, expected) in [
+            (
+                json!({"action":"capabilities"}),
+                "docs.capabilities",
+                json!({"include_self":true,"include_rust":true}),
+            ),
+            (
+                json!({"action":"capabilities","include_self":false,"include_rust":true}),
+                "docs.capabilities",
+                json!({"include_self":false,"include_rust":true}),
+            ),
+            (
+                json!({"action":"capabilities","include_rust":false}),
+                "docs.capabilities",
+                json!({"include_self":true,"include_rust":false}),
+            ),
+            (
+                json!({"action":"crates"}),
+                "docs.crates",
+                json!({"include_deps":true,"include_std":true}),
+            ),
+            (
+                json!({"action":"crates","include_deps":false,"include_std":false}),
+                "docs.crates",
+                json!({"include_deps":false,"include_std":false}),
+            ),
+            (
+                json!({"action":"item","path":"std::sync::OnceLock"}),
+                "docs.item",
+                json!({"path":"std::sync::OnceLock","include_full_docs":false,"max_children":null}),
+            ),
+            (
+                json!({"action":"search","query":"watch channel"}),
+                "docs.search",
+                json!({"query":"watch channel","include_deps":true,"include_std":false}),
+            ),
+            (
+                json!({"action":"search","query":"init","crate_name":"std","include_deps":false,"include_std":true,"limit":2}),
+                "docs.search",
+                json!({"query":"init","crate_name":"std","include_deps":false,"include_std":true,"limit":2}),
+            ),
+        ] {
+            let (req, full) = tool_request("rust_docs", args, root).unwrap();
+            assert!(!full);
+            assert_eq!(req.method, method);
+            assert_eq!(req.params["root"], "/default");
+            assert!(req.params.get("action").is_none());
+            for (key, value) in expected.as_object().unwrap() {
+                assert_eq!(&req.params[key], value, "{method}: {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn docs_item_full_requests_unabridged_docs_and_returns_the_raw_response() {
+        let raw = json!({
+            "revision_id":42, "found":true,
+            "item":{"path":"tokio::sync::watch::Sender","kind":"struct","crate_name":"tokio",
+                    "crate_version":"1.40.0","origin":"dependency","docs":"Sends values."}
+        });
+        for full in [false, true] {
+            let (req, raw_output) = tool_request(
+                "rust_docs",
+                json!({"action":"item","path":"tokio::sync::watch::Sender","limit":5,"root":"/repo","full":full}),
+                Some(Path::new("/default")),
+            ).unwrap();
+            assert_eq!(req.params["root"], "/repo");
+            assert_eq!(req.params["max_children"], 5);
+            assert_eq!(req.params["include_full_docs"], full);
+            assert!(req.params.get("limit").is_none() && req.params.get("full").is_none());
+            let result = tool_result(&req, raw.clone(), raw_output);
+            assert_eq!(result["isError"], false);
+            let body: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            if full {
+                assert_eq!(body, raw);
+            } else {
+                assert_eq!(body["rev"], 42);
+                assert_eq!(body["docs"], "Sends values.");
+            }
+        }
+    }
+
+    #[test]
+    fn docs_rejects_missing_invalid_and_cross_action_arguments() {
+        for args in [
+            json!({}),
+            json!({"action":"list"}),
+            json!({"action":"item"}),
+            json!({"action":"item","path":" "}),
+            json!({"action":"item","path":"std","include_std":false}),
+            json!({"action":"item","path":"std","limit":-1}),
+            json!({"action":"item","path":"std","include_full_docs":true}),
+            json!({"action":"capabilities","include_self":"false"}),
+            json!({"action":"crates","query":"watch"}),
+            json!({"action":"search"}),
+            json!({"action":"search","query":"","crate_name":"std"}),
+            json!({"action":"search","query":"sync","crate_name":" "}),
+            json!({"action":"search","query":"watch","env":{}}),
+        ] {
+            assert!(
+                tool_request("rust_docs", args.clone(), None).is_err(),
+                "{args}"
             );
         }
     }

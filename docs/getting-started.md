@@ -113,6 +113,26 @@ Use `erythro context symbol FILE LINE COL` with 1-based positions from an
 outline; `refs`, `impls` and `expand` take the same arguments. Effects are
 best-effort review hints. An empty footprint is not evidence of purity.
 
+**Look up local documentation.** `erythro docs` (or `erythro docs --self`)
+shows erythro's commands, verdict rules and active Rust capabilities.
+In a trusted workspace, look up a Rust path against the versions in
+`Cargo.lock`, or search names, signatures and doc comments:
+
+```sh
+erythro docs --pretty
+erythro docs --rust --pretty
+erythro docs --crates --no-deps --no-std
+erythro docs tokio::sync::watch::Sender --pretty
+erythro docs --search "channel" --crate tokio --limit 5
+erythro docs std::sync::OnceLock --full
+```
+
+Use `--full` for the raw item with unabridged doc comments and
+`--max-children N` to adjust the child list. Search includes dependencies
+unless you pass `--no-deps`; add `--std` to search the standard library.
+Standard library docs need `rust-src` for the active toolchain. Check
+`erythro docs --rust` for availability and an install hint.
+
 **Interpret the result, not just the diagnostics list.** L1 is provisional.
 For a final workspace check require `status: "ok"`, `level: "L2"`,
 `auth: true`, `errors: 0`, `scope: "workspace"`, and no `req_rev`, `comp` or
@@ -245,12 +265,16 @@ for clients with separate command and argument fields is:
 
 ### Verify the connection
 
-Restart or reconnect the client. Expect exactly six tools:
-`rust_workspace`, `rust_check`, `rust_test`, `rust_context`, `rust_logs`
-and `rust_verify`. Ask the agent:
+Restart or reconnect the client. Expect exactly seven tools:
+`rust_workspace`, `rust_check`, `rust_test`, `rust_context`, `rust_logs`,
+`rust_verify` and `rust_docs`. Ask the agent:
 
 > Call rust_workspace with action status and the absolute workspace root.
 > Show me the root and trust state. Do not change trust.
+
+Use `rust_docs` with `{"action":"capabilities"}` for discovery. After trust,
+try `{"action":"crates"}`, `{"action":"search","query":"channel","crate_name":"tokio"}`
+or `{"action":"item","path":"tokio::sync::watch::Sender"}`.
 
 Once authorized, ask for `rust_check` with `{"command":"check"}` or
 `rust_verify` with `{"action":"discover"}`. Every call can set `root` and
@@ -284,8 +308,8 @@ target checkout for [Codex](https://developers.openai.com/codex/skills),
 `.opencode/skills/erythro/SKILL.md`; use just one copy per client.
 Start a new conversation and ask the agent to use the erythro skill.
 Keep edits, formatting, dependency changes, running programs, Git and custom
-tasks in the native editor or shell. Send checks, tests, navigation, logs
-and deep verification through erythro.
+tasks in the native editor or shell. Send checks, tests, documentation
+lookups, navigation, logs and deep verification through erythro.
 
 ## 6. Run targeted deep verification
 
