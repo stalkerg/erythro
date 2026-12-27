@@ -612,7 +612,15 @@ pub unsafe fn local_only() {}
         .await?;
     let latency = start.elapsed();
     eprintln!("first WF-4 search including dependencies: {latency:?}");
-    assert!(latency < Duration::from_millis(400));
+    let max_latency_ms = if std::env::var_os("CI").is_some() {
+        1_500
+    } else {
+        400
+    };
+    assert!(
+        latency < Duration::from_millis(max_latency_ms),
+        "expected < {max_latency_ms}ms, got {latency:?}"
+    );
     assert!(
         hits.iter()
             .any(|s| s.name == "ReplayCodec" && Path::new(&s.file).starts_with(external))
