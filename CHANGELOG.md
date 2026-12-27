@@ -2,6 +2,15 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.3.1] - 2026-12-27
+
+### Fixed
+
+- **CLI / MCP single-daemon socket resolution on Linux**: when `XDG_RUNTIME_DIR` is stripped by an MCP launcher or GUI environment, `default_socket_path()` now probes `/run/user/<uid>` (verified user-owned `0700`) so CLI and MCP always share one daemon instead of spawning two separate sockets.
+- **Live `trusted.json` reload**: `TrustStore` now detects on-disk updates to `trusted.json` (grant and revocation) and merges changes cleanly on write instead of serving a stale in-memory allowlist.
+- **README hero banner & docs**: replaced transparent light/dark `<picture>` SVGs with a single self-contained dark hero card (`assets/banner.svg`) to prevent white-on-white rendering when OS dark mode mismatches GitHub light mode, and simplified benchmark tables.
+- **CI/Release Actions**: upgraded to Node 24-native `actions/checkout@v7`, `actions/upload-artifact@v7`, and `actions/download-artifact@v8`.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added
