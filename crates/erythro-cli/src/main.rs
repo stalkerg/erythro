@@ -3,6 +3,7 @@ mod client;
 mod doctor;
 mod mcp;
 mod output;
+mod setup;
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
@@ -51,6 +52,8 @@ struct Cli {
 enum Command {
     /// Check local tools and daemon reachability without starting it or trusting a workspace.
     Doctor,
+    /// Install the embedded skill and configure a coding agent's MCP server.
+    Setup(setup::Setup),
     /// Allow build scripts and proc macros for this workspace, or revoke trust.
     Trust {
         #[arg(long)]
@@ -149,6 +152,9 @@ struct Check {
     diff_from: Option<RevisionId>,
     #[arg(long)]
     force_refresh: bool,
+    /// Retry once if workspace edits supersede the check.
+    #[arg(long)]
+    retry_superseded: bool,
     /// Permit Cargo to update the lockfile for this explicit request.
     #[arg(long)]
     unlocked: bool,
@@ -193,10 +199,13 @@ impl Check {
             limit: self.limit,
             diff_from_revision: self.diff_from,
             force_refresh: self.force_refresh,
+            retry_superseded: self.retry_superseded,
             lockfile_mode: self.unlocked.then_some(LockfileMode::Unlocked),
         }
     }
 }
+
+const LINKERS: &[&str] = &["default", "auto", "lld", "mold", "wild"];
 
 #[derive(Args)]
 struct Test {
@@ -213,8 +222,8 @@ struct Test {
     doctests: bool,
     #[arg(long)]
     timeout_ms: Option<u64>,
-    /// Override the linker for this test build.
-    #[arg(long, value_parser = choices::<LinkerKind>(&["default","lld","mold","wild"]))]
+    /// Override the test linker. Auto uses an available Linux linker or the native default.
+    #[arg(long, value_parser = choices::<LinkerKind>(LINKERS))]
     linker: Option<LinkerKind>,
     /// Override the codegen backend for this test build.
     #[arg(long, value_parser = choices::<CodegenKind>(&["llvm","cranelift"]))]
@@ -541,7 +550,7 @@ impl Command {
             Self::Context(context) => context.request(ctx),
             Self::Daemon(Daemon::Stop) => request("daemon.shutdown", json!({})),
             Self::Daemon(Daemon::Status) => request("daemon.ping", json!({})),
-            Self::Daemon(Daemon::Start { .. }) | Self::Mcp | Self::Doctor => {
+            Self::Daemon(Daemon::Start { .. }) | Self::Mcp | Self::Doctor | Self::Setup(_) => {
                 unreachable!("handled locally")
             }
         }
@@ -552,6 +561,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     let socket = cli.socket.unwrap_or_else(default_socket_path);
     let command = match cli.command {
         Command::Doctor => return doctor::run(&socket, cli.pretty).await,
+        Command::Setup(setup) => return setup.run(&socket, cli.root, cli.pretty).await,
         Command::Mcp => {
             mcp::serve(&socket, cli.root).await?;
             return Ok(ExitCode::SUCCESS);
@@ -694,6 +704,11 @@ mod tests {
 
     #[test]
     fn check_maps_spec_and_rejects_ambiguous_targets() {
+        assert_eq!(rpc("check").params["retry_superseded"], false);
+        assert_eq!(
+            rpc("check --retry-superseded").params["retry_superseded"],
+            true
+        );
         let req = rpc(
             "--root /repo check --clippy --package a -p b --lib --target host --features one,two --no-default-features --min-level l1 --wait-ms 17 --severity warning --limit 2 --diff-from 9 --force-refresh --touched a.rs --touched b.rs --unlocked",
         );
@@ -748,7 +763,7 @@ mod tests {
     fn test_accelerators_are_opt_in_and_typed() {
         let baseline = rpc("test");
         assert!(baseline.params["linker"].is_null() && baseline.params["codegen"].is_null());
-        for linker in ["default", "lld", "mold", "wild"] {
+        for linker in ["default", "auto", "lld", "mold", "wild"] {
             for codegen in ["llvm", "cranelift"] {
                 let run = rpc(&format!("test --linker {linker} --codegen {codegen}"));
                 assert_eq!(run.params["linker"], linker);

@@ -199,6 +199,8 @@ pub struct DiagnosticsGetParams {
     #[serde(default)]
     pub force_refresh: bool,
     #[serde(default)]
+    pub retry_superseded: bool,
+    #[serde(default)]
     pub lockfile_mode: Option<LockfileMode>,
 }
 

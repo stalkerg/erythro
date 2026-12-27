@@ -257,13 +257,23 @@ impl CargoBackend for Mock {
         if paths.is_empty() || paths.iter().any(|path| path.ends_with("Cargo.toml")) {
             Ok(AffectedSelection {
                 packages: vec![],
+                target_args: vec![],
                 full_workspace: true,
                 reason: "fallback_full_workspace".into(),
                 fallback_reason: Some("no safe subset".into()),
             })
+        } else if matches!(paths, [path] if path == Path::new("tests/foo.rs")) {
+            Ok(AffectedSelection {
+                packages: vec!["pkg".into()],
+                target_args: vec!["--test".into(), "foo".into()],
+                full_workspace: false,
+                reason: "affected_targets:pkg:test:foo".into(),
+                fallback_reason: None,
+            })
         } else {
             Ok(AffectedSelection {
                 packages: vec!["base".into(), "consumer".into()],
+                target_args: vec![],
                 full_workspace: false,
                 reason: "changed crates and reverse dependencies".into(),
                 fallback_reason: None,
@@ -898,6 +908,100 @@ async fn overlapping_edit_supersedes_a_green_check_without_poisoning_the_cache()
 }
 
 #[tokio::test]
+async fn retry_superseded_is_opt_in_and_checks_the_new_revision() {
+    for retry in [false, true] {
+        let mut fixture = Fixture::launch(NO_SPECULATION).await;
+        let c = &fixture.client;
+        c.edit("error:old");
+        c.trust().await;
+        fixture.mock.hold.store(true, SeqCst);
+        let running = c.start(
+            "diagnostics.get",
+            json!({"retry_superseded":retry, "touched_paths":["src/deleted.rs"]}),
+        );
+        eventually(|| fixture.mock.active_jobs.load(SeqCst) > 0).await;
+        c.edit("warning:updated");
+        fixture.mock.hold.store(false, SeqCst);
+        fixture.mock.permits.add_permits(1);
+        let result = running.await.unwrap().result.unwrap();
+        assert_eq!(result["current_revision"], 2);
+        if retry {
+            assert_eq!(result["status"], "ok");
+            assert_eq!(result["authoritative"], true);
+            assert_eq!(result["requested_revision"], 2);
+            assert_eq!(result["diagnostics"][0]["message"], "updated");
+            assert_eq!(fixture.mock.checks(), 2);
+            // A deleted path is not retained in the observed file set.
+            let deleted = PathBuf::from("src/deleted.rs");
+            let scans = fixture.mock.scans.lock().unwrap();
+            assert!(scans.iter().all(|paths| paths.contains(&deleted)));
+        } else {
+            assert_eq!(result["status"], "superseded");
+            assert_eq!(result["authoritative"], false);
+            assert_eq!(result["requested_revision"], 1);
+            assert_eq!(fixture.mock.checks(), 1);
+        }
+        fixture.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn retry_superseded_stops_after_a_second_overlapping_edit() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    fixture.mock.hold.store(true, SeqCst);
+    let running = c.start("diagnostics.get", json!({"retry_superseded":true}));
+    eventually(|| fixture.mock.active_jobs.load(SeqCst) > 0).await;
+    c.edit("first edit");
+    fixture.mock.permits.add_permits(1);
+    eventually(|| fixture.mock.checks() == 2).await;
+    c.edit("error:second edit");
+    fixture.mock.hold.store(false, SeqCst);
+    fixture.mock.permits.add_permits(1);
+    let result = running.await.unwrap().result.unwrap();
+    assert_eq!(result["status"], "superseded");
+    assert_eq!(result["authoritative"], false);
+    assert_eq!(result["requested_revision"], 2);
+    assert_eq!(result["current_revision"], 3);
+    assert_eq!(
+        result["job_id"],
+        fixture.mock.checks.lock().unwrap()[1].job_id
+    );
+    assert_eq!(fixture.mock.checks(), 2);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn retry_superseded_skips_short_budgets_and_reports_retry_timeout() {
+    for (wait_ms, status, attempts) in [(149, "superseded", 1), (500, "timeout", 2)] {
+        let mut fixture = Fixture::launch(NO_SPECULATION).await;
+        let c = &fixture.client;
+        c.trust().await;
+        fixture.mock.hold.store(true, SeqCst);
+        let running = c.start(
+            "diagnostics.get",
+            json!({"retry_superseded":true, "wait_ms":wait_ms}),
+        );
+        eventually(|| fixture.mock.active_jobs.load(SeqCst) > 0).await;
+        c.edit("changed");
+        // Release only the superseded job. A retry must time out on its own ticket.
+        fixture.mock.permits.add_permits(1);
+        let result = running.await.unwrap().result.unwrap();
+        assert_eq!(result["status"], status);
+        assert_eq!(result["authoritative"], false);
+        assert_eq!(fixture.mock.checks(), attempts);
+        assert_eq!(result["requested_revision"], attempts);
+        assert_eq!(result["current_revision"], 2);
+        assert_eq!(
+            result["job_id"],
+            fixture.mock.checks.lock().unwrap()[attempts - 1].job_id
+        );
+        fixture.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn diagnostic_diff_uses_full_same_spec_history_before_filtering() {
     let mut fixture = Fixture::launch(NO_SPECULATION).await;
     let c = &fixture.client;
@@ -1281,6 +1385,35 @@ async fn affected_tests_select_from_watcher_and_caller_edits_until_full_fallback
         .await;
     c.call("tests.run", json!({"mode":"affected"})).await;
     assert!(fixture.mock.selections.lock().unwrap()[2].paths.is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn passing_affected_targets_remain_partial_and_do_not_retire_edits() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    let fast = c
+        .call(
+            "tests.run",
+            json!({"mode":"affected", "touched_paths":["tests/foo.rs"]}),
+        )
+        .await;
+    let request = fixture.mock.tests.lock().unwrap()[0].clone();
+    assert_eq!(request.mode, TestRunMode::Affected);
+    assert_eq!(request.spec.packages, ["pkg"]);
+    assert_eq!(request.spec.target_args, ["--test", "foo"]);
+    assert_eq!(request.spec.completeness(), Completeness::PartialPackage);
+    assert_eq!(fast["check_spec_id"], request.spec.id());
+    assert_eq!(fast["selection_reason"], "affected_targets:pkg:test:foo");
+    assert_eq!(fast["summary"]["passed"], 1);
+    assert_eq!(fast["complete"], false);
+
+    c.call("tests.run", json!({"mode":"affected"})).await;
+    assert_eq!(
+        fixture.mock.selections.lock().unwrap()[1].paths,
+        [PathBuf::from("tests/foo.rs")]
+    );
     fixture.stop().await;
 }
 

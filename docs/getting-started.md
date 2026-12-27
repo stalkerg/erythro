@@ -6,8 +6,24 @@ All three use the same per-user daemon and workspace trust decisions.
 
 ## 1. Install and check the host
 
-On Linux, use Rust 1.95 or newer and a working native build toolchain. From
-a shell with Cargo on `PATH`:
+Use Linux (x86-64 or ARM64) or macOS on Apple Silicon. You'll need Cargo,
+Rust and a native build toolchain for the projects you check. On macOS,
+install the Xcode Command Line Tools with `xcode-select --install` if needed.
+
+**Prebuilt binary.** Download the matching `.tar.gz` from
+[GitHub Releases](https://github.com/stalkerg/erythro/releases):
+`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` or
+`aarch64-apple-darwin`. Compare its SHA-256 digest with `SHA256SUMS.txt`,
+extract the archive and run these commands **inside the extracted directory**:
+
+```sh
+mkdir -p "$HOME/.local/bin"
+install -m 755 ./erythro "$HOME/.local/bin/erythro"
+export PATH="$HOME/.local/bin:$PATH"
+erythro doctor --pretty
+```
+
+**Build from source.** With Rust 1.95 or newer and Cargo on `PATH`:
 
 ```sh
 git clone https://github.com/stalkerg/erythro.git
@@ -17,8 +33,8 @@ export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 erythro doctor --pretty
 ```
 
-Already have a checkout? Start at `cargo install`. Keep this checkout for
-the [agent skill](#5-install-the-agent-skill).
+Both options include the [agent skill](#one-command-agent-setup) in the
+binary. You don't need a checkout to install it.
 
 `erythro doctor` prints JSON with `ok`, `tools`, `socket` and `reachable`.
 It checks the host outside the checkout, without evaluating project toolchain
@@ -30,7 +46,9 @@ Nothing is installed automatically.
 For the full check, lint and navigation workflow, install Clippy and
 rust-analyzer for the toolchain you use. The analyzer is needed for L1
 navigation, not for Cargo checks. [Nextest](https://nexte.st/docs/installation/from-source/)
-is recommended for tests; erythro can fall back to Cargo.
+is recommended for tests; erythro can fall back to Cargo. On macOS you can
+use [`brew install cargo-nextest`](https://formulae.brew.sh/formula/cargo-nextest)
+instead of the Cargo install command below.
 
 ```sh
 rustup component add clippy rust-analyzer
@@ -83,7 +101,7 @@ including manifests and generated files, by repeating `--touched PATH`.
 Paths below are relative to the workspace root.
 
 ```sh
-erythro check --touched crates/erythro-cli/src/main.rs
+erythro check --retry-superseded --touched crates/erythro-cli/src/main.rs
 erythro test --mode affected --touched crates/erythro-cli/src/main.rs
 erythro context outline crates/erythro-cli/src/main.rs
 erythro context search VerifyKind
@@ -100,7 +118,16 @@ For a final workspace check require `status: "ok"`, `level: "L2"`,
 `auth: true`, `errors: 0`, `scope: "workspace"`, and no `req_rev`, `comp` or
 `err`. Use `--full` for the raw protocol response including spans and job IDs.
 
-**Affected tests are a fast loop.** A pruned run is partial:
+**Overlapping edits.** If files change during a check, `--retry-superseded`
+lets the daemon retry once against the new revision within the original
+`--wait-ms` budget. The CLI defaults to no retry. MCP `rust_check` enables
+it by default; pass `{"retry_superseded":false}` to see the first result.
+
+**Affected tests are a fast loop.** `--mode affected` prunes packages and
+individual Cargo targets before building. For example, editing only
+`tests/parse.rs` in a single crate can select just `--test parse`. If the
+edits can't be narrowed to specific targets, erythro uses the affected
+packages or falls back to the workspace. A pruned run is partial:
 `complete: false`, `ok: false`, nonzero exit even if every selected test
 passed. Inspect `sel`, `fallback`, counts and failures. Do not chain this
 exploratory step with `&&` as if it were a final pass. Before committing:
@@ -111,14 +138,47 @@ erythro test --mode workspace --doctests
 ```
 
 For focused tests, try `erythro test --mode filter -p erythro-cli --filter verify`.
-Optional L3 overrides are `--linker default|lld|mold|wild` and
-`--codegen llvm|cranelift`. Leave them unset for the normal toolchain.
-Use `erythro doctor` to check linker availability. The
-[Wild](https://github.com/wild-linker/wild) override also needs Clang;
-Cranelift requires nightly and its codegen component. Measure before adopting
-these for a project; use the native toolchain for the final run.
+For faster iteration, try `erythro test --mode affected --touched tests/parse.rs --linker auto`
+(MCP `rust_test`: `"linker":"auto"`). On Linux, auto selects the first
+available option: [Wild](https://github.com/wild-linker/wild) with Clang,
+mold, `ld.lld`, then the default linker. On macOS it keeps the native default.
+Use `erythro doctor` to check the host. Explicit linker choices are
+`default|lld|mold|wild`; `--codegen llvm|cranelift` selects the code generator.
+Cranelift needs nightly and its codegen component. Leave overrides unset for
+final verification.
 
 ## 4. Connect an MCP client
+
+### One-command agent setup
+
+Preview the changes, then repeat without `--dry-run` to apply them:
+
+```sh
+erythro setup --client codex --dry-run --pretty
+erythro setup --client codex --pretty
+```
+
+Choose `claude`, `codex`, `opencode`, `t3` or `all`. The default scope is
+`user`. For project files, run from the intended workspace or pass an exact
+root, for example `erythro --root /path/to/repo setup --client claude --scope project`.
+Setup installs the embedded skill in `.claude/skills/erythro/` for Claude
+and `.agents/skills/erythro/` for the others, under your home or workspace.
+
+| Client | User scope | Project scope |
+| --- | --- | --- |
+| Claude Code | Prints the `claude mcp add` step; leaves `~/.claude.json` alone | Merges into `.mcp.json` |
+| Codex | Appends the server to `~/.codex/config.toml` if missing | Skill only; configure MCP in the user file |
+| OpenCode | Merges into `$XDG_CONFIG_HOME/opencode/opencode.json` (default `~/.config/opencode/opencode.json`) | Merges into `opencode.json` |
+| T3 Code | Prints the local server JSON to register manually | Same manual step |
+
+Complete any `manual_step` actions, then [verify the connection](#verify-the-connection).
+Setup uses the running executable's path; pass `--binary erythro` to use
+`PATH` in a shared project config. Rerunning setup refreshes the skill and
+preserves existing server entries, including custom `erythro` settings.
+Setup does **not** grant workspace trust unless you add `--trust` after
+reviewing the project. A dry run never writes files or grants trust.
+
+### Manual configuration
 
 Let the client launch `erythro mcp` as a **local stdio server**, not an HTTP
 service. Do not start a separate copy in a terminal. If your GUI cannot find
@@ -200,16 +260,19 @@ the project, pass an absolute `root` on each call, or configure
 
 ## 5. Install the agent skill
 
-The [skill](../skills/erythro/SKILL.md) teaches routing and verdict rules even
-when MCP is unavailable. From the erythro checkout, run the line for your
-client to install it for your user:
+Skip this step if you used `erythro setup`. The [skill](../skills/erythro/SKILL.md)
+teaches routing and verdict rules even when MCP is unavailable. To install
+only the skill, run the commands for your client from the extracted archive
+or the erythro checkout:
 
 ```sh
-# Codex CLI, OpenCode and Antigravity share this location:
-install -Dm644 skills/erythro/SKILL.md "$HOME/.agents/skills/erythro/SKILL.md"
+# Codex CLI, OpenCode, T3 Code and Antigravity:
+mkdir -p "$HOME/.agents/skills/erythro"
+install -m 644 skills/erythro/SKILL.md "$HOME/.agents/skills/erythro/SKILL.md"
 
 # Claude Code:
-install -Dm644 skills/erythro/SKILL.md "$HOME/.claude/skills/erythro/SKILL.md"
+mkdir -p "$HOME/.claude/skills/erythro"
+install -m 644 skills/erythro/SKILL.md "$HOME/.claude/skills/erythro/SKILL.md"
 ```
 
 For project-only installation use `.agents/skills/erythro/SKILL.md` in the
@@ -315,7 +378,7 @@ MCP configuration.
 
 | Symptom | What to do |
 | --- | --- |
-| `superseded` on a cold build | A `build.rs` that generates sources inside the tree may change inputs mid-run. Let generation finish, inspect the changes and **retry the same request once**. If it repeats, investigate the generator or concurrent edits. Never count the superseded result as a pass. |
+| `superseded` on a cold build | A `build.rs` that generates sources inside the tree may change inputs mid-run. Try `erythro check --retry-superseded` (already enabled for MCP checks). If it persists, inspect the generator or concurrent edits instead of looping. Never count a superseded result as a pass. |
 | `lockfile_out_of_date` | The locked build needs a lockfile change. Ask for approval, update and review `Cargo.lock` deliberately, then rerun the locked check. Do not silently use `--unlocked`. |
 | `degraded` LSP or missing navigation | Check `erythro doctor` and `erythro overview`. Match rust-analyzer and proc macros to the worktree toolchain, fix build-script errors, then retry navigation. Use L2 for the build verdict. |
 | `timeout` on first check | Inspect `erythro status` and pull again with a longer `--wait-ms`. For tests and L4 use `--timeout-ms`; configure a longer client-side MCP timeout too. |

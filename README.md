@@ -64,7 +64,7 @@ Fast signal without false confidence: partial runs return `complete: false` and 
 
 ### For developers
 
-Linux, Rust 1.95+, and a native build toolchain:
+Linux (`x86_64`, `aarch64`) or macOS (Apple Silicon), Rust 1.95+, and a native build toolchain:
 
 ```sh
 cargo install --git https://github.com/stalkerg/erythro erythro-cli --locked
@@ -72,7 +72,7 @@ rustup component add rust-analyzer clippy
 erythro doctor --pretty
 ```
 
-Prebuilt Linux binaries (`x86_64` and `aarch64`) are also available on [GitHub Releases](https://github.com/stalkerg/erythro/releases). Recommended test runner: `cargo install --locked cargo-nextest`.
+Prebuilt Linux and macOS binaries are also on [GitHub Releases](https://github.com/stalkerg/erythro/releases). Recommended test runner: `cargo install --locked cargo-nextest`.
 
 Inside any Rust workspace, grant trust once and run your first check (the daemon starts automatically on demand and never builds untrusted repos):
 
@@ -90,7 +90,14 @@ erythro test --mode workspace --doctests
 
 ### For coding agents
 
-CLI agents get compact JSON out of the box. For MCP, point your client at `erythro mcp` over stdio — six stateless tools (`rust_workspace`, `rust_check`, `rust_test`, `rust_context`, `rust_verify`, `rust_logs`), zero session boilerplate:
+CLI agents get compact JSON out of the box. To wire MCP and install the agent skill in one command (preview first with `--dry-run`):
+
+```sh
+erythro setup --client codex --pretty           # or: claude, opencode, t3, all
+erythro setup --client claude --scope project --pretty
+```
+
+Or configure `erythro mcp` manually as a local stdio server — six stateless tools (`rust_workspace`, `rust_check`, `rust_test`, `rust_context`, `rust_verify`, `rust_logs`), zero session boilerplate:
 
 **Claude Code**
 
@@ -129,6 +136,6 @@ tool_timeout_sec = 600
 
 [Getting started](docs/getting-started.md) · [Architecture](docs/architecture.md) ·
 [Baseline benchmarks](docs/benchmarks.md) · [Replay benchmarks](docs/p1-benchmarks.md) ·
-[Agent skill](skills/erythro/SKILL.md)
+[Changelog](CHANGELOG.md) · [Agent skill](skills/erythro/SKILL.md)
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

@@ -47,7 +47,8 @@ static TOOLS: LazyLock<[Value; 6]> = LazyLock::new(|| {
                 "all_features":flag,"no_default_features":flag,"touched_paths":strings,
                 "min_level":{"type":"string","enum":["L2","L1"]},"wait_ms":number,
                 "severity":{"type":"string","enum":["error","warning","note","help"]},
-                "limit":number,"diff_from_revision":number,"force_refresh":flag
+                "limit":number,"diff_from_revision":number,"force_refresh":flag,
+                "retry_superseded":{"type":"boolean","default":true,"description":"Retry once if edits supersede the check."}
             }),
             &[],
         ),
@@ -58,7 +59,7 @@ static TOOLS: LazyLock<[Value; 6]> = LazyLock::new(|| {
                 "mode":{"type":"string","enum":["filter","crate","workspace","affected"]},
                 "filter":string,"packages":strings,"include_doctests":flag,"features":strings,
                 "all_features":flag,"no_default_features":flag,"touched_paths":strings,"timeout_ms":number,
-                "linker":{"type":"string","enum":["default","lld","mold","wild"]},
+                "linker":{"type":"string","enum":crate::LINKERS},
                 "codegen":{"type":"string","enum":["llvm","cranelift"]}
             }),
             &[],
@@ -142,6 +143,9 @@ fn tool_request(
             _ => bail!("expected action overview, status or trust"),
         },
         "rust_check" => {
+            fields
+                .entry("retry_superseded")
+                .or_insert(Value::Bool(true));
             let mut p: DiagnosticsGetParams = serde_json::from_value(args)?;
             ensure!(
                 matches!(
@@ -359,10 +363,13 @@ mod tests {
                 "rust_verify",
             ]
         );
+        let retry = &tools[1]["inputSchema"]["properties"]["retry_superseded"];
+        assert_eq!(retry["type"], "boolean");
+        assert_eq!(retry["default"], true);
         let test = &tools[2]["inputSchema"]["properties"];
         assert_eq!(
             test["linker"]["enum"],
-            json!(["default", "lld", "mold", "wild"])
+            json!(["default", "auto", "lld", "mold", "wild"])
         );
         assert_eq!(test["codegen"]["enum"], json!(["llvm", "cranelift"]));
         let verify = &tools[5]["inputSchema"];
@@ -376,6 +383,21 @@ mod tests {
             assert_eq!(tool["inputSchema"]["properties"]["full"]["type"], "boolean");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         }
+    }
+
+    #[test]
+    fn check_retries_by_default_and_test_accepts_auto_linker() {
+        for (args, expected) in [
+            (json!({}), true),
+            (json!({"retry_superseded":true}), true),
+            (json!({"retry_superseded":false}), false),
+        ] {
+            let (req, _) = tool_request("rust_check", args, None).unwrap();
+            assert_eq!(req.params["retry_superseded"], expected);
+        }
+        assert!(tool_request("rust_check", json!({"retry_superseded":"false"}), None).is_err());
+        let (req, _) = tool_request("rust_test", json!({"linker":"auto"}), None).unwrap();
+        assert_eq!(req.params["linker"], "auto");
     }
 
     #[tokio::test]

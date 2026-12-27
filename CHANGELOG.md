@@ -2,6 +2,16 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.2.0] - 2026-12-27
+
+### Added
+
+- **macOS (Apple Silicon) support** (`aarch64-apple-darwin`): portable Unix RSS sampling (`ps` fallback alongside Linux `/proc` PSS), macOS-aware `erythro doctor`, captured `DYLD_LIBRARY_PATH`/`SDKROOT`/`DEVELOPER_DIR` environment keys, macOS CI matrix, and Apple Silicon release tarballs.
+- **Target-level L3 pruning (`--mode affected` v2)**: narrows single-crate edits to exact Cargo targets (`--test <name>`, `--bin <name>`, or `--lib` / `--lib --tests`) with conservative fallbacks for shared helpers, bin-owned modules, and manifests.
+- **Automatic fast linker selection (`--linker auto`)**: picks `wild` (with `clang`), `mold`, or `ld.lld` on Linux (falling back silently to the default linker) and native `ld64` on macOS, isolated per artifact lane.
+- **Bounded `Superseded` retry (`--retry-superseded` / MCP `retry_superseded`)**: recovers once from transient edit bursts within the remaining `wait_ms` deadline before returning `superseded` (enabled by default in MCP `rust_check`).
+- **One-command agent setup (`erythro setup`)**: idempotently merges MCP config and installs the embedded `SKILL.md` for Claude Code, Codex, OpenCode, and T3 Code, with `--dry-run` preview and explicit `--trust`.
+
 ## [0.1.0] - 2026-12-27
 
 Initial public release.

@@ -103,6 +103,7 @@ impl Sandbox {
             no_default_features: false,
             toolchain_id: "test".into(),
             compiler_flags: vec![],
+            target_args: vec![],
             extra_args: vec![],
             environment_digest: env_digest(&self.env),
             lockfile_mode: LockfileMode::default(),
@@ -225,6 +226,7 @@ async fn affected_falls_back_for_ambiguous_or_graph_changing_inputs() -> Result<
         "Cargo.lock",
         ".cargo/config",
         ".cargo/config.toml",
+        "crates/leaf-a/.cargo/config.local",
         "rust-toolchain",
         "rust-toolchain.toml",
         "crates/leaf-b/Cargo.toml",
@@ -237,7 +239,7 @@ async fn affected_falls_back_for_ambiguous_or_graph_changing_inputs() -> Result<
     ] {
         let full = s.affected(&["crates/leaf-a/src/lib.rs", path]).await?;
         assert!(
-            full.full_workspace && full.packages.is_empty(),
+            full.full_workspace && full.packages.is_empty() && full.target_args.is_empty(),
             "{path}: {full:?}"
         );
         assert_eq!(full.reason, "fallback_full_workspace");
@@ -666,6 +668,23 @@ async fn lane_gc_counts_hardlinks_once_honors_active_and_then_ttl() -> Result<()
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn process_exited(pid: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.starts_with(" Z ")),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_exited(pid: u32) -> bool {
+    // SAFETY: signal zero checks for the descendant without sending a signal.
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
 #[tokio::test]
 async fn cancellation_kills_term_resistant_descendant_and_lease_protects_running_job() -> Result<()>
 {
@@ -702,10 +721,7 @@ async fn cancellation_kills_term_resistant_descendant_and_lease_protects_running
     .await?;
     assert!(matches!(result, Err(BackendError::Cancelled)));
     timeout(Duration::from_secs(2), async {
-        while let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
-            if stat.contains(") Z ") {
-                break;
-            }
+        while !process_exited(pid) {
             sleep(Duration::from_millis(5)).await;
         }
     })
@@ -726,5 +742,7 @@ async fn l3_deadline_is_enforced_even_without_cancel_sender() -> Result<()> {
     Ok(())
 }
 
+#[path = "backend/targets.rs"]
+mod targets;
 #[path = "backend/verification.rs"]
 mod verification;

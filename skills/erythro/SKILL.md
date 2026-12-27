@@ -48,18 +48,19 @@ Use `--pretty` instead of `--full` for a human-readable CLI summary.
   `errors: 0`, `scope: "workspace"` and no `err`, `req_rev` or `comp`. A `req_rev`
   differs from `rev`; `comp: "pkg"` or `"file"` means partial coverage. A package
   check misses downstream consumers; clippy and check differ. L1 is provisional.
-  Pull L2 again after a timeout or superseded revision.
-- On a cold build, `build.rs` may regenerate in-tree sources and cause
-  `superseded`. Inspect the changes, wait for generation to settle and **retry
-  the same request once**. If it recurs, investigate the generator or other
-  writers instead of looping or accepting stale results.
-- Use `affected` for a fast loop: Stage 1 prunes Cargo targets **before** building.
+- `rust_check` retries a `superseded` revision once within the wait budget
+  (disable with `retry_superseded: false`). CLI: opt in with
+  `erythro check --retry-superseded`. If edits keep interrupting checks,
+  inspect generators and concurrent writers. Never accept a stale result.
+- `--mode affected` prunes packages and, when possible, individual Cargo
+  targets **before** building (e.g. a single edited integration test).
   Inspect `sel` and `fallback`. A pruned run reports `complete: false`, `ok: false`
   and a nonzero CLI exit even if all selected tests passed. **Before committing**, run
   `erythro test --mode workspace --doctests` (MCP: `mode: "workspace"`,
   `include_doctests: true`). Check `ok`, `complete`, counts, failures and timeouts.
   `doctests: true` marks observed results; `doc_passed: false` means none passed.
-  Keep `linker` and `codegen` overrides (`--linker`, `--codegen`) opt-in.
+  `--linker auto` (MCP: `linker: "auto"`) opts into a detected Linux linker
+  or the native default. Omit linker and codegen overrides for the final run.
 - Use L4 on demand. Discover first, then scope runs with `packages`, `target`
   and `timeout_ms` (CLI: `-p`, `--target`, `--timeout-ms`). Only `passed`
   verifies the selected target; `no_targets` is not a pass. Preserve findings,

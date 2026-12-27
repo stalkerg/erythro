@@ -190,6 +190,7 @@ impl Workspace {
             no_default_features: params.no_default_features,
             toolchain_id,
             compiler_flags: Vec::new(),
+            target_args: Vec::new(),
             extra_args: Vec::new(),
             environment_digest: env_digest(&ctx.env),
             lockfile_mode: params.lockfile_mode.unwrap_or_default(),

@@ -1,5 +1,7 @@
 mod output;
 
+use std::path::PathBuf;
+
 use erythro_protocol::{
     BackendError, BuildErrorInfo, BuildLogRecord, CheckCommand, CodegenKind, L3ExecutionResult,
     L3RunRequest, LinkerKind, TestCaseResult, TestOutcome, TestRunMode, TestSummary,
@@ -7,6 +9,7 @@ use erythro_protocol::{
 use tokio::sync::watch;
 
 use crate::CargoBackendConfig;
+use crate::affected::selection_reason;
 use crate::lanes::Lease;
 use crate::process::{
     Job, LOG_LIMIT, Stage, append_tail, build_error, cargo_command, lockfile_error,
@@ -14,38 +17,78 @@ use crate::process::{
 use crate::toolchain::{self, find_program};
 use output::{Libtest, Nextest, binary_id};
 
+enum Linker {
+    Default,
+    Lld,
+    Mold,
+    Wild(PathBuf),
+}
+
+fn resolve_linker(req: &L3RunRequest) -> Result<Linker, BackendError> {
+    let find = |name| find_program(name, &req.root, &req.env);
+    let wild = || find("wild").or_else(|| find("ld.wild"));
+    let mold = || find("mold").or_else(|| find("ld.mold"));
+    match req.linker.unwrap_or(LinkerKind::Default) {
+        LinkerKind::Default => Ok(Linker::Default),
+        LinkerKind::Lld => Ok(Linker::Lld),
+        LinkerKind::Mold => mold().map(|_| Linker::Mold).ok_or_else(|| {
+            BackendError::Toolchain(
+                "mold not found on PATH; install the mold package and add it to PATH".into(),
+            )
+        }),
+        LinkerKind::Wild => wild().map(Linker::Wild).ok_or_else(|| {
+            BackendError::Toolchain(
+                "wild not found on PATH; cargo install --locked wild-linker".into(),
+            )
+        }),
+        #[cfg(target_os = "linux")]
+        LinkerKind::Auto => Ok(
+            if let Some(path) = wild()
+                && find("clang").is_some()
+            {
+                Linker::Wild(path)
+            } else if mold().is_some() {
+                Linker::Mold
+            } else if find("ld.lld").is_some() {
+                Linker::Lld
+            } else {
+                Linker::Default
+            },
+        ),
+        #[cfg(not(target_os = "linux"))]
+        LinkerKind::Auto => Ok(Linker::Default),
+    }
+}
+
 async fn accelerators(
     req: &mut L3RunRequest,
     job: &mut Job,
     lease: &mut Lease,
 ) -> Result<(), BackendError> {
     let mut flags = Vec::new();
-    match req.linker.unwrap_or(LinkerKind::Default) {
-        LinkerKind::Default => {}
-        LinkerKind::Lld => flags.extend(["-C".into(), "link-arg=-fuse-ld=lld".into()]),
-        linker => {
-            let (name, hint) = if linker == LinkerKind::Mold {
-                ("mold", "install the mold package and add it to PATH")
-            } else {
-                ("wild", "cargo install --locked wild-linker")
-            };
-            let path = find_program(name, &req.root, &req.env)
-                .or_else(|| find_program(&format!("ld.{name}"), &req.root, &req.env))
-                .ok_or_else(|| {
-                    BackendError::Toolchain(format!("{name} not found on PATH; {hint}"))
-                })?;
-            *lease = lease.isolate(name).await?;
-            if linker == LinkerKind::Mold {
-                flags.extend(["-C".into(), "link-arg=-fuse-ld=mold".into()]);
-            } else {
-                // Clang accepts an absolute path even without an ld.wild symlink.
-                flags.extend([
-                    "-C".into(),
-                    "linker=clang".into(),
-                    "-C".into(),
-                    format!("link-arg=--ld-path={}", path.display()),
-                ]);
+    match resolve_linker(req)? {
+        Linker::Default => {}
+        Linker::Lld => {
+            // Explicit LLD historically shares the baseline lane. Auto can
+            // change with PATH, so keep its selected artifacts separate.
+            if req.linker == Some(LinkerKind::Auto) {
+                *lease = lease.isolate("lld").await?;
             }
+            flags.extend(["-C".into(), "link-arg=-fuse-ld=lld".into()]);
+        }
+        Linker::Mold => {
+            *lease = lease.isolate("mold").await?;
+            flags.extend(["-C".into(), "link-arg=-fuse-ld=mold".into()]);
+        }
+        Linker::Wild(path) => {
+            *lease = lease.isolate("wild").await?;
+            // Clang accepts an absolute path even without an ld.wild symlink.
+            flags.extend([
+                "-C".into(),
+                "linker=clang".into(),
+                "-C".into(),
+                format!("link-arg=--ld-path={}", path.display()),
+            ]);
         }
     }
     if req.codegen == Some(CodegenKind::Cranelift) {
@@ -243,8 +286,11 @@ pub(crate) async fn run_l3(
             req.spec.workspace = req.spec.packages.is_empty();
             req.spec.scope_label()
         }
-        TestRunMode::Affected if !req.spec.workspace && !req.spec.packages.is_empty() => {
-            format!("affected_crates:{}", req.spec.packages.join(","))
+        TestRunMode::Affected
+            if !req.spec.target_args.is_empty()
+                || (!req.spec.workspace && !req.spec.packages.is_empty()) =>
+        {
+            selection_reason(&req.spec.packages, &req.spec.target_args)
         }
         TestRunMode::Affected => {
             // Empty selection is a conservative fallback, not Cargo's default
@@ -307,6 +353,7 @@ pub(crate) async fn run_l3(
         }
         .into(),
         complete: step.error.is_none()
+            && req.spec.target_args.is_empty()
             && (req.mode != TestRunMode::Affected || (req.spec.workspace && req.filter.is_none())),
         selection_reason: Some(selection),
         fallback_reason,

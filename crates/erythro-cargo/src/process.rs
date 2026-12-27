@@ -95,7 +95,11 @@ pub(crate) fn cargo_command(
     for package in &spec.packages {
         cmd.args(["-p", package]);
     }
-    if stage != Stage::Doctest {
+    if stage != Stage::Doctest && !spec.target_args.is_empty() {
+        // Selectors replace the broad defaults: adding --tests to --test NAME
+        // would also run every other test target in the package.
+        cmd.args(&spec.target_args);
+    } else if stage != Stage::Doctest {
         match spec.target_kinds {
             // Explicit --tests selects unit and integration tests, not doctests.
             TargetKindScope::Default if stage == Stage::Test => {

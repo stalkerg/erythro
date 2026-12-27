@@ -1,4 +1,4 @@
-//! Cargo execution, toolchain resolution, fs-sync barrier, artifact lanes, and PSS resource tracking.
+//! Cargo execution, toolchain resolution, fs-sync barrier, artifact lanes, and process-tree memory tracking.
 
 mod affected;
 mod fs_sync;
@@ -8,6 +8,7 @@ mod l4;
 mod lanes;
 mod process;
 mod resources;
+mod rust_source;
 mod toolchain;
 
 use std::collections::{BTreeMap, HashMap};

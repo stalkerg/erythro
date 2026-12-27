@@ -167,6 +167,7 @@ pub trait CargoBackend: Send + Sync {
     ) -> Result<AffectedSelection, BackendError> {
         Ok(AffectedSelection {
             packages: vec![],
+            target_args: vec![],
             full_workspace: true,
             reason: "fallback_full_workspace".into(),
             fallback_reason: Some("affected package selection not implemented".into()),

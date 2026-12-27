@@ -324,6 +324,69 @@ async fn proof_timeout_preserves_partial_log_and_empty_output_is_not_a_pass() ->
 }
 
 #[tokio::test]
+async fn auto_linker_uses_available_linux_tools_in_priority_order_or_the_native_lane() -> Result<()>
+{
+    let mut s = Sandbox::new()?;
+    s.env.insert("PATH".into(), "/nonexistent".into());
+    s.script(
+        "cargo",
+        r#"
+        test "$CARGO_TARGET_DIR" = "$CARGO_BUILD_BUILD_DIR" || exit 20
+        printf '%s\n' "$CARGO_TARGET_DIR" "$RUSTFLAGS"
+    "#,
+    )?;
+
+    // Add tools cumulatively. Wild alone must not displace another linker.
+    for (add, dir, flag) in [
+        (None, "-l3", ""),
+        (Some("ld.wild"), "-l3", ""),
+        (Some("ld.lld"), "-l3/lld", "-C link-arg=-fuse-ld=lld"),
+        (Some("ld.mold"), "-l3/mold", "-C link-arg=-fuse-ld=mold"),
+        (Some("mold"), "-l3/mold", "-C link-arg=-fuse-ld=mold"),
+        (
+            Some("clang"),
+            "-l3/wild",
+            "-C linker=clang -C link-arg=--ld-path=",
+        ),
+        (
+            Some("wild"),
+            "-l3/wild",
+            "-C linker=clang -C link-arg=--ld-path=",
+        ),
+    ] {
+        if let Some(name) = add {
+            s.script(name, "exit 0")?;
+        }
+        let mut req = s.tests();
+        req.linker = Some(LinkerKind::Auto);
+        let result = s.cargo.run_l3(req, no_cancel()).await?;
+        assert!(result.build_error.is_none(), "{:?}", result.log);
+        let (dir, flag) = if cfg!(target_os = "linux") {
+            (dir, flag)
+        } else {
+            ("-l3", "")
+        };
+        let mut output = result.log.stdout_tail.lines();
+        assert!(output.next().unwrap().ends_with(dir), "{:?}", result.log);
+        let flags = output.next().unwrap();
+        if dir == "-l3/wild" {
+            let name = if add == Some("clang") {
+                "ld.wild"
+            } else {
+                "wild"
+            };
+            assert_eq!(
+                flags,
+                format!("{flag}{}/cargo/bin/{name}", s.base.display())
+            );
+        } else {
+            assert_eq!(flags, flag);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn l3_accelerators_preserve_client_flags_and_isolate_artifacts() -> Result<()> {
     let mut s = Sandbox::new()?;
     s.env.insert("PATH".into(), "/nonexistent".into());

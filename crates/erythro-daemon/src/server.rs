@@ -275,19 +275,16 @@ impl Coordinator {
         Ok(response)
     }
 
-    async fn diagnostics(
-        self: &Arc<Self>,
-        p: DiagnosticsGetParams,
+    async fn diagnostics_attempt(
+        &self,
+        tree: &Arc<Workspace>,
+        p: &DiagnosticsGetParams,
+        started: Instant,
+        wait: Duration,
     ) -> Result<DiagnosticsGetResponse> {
-        ensure!(
-            !matches!(p.command, Some(CheckCommand::Test | CheckCommand::Doctest)),
-            "diagnostics.get only accepts check and clippy"
-        );
-        let started = Instant::now();
-        let tree = self.open(&p.ctx).await?;
-        let Ok(session) = pull(&tree, &p.ctx).await else {
+        let Ok(session) = pull(tree, &p.ctx).await else {
             let mut response = diagnostics_response(
-                &tree.check_spec(&p, String::new()),
+                &tree.check_spec(p, String::new()),
                 0,
                 DiagnosticStatus::UntrustedWorkspace,
             );
@@ -308,8 +305,8 @@ impl Coordinator {
             .cargo
             .resolve_toolchain(&tree.root, &p.ctx.env)
             .await?;
-        let spec = tree.check_spec(&p, toolchain.id());
-        let mut response = if local {
+        let spec = tree.check_spec(p, toolchain.id());
+        if local {
             let lsp = &self.server.lsp;
             let changed = tree.sync_semantic(lsp.as_ref(), &toolchain, &p.ctx).await?;
             let paths = if p.touched_paths.is_empty() {
@@ -334,7 +331,7 @@ impl Coordinator {
             result.authoritative = false;
             result.diagnostics = diagnostics;
             result.duration_ms = started.elapsed().as_millis() as u64;
-            result
+            Ok(result)
         } else {
             let priority = if p.force_refresh {
                 Priority::Refresh
@@ -352,11 +349,35 @@ impl Coordinator {
             };
             let ticket = self.scheduler.submit(work, priority)?;
             drop(session);
-            let wait = Duration::from_millis(p.wait_ms.unwrap_or(30_000));
             ticket
                 .diagnostics(wait.saturating_sub(started.elapsed()))
-                .await?
-        };
+                .await
+        }
+    }
+
+    async fn diagnostics(
+        self: &Arc<Self>,
+        p: DiagnosticsGetParams,
+    ) -> Result<DiagnosticsGetResponse> {
+        ensure!(
+            !matches!(p.command, Some(CheckCommand::Test | CheckCommand::Doctest)),
+            "diagnostics.get only accepts check and clippy"
+        );
+        let started = Instant::now();
+        let wait = Duration::from_millis(p.wait_ms.unwrap_or(30_000));
+        let tree = self.open(&p.ctx).await?;
+        let attempt = || self.diagnostics_attempt(&tree, &p, started, wait);
+        let mut response = attempt().await?;
+        let remaining = wait.saturating_sub(started.elapsed());
+        if p.retry_superseded
+            && response.status == DiagnosticStatus::Superseded
+            && remaining >= Duration::from_millis(150)
+        {
+            // Let burst writes settle, then reacquire trust and scan afresh.
+            // Both attempts and the delay share the original wait budget.
+            sleep((remaining / 3).min(Duration::from_millis(120))).await;
+            response = attempt().await?;
+        }
         let baseline = p
             .diff_from_revision
             .filter(|_| response.authoritative)
@@ -401,7 +422,7 @@ impl Coordinator {
             .cargo
             .resolve_toolchain(&tree.root, &p.ctx.env)
             .await?;
-        let mut check = DiagnosticsGetParams {
+        let check = DiagnosticsGetParams {
             ctx: p.ctx.clone(),
             command: Some(CheckCommand::Test),
             workspace: match p.mode {
@@ -416,6 +437,7 @@ impl Coordinator {
             lockfile_mode: p.lockfile_mode,
             ..Default::default()
         };
+        let mut spec = tree.check_spec(&check, toolchain.id());
         let selection = if p.mode == Some(TestRunMode::Affected) && p.packages.is_empty() {
             let changed_paths = tree.changed_for_tests().await;
             let selection = self
@@ -423,9 +445,12 @@ impl Coordinator {
                 .cargo
                 .select_affected_packages(&tree.root, &p.ctx.env, &changed_paths)
                 .await?;
-            check.workspace = Some(selection.full_workspace);
+            spec.workspace = selection.full_workspace;
             if !selection.full_workspace {
-                check.packages = selection.packages.clone();
+                spec.packages = selection.packages.clone();
+                if !selection.target_args.is_empty() {
+                    spec.target_args = selection.target_args.clone();
+                }
             }
             Some(selection)
         } else {
@@ -434,10 +459,7 @@ impl Coordinator {
         let work = Work {
             tree: tree.clone(),
             snapshot,
-            task: Task::Tests {
-                spec: tree.check_spec(&check, toolchain.id()),
-                params: p,
-            },
+            task: Task::Tests { spec, params: p },
         };
         let ticket = self.scheduler.submit(work, Priority::Explicit)?;
         drop(session);

@@ -42,6 +42,9 @@ pub const CAPTURED_ENV_KEYS: &[&str] = &[
     "DATABASE_URL",
     "SQLX_OFFLINE",
     "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "SDKROOT",
+    "DEVELOPER_DIR",
     "ERYTHRO_BUILD_MODE",
 ];
 
@@ -136,6 +139,8 @@ pub struct CheckSpec {
     pub no_default_features: bool,
     pub toolchain_id: String,
     pub compiler_flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_args: Vec<String>,
     pub extra_args: Vec<String>,
     pub environment_digest: String,
     pub lockfile_mode: LockfileMode,
@@ -147,7 +152,7 @@ impl CheckSpec {
     }
 
     pub fn scope_label(&self) -> String {
-        if self.workspace && self.packages.is_empty() {
+        if self.workspace && self.packages.is_empty() && self.target_args.is_empty() {
             "workspace".to_string()
         } else if !self.packages.is_empty() {
             format!("packages:{}", self.packages.join(","))
@@ -157,7 +162,7 @@ impl CheckSpec {
     }
 
     pub fn completeness(&self) -> Completeness {
-        if self.workspace && self.packages.is_empty() {
+        if self.workspace && self.packages.is_empty() && self.target_args.is_empty() {
             Completeness::Workspace
         } else {
             Completeness::PartialPackage
@@ -374,6 +379,8 @@ pub enum TestRunMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AffectedSelection {
     pub packages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_args: Vec<String>,
     pub full_workspace: bool,
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -420,6 +427,7 @@ pub struct EffectSource {
 #[serde(rename_all = "snake_case")]
 pub enum LinkerKind {
     Default,
+    Auto,
     Lld,
     Mold,
     Wild,
@@ -593,6 +601,7 @@ mod tests {
             no_default_features: false,
             toolchain_id: "tc1".into(),
             compiler_flags: vec![],
+            target_args: vec![],
             extra_args: vec![],
             environment_digest: "env1".into(),
             lockfile_mode: LockfileMode::Locked,
