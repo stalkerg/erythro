@@ -24,6 +24,7 @@ pub const CAPTURED_ENV_KEYS: &[&str] = &[
     "RUSTUP_TOOLCHAIN",
     "RUSTUP_HOME",
     "CARGO_HOME",
+    "RUSTC",
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
     "CARGO_NET_OFFLINE",

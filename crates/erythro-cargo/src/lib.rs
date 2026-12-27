@@ -12,6 +12,7 @@ mod rust_source;
 mod toolchain;
 
 use std::collections::{BTreeMap, HashMap};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -45,10 +46,20 @@ impl Default for CargoBackendConfig {
     }
 }
 
-type FileStamp = Option<(u64, u64)>;
+type FileStamp = Option<(u64, u64, u64, u64)>;
 type WorkspaceCacheKey = (PathBuf, String, FileStamp, FileStamp);
+type ToolchainCacheKey = (PathBuf, String);
 
 const TOOLCHAIN_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_SMALL_CONFIG_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone)]
+struct CachedToolchain {
+    cached_at: Instant,
+    rustc_stamp: FileStamp,
+    cargo_stamp: FileStamp,
+    identity: ToolchainIdentity,
+}
 
 fn file_stamp(path: impl AsRef<Path>) -> FileStamp {
     let meta = std::fs::metadata(path).ok()?;
@@ -58,13 +69,74 @@ fn file_stamp(path: impl AsRef<Path>) -> FileStamp {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    Some((meta.len(), mtime))
+    Some((meta.dev(), meta.ino(), meta.len(), mtime))
+}
+
+fn config_file_digest(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() <= MAX_SMALL_CONFIG_BYTES
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        return Some(blake3::hash(&bytes).to_hex().to_string());
+    }
+    file_stamp(path).map(|stamp| canonical_hash(&stamp))
+}
+
+fn toolchain_cache_key(root: &Path, env: &BTreeMap<String, String>) -> ToolchainCacheKey {
+    let mut relevant = BTreeMap::new();
+    for key in [
+        "PATH",
+        "RUSTUP_TOOLCHAIN",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "RUSTC",
+    ] {
+        if let Some(value) = env.get(key) {
+            relevant.insert(key, value.as_str());
+        }
+    }
+    let mut files = Vec::new();
+    // Match rustup's directory walk: a toolchain file in any ancestor directory
+    // overrides the workspace toolchain.
+    for dir in root.ancestors() {
+        for name in ["rust-toolchain.toml", "rust-toolchain"] {
+            let path = dir.join(name);
+            if let Some(digest) = config_file_digest(&path) {
+                files.push((path, digest));
+            }
+        }
+    }
+    // Also track rustup's global settings.toml (default toolchain + directory overrides).
+    let rustup_home = env
+        .get("RUSTUP_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("RUSTUP_HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|home| PathBuf::from(home).join(".rustup"))
+        });
+    if let Some(dir) = rustup_home {
+        let settings = dir.join("settings.toml");
+        if let Some(digest) = config_file_digest(&settings) {
+            files.push((settings, digest));
+        }
+    }
+    (root.to_path_buf(), canonical_hash(&(relevant, files)))
 }
 
 /// Real Cargo L2/L3/L4 execution backend.
 pub struct RealCargoBackend {
     pub config: CargoBackendConfig,
-    toolchain_cache: RwLock<HashMap<WorkspaceCacheKey, (Instant, ToolchainIdentity)>>,
+    toolchain_cache: RwLock<HashMap<ToolchainCacheKey, CachedToolchain>>,
     metadata_cache: RwLock<HashMap<WorkspaceCacheKey, Arc<affected::WorkspaceGraph>>>,
 }
 
@@ -128,27 +200,31 @@ impl CargoBackend for RealCargoBackend {
         root: &Path,
         env: &BTreeMap<String, String>,
     ) -> Result<ToolchainIdentity, BackendError> {
-        let mut relevant = BTreeMap::new();
-        for key in ["PATH", "RUSTUP_TOOLCHAIN", "RUSTUP_HOME", "CARGO_HOME"] {
-            if let Some(value) = env.get(key) {
-                relevant.insert(key.to_string(), value.clone());
-            }
-        }
-        let key = (
-            root.to_path_buf(),
-            env_digest(&relevant),
-            file_stamp(root.join("rust-toolchain.toml")),
-            file_stamp(root.join("rust-toolchain")),
-        );
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let key = toolchain_cache_key(&canonical_root, env);
         if let Ok(guard) = self.toolchain_cache.read()
-            && let Some((cached_at, identity)) = guard.get(&key)
-            && cached_at.elapsed() < TOOLCHAIN_CACHE_TTL
+            && let Some(entry) = guard.get(&key)
+            && entry.cached_at.elapsed() < TOOLCHAIN_CACHE_TTL
+            && file_stamp(&entry.identity.rustc_path) == entry.rustc_stamp
+            && file_stamp(&entry.identity.cargo_path) == entry.cargo_stamp
         {
-            return Ok(identity.clone());
+            return Ok(entry.identity.clone());
         }
-        let identity = toolchain::resolve_toolchain(root, env).await?;
+        let identity = toolchain::resolve_toolchain(&canonical_root, env).await?;
+        let cached = CachedToolchain {
+            cached_at: Instant::now(),
+            rustc_stamp: file_stamp(&identity.rustc_path),
+            cargo_stamp: file_stamp(&identity.cargo_path),
+            identity: identity.clone(),
+        };
         if let Ok(mut guard) = self.toolchain_cache.write() {
-            guard.insert(key, (Instant::now(), identity.clone()));
+            guard.retain(|old, _| old.0 != key.0);
+            if guard.len() >= 64
+                && let Some(victim) = guard.keys().next().cloned()
+            {
+                guard.remove(&victim);
+            }
+            guard.insert(key, cached);
         }
         Ok(identity)
     }
@@ -254,4 +330,115 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(|err| BackendError::Execution(err.to_string()))?
         .map_err(BackendError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::var_os("TMPDIR")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join("tmp"));
+        let dir = base.join(format!(
+            "erythro-tc-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn toolchain_cache_key_tracks_ancestor_files_and_rustup_settings() {
+        let dir = scratch_dir("key");
+        let project = dir.join("org/app");
+        let rustup = dir.join("rustup");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&rustup).unwrap();
+        let env = BTreeMap::from([("RUSTUP_HOME".into(), rustup.display().to_string())]);
+
+        let initial = toolchain_cache_key(&project, &env);
+
+        // Adding a parent-directory rust-toolchain.toml must invalidate the key immediately.
+        let parent_tc = dir.join("org/rust-toolchain.toml");
+        fs::write(&parent_tc, "[toolchain]\nchannel = \"1.100.1\"\n").unwrap();
+        let with_parent = toolchain_cache_key(&project, &env);
+        assert_ne!(initial, with_parent);
+
+        // Editing the parent file with the exact same byte length must also invalidate.
+        fs::write(&parent_tc, "[toolchain]\nchannel = \"1.101.0\"\n").unwrap();
+        let updated_parent = toolchain_cache_key(&project, &env);
+        assert_ne!(with_parent, updated_parent);
+
+        // Changing rustup settings.toml (e.g. `rustup default` / `rustup override`) invalidates too.
+        fs::write(
+            rustup.join("settings.toml"),
+            "default_toolchain = \"1.101.0\"\n",
+        )
+        .unwrap();
+        let with_settings = toolchain_cache_key(&project, &env);
+        assert_ne!(updated_parent, with_settings);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_toolchain_invalidates_immediately_on_parent_override_and_binary_update() {
+        let dir = scratch_dir("live");
+        let bin = dir.join("bin");
+        let project = dir.join("org/app");
+        let rustup = dir.join("rustup");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&rustup).unwrap();
+
+        let write_fake_rustc = |ver: &str| {
+            let rustc = bin.join("rustc");
+            let script = format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--print\" ]; then echo '{}'; else printf 'rustc {ver}\\ncommit-hash: abc{ver}\\nhost: test-host\\n'; fi\n",
+                dir.display()
+            );
+            let tmp = bin.join(format!(".rustc-{ver}"));
+            fs::write(&tmp, script).unwrap();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::rename(&tmp, &rustc).unwrap();
+        };
+        write_fake_rustc("1.100.1");
+        let cargo = bin.join("cargo");
+        fs::write(&cargo, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let backend = RealCargoBackend::new(CargoBackendConfig {
+            lanes_root: dir.join("lanes"),
+            ..Default::default()
+        });
+        let env = BTreeMap::from([
+            ("PATH".into(), bin.display().to_string()),
+            ("RUSTUP_HOME".into(), rustup.display().to_string()),
+        ]);
+
+        let first = backend.resolve_toolchain(&project, &env).await.unwrap();
+        assert_eq!(first.rustc_version, "rustc 1.100.1");
+
+        // Replace the rustc binary in place (like `rustup update stable`) within TTL.
+        write_fake_rustc("1.101.0");
+        let second = backend.resolve_toolchain(&project, &env).await.unwrap();
+        assert_eq!(second.rustc_version, "rustc 1.101.0");
+        assert_ne!(first.id(), second.id());
+
+        // Write a parent rust-toolchain.toml and ensure the cache misses immediately.
+        let parent_tc = dir.join("org/rust-toolchain.toml");
+        fs::write(&parent_tc, "[toolchain]\nchannel = \"1.102.0\"\n").unwrap();
+        write_fake_rustc("1.102.0");
+        let third = backend.resolve_toolchain(&project, &env).await.unwrap();
+        assert_eq!(third.rustc_version, "rustc 1.102.0");
+
+        let _ = fs::remove_dir_all(dir);
+    }
 }
