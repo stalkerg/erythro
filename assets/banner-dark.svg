@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1100" height="240" viewBox="0 0 1100 240"
-     role="img" aria-labelledby="name tagline levels">
+     role="img" aria-labelledby="name tagline capabilities">
   <title id="name">erythro</title>
   <g transform="translate(16 44) scale(0.296875)">
     <path fill="#FF2652" d="M174 64H456L392 160H224L104 448H54Z M256 208H396L332 304H216Z M196 352H440L376 448H156Z"/>
@@ -33,6 +33,6 @@
 
   <text id="tagline" x="204" y="164" fill="#C9D1D9"
         font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="500">Rust feedback at agent speed.</text>
-  <text id="levels" x="204" y="198" fill="#8B949E"
-        font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14"><tspan fill="#C9D1D9" font-weight="600">L1</tspan> rust-analyzer<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9" fill="#C9D1D9" font-weight="600">L2</tspan> speculative cargo<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9" fill="#C9D1D9" font-weight="600">L3</tspan> affected nextest<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9" fill="#C9D1D9" font-weight="600">L4</tspan> miri/mutants<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9">MCP &amp; CLI</tspan></text>
+  <text id="capabilities" x="204" y="198" fill="#8B949E"
+        font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14"><tspan fill="#C9D1D9" font-weight="600">Navigate</tspan> rust-analyzer<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9" fill="#C9D1D9" font-weight="600">Check</tspan> cargo<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9" fill="#C9D1D9" font-weight="600">Test</tspan> nextest<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9" fill="#C9D1D9" font-weight="600">Verify</tspan> miri/mutants<tspan dx="9" fill="#FF2652">•</tspan><tspan dx="9">MCP &amp; CLI</tspan></text>
 </svg>
