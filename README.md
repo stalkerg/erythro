@@ -14,18 +14,18 @@
 
 Inspired by [Blood](https://github.com/anomalyco/blood)'s sub-second feedback and visible side effects — built straight on Cargo and `rust-analyzer`.
 
-## What this actually saves
+## What it saves
 
-On a real 12-crate Rust workspace (GPUI, `libsql`, build scripts, proc macros), here is what happens during a normal coding-agent loop — the agent edits a file, thinks for a few seconds (~4 s), and checks its work:
+Measured on a 12-crate Rust workspace (GPUI, `libsql`, build scripts, proc macros) during a coding-agent loop (edit → ~4 s agent turn → check/test):
 
-| What the agent asks | Raw Cargo / `nextest` | With `erythro` | Why |
+| Step | Raw Cargo / `rg` | `erythro` | Why |
 |---|---:|---:|---|
-| *"Does the workspace still compile?"* (shared crate edit) | **1.6 s** · 1.4 KB | **5 ms** · 107 B | Already checked in the background while the agent thought |
-| *"Does it compile?"* (single function edit) | **640 ms** · 180 B | **7 ms** · 107 B | Instant hit from the warm background check |
-| *"Do the tests pass?"* (single crate edit) | **6.6 s** · 48 KB (~12k tokens) | **3.8 s** · 101 B (~26 tokens) | Runs only affected crates; cuts 48 KB of test output to 101 B |
-| *"Where is this type / trait used?"* (5 queries) | `rg` + file reads · 14.6 KB | **~11 ms/query** · 5.4 KB | Warm `rust-analyzer` returns exact spans instead of whole files |
+| `cargo check --workspace` (shared crate changed) | **1.6 s** · 1.4 KB | **5 ms** · 107 B | Already finished in the background during the agent's turn |
+| `cargo check --workspace` (single function changed) | **640 ms** · 180 B | **7 ms** · 107 B | Warm background cache, zero Cargo lock wait |
+| `cargo nextest run` (single crate changed) | **6.6 s** · 48 KB (~12k tokens) | **3.8 s** · 101 B (~26 tokens) | Runs only affected crates; cuts 48 KB of test logs to 101 B |
+| Find symbols, refs & impls (5 lookups) | `rg` + reading files · 14.6 KB | **~11 ms/query** · 5.4 KB | Warm `rust-analyzer` returns exact locations, not full files |
 
-**Bottom line:** **11× fewer tokens** fed back to the model and **2.3× less waiting** across the loop (even if the agent only pauses 1.5 s between tool calls, checks still finish **5× faster**).
+**Total across the loop:** **11× fewer tokens** and **2.3× less waiting** (even on a fast 1.5 s turn, checks still finish **5× faster**).
 
 *Full numbers and reproducible harness: [Baseline](docs/benchmarks.md) · [Replay benchmarks](docs/p1-benchmarks.md).*
 
