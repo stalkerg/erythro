@@ -204,12 +204,12 @@ class Reply:
     evidence: str = ""
     status: str = ""
     speculative_hit: bool = False
-    failed_tests: tuple[str, ...] = ()
+    failed_tests: tuple[str, ...] | None = None
 
     def shows_failure(self, failure):
-        # P0 exposes the test name and outcome as separate fields, not a
-        # libtest line. Only accept a named failure present in the actual reply.
-        if self.failed_tests and failure.endswith(" ... FAILED"):
+        # A real CLI reply must name the failing test. Never infer a failure
+        # from an unrelated panic tail, timeout or build log.
+        if self.failed_tests is not None and failure.endswith(" ... FAILED"):
             name = failure.removesuffix(" ... FAILED")
             return any(test.rsplit("::", 1)[-1] == name for test in self.failed_tests)
         return failure.lower() in self.evidence.lower() and failure.lower().encode() in self.payload.lower()
@@ -549,7 +549,7 @@ class RealErythroBackend(WorkflowBackend):
             if arg == "-p":
                 packages.extend(["--package", next(tokens)])
             elif arg in ("--workspace", "--doc"):
-                # cargo test --workspace also runs doctests. P0's --doctests
+                # cargo test --workspace also runs doctests. The CLI's --doctests
                 # adds these to the selected tests, not a doc-only invocation.
                 docs = True
             elif arg == "--lib":
@@ -579,42 +579,55 @@ class RealErythroBackend(WorkflowBackend):
         self.touched.clear()
         if "error" in data:
             return Reply(out, None, status="rpc_error")
+        rev = data.get("rev")
+        if type(rev) is not int or rev < 0:
+            return Reply(out, None, status="incomplete")
 
-        summary = data["summary"]
-        failures = ()
+        failures = None
         if tool == "test":
-            failures = tuple(case["name"] for case in data["tests"] if case["status"] == "failed")
-            if summary["failed"] or summary["timed_out"] or data.get("build_error"):
+            cases = data.get("failures", [])
+            failures = tuple(case["test"] for case in cases if not case.get("timed_out"))
+            if data.get("status") in ("build_error", "lockfile_out_of_date"):
+                status = data["status"]
+            elif "err" in data or data.get("status", "ok") != "ok":
+                status = "incomplete"
+            elif data["failed"] or data.get("timed_out") or cases:
                 status = "failed"
-            elif "--doc" in args and not any(
-                case["binary_id"].startswith("doctest") and case["status"] == "passed"
-                for case in data["tests"]
+            elif "--doc" in args and (
+                data.get("doctests") is not True or data.get("doc_passed", True) is not True
             ):
                 # Package tests alone cannot satisfy WF-5's explicit doctest.
                 status = "incomplete"
-            elif data["complete"] and summary["passed"]:
+            elif data["ok"] is True and data["complete"] is True and data["passed"] > 0:
                 status = "ok"
             else:
                 status = "incomplete"
         else:
             status = data["status"]
+            # The compact form omits only a matching requested revision and
+            # workspace completeness. Check scope independently of both.
             if (
-                data["requested_revision"] != data["current_revision"]
-                or data["source"] != "L2"
-                or data["completeness"] != "workspace"
-                or (status in ("ok", "failed") and not data["authoritative"])
-                or (status == "ok" and (summary["errors"] or data.get("build_error")))
+                data.get("req_rev", rev) != rev
+                or data["level"] != "L2"
+                or data.get("comp", "workspace") != "workspace"
+                or data["scope"] != "workspace"
+                or (status in ("ok", "failed") and data["auth"] is not True)
+                or (status == "ok" and (data.get("errors") != 0 or "err" in data))
             ):
                 status = "incomplete"
 
         evidence = out.decode()
-        if status == "build_error" and data.get("job_id"):
-            # Verify the failed job and its last line. The diagnostic already
-            # carries stderr; avoid requesting the entire Cargo artifact stream.
-            log_code, log, raw_log = self.cli("logs", "--job-id", data["job_id"], "--tail", "1")
+        if status in ("build_error", "lockfile_out_of_date") and not data.get("err"):
+            status = "incomplete"
+        if status == "build_error" and not data.get("job"):
+            status = "incomplete"
+        if status == "build_error":
+            # Check the job independently of the short stderr excerpt, counting
+            # every byte of the requested log in the visible agent payload.
+            log_code, log, raw_log = self.cli("logs", "--job-id", data["job"], "--tail", "1")
             out += raw_log
             evidence += log.get("stderr_tail", "")
-            if log_code or log.get("job_id") != data["job_id"] or not log.get("exit_code"):
+            if log_code or log.get("job_id") != data["job"] or not log.get("exit_code"):
                 status = "incomplete"
 
         green = None
@@ -622,7 +635,7 @@ class RealErythroBackend(WorkflowBackend):
             green = True
         elif code != 0 and status in ("failed", "build_error", "lockfile_out_of_date"):
             green = False
-        return Reply(out, green, evidence, status, data.get("from_cache", False), failures)
+        return Reply(out, green, evidence, status, data.get("cached", False), failures)
 
     def navigate(self, kind, path, needle):
         if kind == "outline":
@@ -632,17 +645,20 @@ class RealErythroBackend(WorkflowBackend):
         else:
             point = position((self.root / path).read_text(), needle)
             action, field = {
-                "symbol": ("symbol", "signature"),
-                "references": ("refs", "locations"),
-                "implementations": ("impls", "locations"),
-                "expand_macro": ("expand", "expanded"),
+                "symbol": ("symbol", "sig"),
+                "references": ("refs", "locs"),
+                "implementations": ("impls", "locs"),
+                "expand_macro": ("expand", "code"),
             }[kind]
             args = [action, path, str(point["line"] + 1), str(point["character"] + 1)]
         code, data, out = self.cli("context", *args)
         found = bool(data.get(field))
         if kind in ("outline", "search_api"):
-            found = any(needle == item["name"] for item in data.get(field, []))
-        return Reply(out, code == 0 and found, status="rpc_error" if code else "")
+            # Both forms begin with "kind name "; a match in a path or detail
+            # is not evidence that the requested declaration was found.
+            found = any(needle == item.partition(" ")[2].partition(" ")[0] for item in data.get(field, []))
+        valid = code == 0 and type(data.get("rev")) is int and data["rev"] >= 0
+        return Reply(out, valid and found, status="rpc_error" if code else "")
 
 
 class Trace:

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use erythro_protocol::{Diagnostic, SemanticState};
 use serde_json::{Value, json};
@@ -21,6 +21,7 @@ pub type Outbound = (Value, Option<oneshot::Sender<()>>);
 #[derive(Default)]
 struct Document {
     version: i32,
+    source: Option<Arc<str>>,
     published: watch::Sender<Option<Vec<Diagnostic>>>,
 }
 
@@ -73,12 +74,19 @@ impl Session {
         }))
     }
 
-    pub fn next_version(&self, path: &Path) -> i32 {
+    pub fn update(&self, path: &Path, source: &Arc<str>) -> Option<i32> {
         let mut docs = self.documents.lock().unwrap();
         let doc = docs.entry(path.into()).or_default();
+        // A navigation request following sync_files is not another edit.
+        // Compare bytes, not timestamps, and keep current push diagnostics.
+        if doc.source.as_ref() == Some(source) {
+            return None;
+        }
+        // Do not retain a second copy of large generated sources in the daemon.
+        doc.source = (source.len() <= 512 * 1024).then(|| source.clone());
         doc.version += 1;
         doc.published.send_replace(None);
-        doc.version
+        Some(doc.version)
     }
 
     pub fn close(&self, path: &Path) -> bool {
@@ -349,14 +357,16 @@ mod tests {
         let session = Session::new("/ws".into());
         let path = Path::new("/ws/a b.rs");
         let report = |version| json!({"uri":"file:///ws/a%20b.rs","version":version,"diagnostics":[{"code":1,"message":"error"}]});
-        session.next_version(path);
+        assert_eq!(session.update(path, &"first".into()), Some(1));
         session.publish(&report(1));
         let rx = session.published(path).unwrap();
         let items = rx.borrow().clone().unwrap();
         assert!(items[0].provisional);
         assert_eq!(items[0].file.as_deref(), Some("a b.rs"));
         assert_eq!(items[0].code.as_deref(), Some("1"));
-        session.next_version(path);
+        assert_eq!(session.update(path, &"first".into()), None);
+        assert!(rx.borrow().is_some());
+        assert_eq!(session.update(path, &"other".into()), Some(2));
         session.publish(&report(1));
         assert!(rx.borrow().is_none());
     }

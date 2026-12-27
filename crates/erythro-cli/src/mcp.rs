@@ -12,10 +12,11 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::task::JoinSet;
 
 use crate::client::{self, capture_client_context, request};
-use crate::{Command, Context};
+use crate::{Command, Context, output};
 
 fn tool(name: &str, description: &str, mut properties: Value, required: &[&str]) -> Value {
     properties["root"] = json!({"type": "string", "description": "Workspace root; defaults to the client workspace."});
+    properties["full"] = json!({"type":"boolean","description":"Return the full daemon result instead of compact JSON."});
     json!({
         "name": name,
         "description": description,
@@ -51,9 +52,9 @@ static TOOLS: LazyLock<[Value; 5]> = LazyLock::new(|| {
         ),
         tool(
             "rust_test",
-            "Run a test filter, packages or the workspace. Doctests are opt-in. Pass touched_paths after edits.",
+            "Run a filter, packages or the workspace. Use affected with touched_paths for fast target pruning, workspace for final verification. Doctests are opt-in.",
             json!({
-                "mode":{"type":"string","enum":["filter","crate","workspace"]},
+                "mode":{"type":"string","enum":["filter","crate","workspace","affected"]},
                 "filter":string,"packages":strings,"include_doctests":flag,"features":strings,
                 "all_features":flag,"no_default_features":flag,"touched_paths":strings,"timeout_ms":number
             }),
@@ -61,10 +62,10 @@ static TOOLS: LazyLock<[Value; 5]> = LazyLock::new(|| {
         ),
         tool(
             "rust_context",
-            "Use path for outline, query for search_api, or file and 1-based line/col for other queries.",
+            "Use path for outline, query for search_api, file and optional line/col or symbol for best-effort effects, or file and 1-based line/col for other queries.",
             json!({
-                "kind":{"type":"string","enum":["outline","search_api","symbol","references","implementations","expand_macro"]},
-                "path":string,"file":string,"line":position,"col":position,"query":string,"include_deps":flag,"limit":number
+                "kind":{"type":"string","enum":["outline","search_api","symbol","references","implementations","expand_macro","effects"]},
+                "path":string,"file":string,"line":position,"col":position,"symbol":string,"query":string,"include_deps":flag,"limit":number
             }),
             &["kind"],
         ),
@@ -77,7 +78,11 @@ static TOOLS: LazyLock<[Value; 5]> = LazyLock::new(|| {
     ]
 });
 
-fn tool_request(name: &str, mut args: Value, default_root: Option<&Path>) -> Result<RpcRequest> {
+fn tool_request(
+    name: &str,
+    mut args: Value,
+    default_root: Option<&Path>,
+) -> Result<(RpcRequest, bool)> {
     let schema = TOOLS
         .iter()
         .find(|tool| tool["name"] == name)
@@ -93,13 +98,18 @@ fn tool_request(name: &str, mut args: Value, default_root: Option<&Path>) -> Res
         );
         ensure!(!value.is_null(), "null is not a valid value for {key}");
     }
+    let full = fields
+        .remove("full")
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or(false);
     let root = fields
         .remove("root")
         .map(serde_json::from_value)
         .transpose()?
         .or_else(|| default_root.map(Path::to_owned));
     let ctx = capture_client_context(root)?;
-    match name {
+    let req = match name {
         "rust_workspace" => match args["action"].as_str() {
             Some("trust") => {
                 let trusted = args
@@ -145,23 +155,32 @@ fn tool_request(name: &str, mut args: Value, default_root: Option<&Path>) -> Res
             }
         }
         _ => bail!("unknown tool"),
-    }
+    }?;
+    Ok((req, full))
 }
 
 fn content(payload: Value, error: bool) -> Value {
     json!({"content":[{"type":"text","text":payload.to_string()}],"isError":error})
 }
 
+fn tool_result(req: &RpcRequest, value: Value, full: bool) -> Value {
+    let error = !client::succeeded(req, &value);
+    if full {
+        return content(value, error);
+    }
+    match output::compact(&req.method, value) {
+        Ok(payload) => content(payload, error),
+        Err(err) => content(json!({"error":{"message":err.to_string()}}), true),
+    }
+}
+
 async fn call(socket: &Path, root: Option<&Path>, name: &str, args: Value) -> Value {
-    let req = match tool_request(name, args, root) {
-        Ok(req) => req,
+    let (req, full) = match tool_request(name, args, root) {
+        Ok(call) => call,
         Err(error) => return content(json!({"error":{"message":error.to_string()}}), true),
     };
     match client::call(socket, &req).await {
-        Ok(value) => {
-            let error = !client::succeeded(&req, &value);
-            content(value, error)
-        }
+        Ok(value) => tool_result(&req, value, full),
         Err(error) => content(json!({"error":error}), true),
     }
 }
@@ -291,6 +310,7 @@ mod tests {
         );
         for tool in tools {
             assert_eq!(tool["inputSchema"]["properties"]["root"]["type"], "string");
+            assert_eq!(tool["inputSchema"]["properties"]["full"]["type"], "boolean");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         }
     }
@@ -321,10 +341,12 @@ mod tests {
             json!({"command":"test"}),
             json!({"env":{"CC":"bad"}}),
             json!({"lockfile_mode":"unlocked"}),
+            json!({"full":"true"}),
+            json!({"full":null}),
         ] {
             assert!(tool_request("rust_check", args, root).is_err());
         }
-        let req = tool_request(
+        let (req, _) = tool_request(
             "rust_workspace",
             json!({"action":"trust","root":"/other","trusted":false}),
             root,
@@ -332,26 +354,27 @@ mod tests {
         .unwrap();
         assert_eq!(req.params["root"], "/other");
         assert_eq!(req.params["trusted"], false);
-        let check = tool_request(
+        let (check, full) = tool_request(
             "rust_check",
             json!({"min_level":"L2","touched_paths":["a.rs"]}),
             root,
         )
         .unwrap();
+        assert!(!full);
         assert_eq!(check.params["root"], "/default");
         assert_eq!(check.params["touched_paths"][0], "a.rs");
-        assert_eq!(
-            tool_request("rust_test", json!({}), root).unwrap().method,
-            "tests.run"
-        );
+        let (test, _) = tool_request("rust_test", json!({"mode":"affected"}), root).unwrap();
+        assert_eq!(test.method, "tests.run");
+        assert_eq!(test.params["mode"], "affected");
         assert_eq!(
             tool_request("rust_logs", json!({"action":"cancel"}), root)
                 .unwrap()
+                .0
                 .method,
             "job.cancel"
         );
         for kind in ["symbol", "references", "implementations", "expand_macro"] {
-            let req = tool_request(
+            let (req, _) = tool_request(
                 "rust_context",
                 json!({"kind":kind,"file":"lib.rs","line":1,"col":5}),
                 root,
@@ -359,6 +382,50 @@ mod tests {
             .unwrap();
             assert_eq!(req.method, format!("context.{kind}"));
             assert_eq!(req.params["col"], 5);
+        }
+        let (effects, full) = tool_request(
+            "rust_context",
+            json!({"kind":"effects","file":"lib.rs","symbol":"load","full":true}),
+            root,
+        )
+        .unwrap();
+        assert!(full);
+        assert_eq!(effects.method, "effects.inspect");
+        assert_eq!(effects.params["symbol"], "load");
+        assert!(effects.params.get("full").is_none());
+        assert!(
+            tool_request(
+                "rust_context",
+                json!({"kind":"effects","file":"lib.rs","col":0}),
+                root
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn full_and_compact_results_share_the_protocol_verdict() {
+        let (req, _) = tool_request("rust_test", json!({}), None).unwrap();
+        let mut value = json!({
+            "revision_id":5, "check_spec_id":"abc", "backend":"cargo-test",
+            "complete":false, "tests":[],
+            "summary":{"passed":1,"failed":0,"timed_out":0,"skipped":0,"duration_ms":25}
+        });
+        for complete in [false, true] {
+            value["complete"] = json!(complete);
+            for full in [false, true] {
+                let result = tool_result(&req, value.clone(), full);
+                assert_eq!(result["isError"], !complete);
+                let body: Value =
+                    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+                if full {
+                    assert_eq!(body, value);
+                } else {
+                    assert_eq!(body["rev"], 5);
+                    assert_eq!(body["ok"], complete);
+                    assert!(body.get("summary").is_none());
+                }
+            }
         }
     }
 }

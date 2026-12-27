@@ -1,5 +1,6 @@
 //! Cargo execution, toolchain resolution, fs-sync barrier, artifact lanes, and PSS resource tracking.
 
+mod affected;
 mod fs_sync;
 mod l2;
 mod l3;
@@ -10,7 +11,7 @@ mod toolchain;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -42,11 +43,12 @@ impl Default for CargoBackendConfig {
     }
 }
 
-type ToolchainCacheKey = (PathBuf, String, Option<(u64, u64)>, Option<(u64, u64)>);
+type FileStamp = Option<(u64, u64)>;
+type WorkspaceCacheKey = (PathBuf, String, FileStamp, FileStamp);
 
 const TOOLCHAIN_CACHE_TTL: Duration = Duration::from_secs(30);
 
-fn file_stamp(path: PathBuf) -> Option<(u64, u64)> {
+fn file_stamp(path: impl AsRef<Path>) -> FileStamp {
     let meta = std::fs::metadata(path).ok()?;
     let mtime = meta
         .modified()
@@ -60,7 +62,8 @@ fn file_stamp(path: PathBuf) -> Option<(u64, u64)> {
 /// Real Cargo L2/L3 execution backend.
 pub struct RealCargoBackend {
     pub config: CargoBackendConfig,
-    toolchain_cache: RwLock<HashMap<ToolchainCacheKey, (Instant, ToolchainIdentity)>>,
+    toolchain_cache: RwLock<HashMap<WorkspaceCacheKey, (Instant, ToolchainIdentity)>>,
+    metadata_cache: RwLock<HashMap<WorkspaceCacheKey, Arc<affected::WorkspaceGraph>>>,
 }
 
 impl RealCargoBackend {
@@ -68,7 +71,46 @@ impl RealCargoBackend {
         Self {
             config,
             toolchain_cache: RwLock::new(HashMap::new()),
+            metadata_cache: RwLock::new(HashMap::new()),
         }
+    }
+
+    async fn workspace_graph(
+        &self,
+        root: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Arc<affected::WorkspaceGraph>, BackendError> {
+        let key = (
+            root.to_owned(),
+            env_digest(env),
+            file_stamp(root.join("Cargo.lock")),
+            file_stamp(root.join("Cargo.toml")),
+        );
+        let cached = self
+            .metadata_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(&key).cloned());
+        if let Some(graph) = cached
+            && graph.is_current()
+        {
+            return Ok(graph);
+        }
+
+        // No cache lock across the Cargo process or filesystem validation.
+        let crates = toolchain::load_metadata(root, env).await?;
+        let graph = Arc::new(affected::WorkspaceGraph::new(root, crates));
+        if let Ok(mut cache) = self.metadata_cache.write() {
+            // Do not retain old lockfiles or an unbounded history of client environments.
+            cache.retain(|old, _| old.0 != key.0 || (old.2, old.3) == (key.2, key.3));
+            if cache.len() >= 64
+                && let Some(victim) = cache.keys().next().cloned()
+            {
+                cache.remove(&victim);
+            }
+            cache.insert(key, graph.clone());
+        }
+        Ok(graph)
     }
 }
 
@@ -113,7 +155,20 @@ impl CargoBackend for RealCargoBackend {
         root: &Path,
         env: &BTreeMap<String, String>,
     ) -> Result<Vec<CrateInfo>, BackendError> {
-        toolchain::load_metadata(root, env).await
+        Ok(self
+            .workspace_graph(&root.canonicalize()?, env)
+            .await?
+            .crates
+            .clone())
+    }
+
+    async fn select_affected_packages(
+        &self,
+        root: &Path,
+        env: &BTreeMap<String, String>,
+        changed_paths: &[PathBuf],
+    ) -> Result<AffectedSelection, BackendError> {
+        affected::select(self, root, env, changed_paths).await
     }
 
     async fn scan_snapshot(

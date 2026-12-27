@@ -28,11 +28,14 @@ impl Drop for Sandbox {
 impl Sandbox {
     fn new() -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let parent = PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join("tmp/erythro-p0/worker1/test-sandboxes");
+        let home_tmp = PathBuf::from(std::env::var_os("HOME").unwrap()).join("tmp");
+        let parent = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.starts_with(&home_tmp))
+            .unwrap_or(home_tmp);
         fs::create_dir_all(&parent)?;
         let base = parent.join(format!(
-            "{}-{}",
+            "erythro-cargo-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -132,6 +135,14 @@ impl Sandbox {
         }
     }
 
+    async fn affected(&self, paths: &[&str]) -> Result<AffectedSelection> {
+        let paths: Vec<_> = paths.iter().map(PathBuf::from).collect();
+        Ok(self
+            .cargo
+            .select_affected_packages(&self.root, &self.env, &paths)
+            .await?)
+    }
+
     fn script(&mut self, name: &str, body: &str) -> Result<()> {
         let bin = self.base.join("cargo/bin");
         fs::create_dir_all(&bin)?;
@@ -171,6 +182,177 @@ async fn resolves_workspace_toolchain_and_graph() -> Result<()> {
         leaf.targets
             .iter()
             .any(|t| t.name == "a_quote" && t.kinds == ["test"])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn affected_tracks_renamed_workspace_dependencies_and_multiple_edits() -> Result<()> {
+    let s = Sandbox::new()?;
+    let leaf = s.affected(&["./crates/leaf-a/src/lib.rs"]).await?;
+    assert_eq!(leaf.packages, ["leaf-a"]);
+    assert!(!leaf.full_workspace && leaf.fallback_reason.is_none());
+    assert_eq!(leaf.reason, "affected_crates:leaf-a");
+    let core = s.root.join("crates/core/src/lib.rs");
+    let shared = s
+        .cargo
+        .select_affected_packages(&s.root, &s.env, &[core])
+        .await?;
+    assert_eq!(shared.packages, ["core", "leaf-a", "leaf-b"]);
+    assert!(!shared.full_workspace && shared.fallback_reason.is_none());
+    let both = s
+        .affected(&[
+            "crates/leaf-a/../leaf-b/src/deleted.rs",
+            "crates/leaf-a/tests/data/reading.txt",
+            "crates/leaf-a/src/lib.rs",
+        ])
+        .await?;
+    assert_eq!(both.reason, "affected_crates:leaf-a,leaf-b");
+    Ok(())
+}
+
+#[tokio::test]
+async fn affected_falls_back_for_ambiguous_or_graph_changing_inputs() -> Result<()> {
+    let s = Sandbox::new()?;
+    fs::write(s.base.join("outside"), "not owned")?;
+    std::os::unix::fs::symlink(s.base.join("outside"), s.root.join("crates/leaf-a/link"))?;
+    let empty = s.affected(&[]).await?;
+    assert!(empty.full_workspace && empty.packages.is_empty() && empty.fallback_reason.is_some());
+    for path in [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config",
+        ".cargo/config.toml",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+        "crates/leaf-b/Cargo.toml",
+        "crates/macros/src/lib.rs",
+        "crates/build-gen/build.rs",
+        "crates/build-gen/data/spec.txt",
+        "crates/leaf-a/link",
+        "shared/input.txt",
+        "../outside",
+    ] {
+        let full = s.affected(&["crates/leaf-a/src/lib.rs", path]).await?;
+        assert!(
+            full.full_workspace && full.packages.is_empty(),
+            "{path}: {full:?}"
+        );
+        assert_eq!(full.reason, "fallback_full_workspace");
+        assert!(
+            full.fallback_reason
+                .is_some_and(|reason| !reason.is_empty())
+        );
+    }
+    // No valid metadata exists during a half-written manifest edit.
+    fs::write(s.root.join("Cargo.toml"), "[workspace")?;
+    assert!(s.affected(&["Cargo.toml"]).await?.full_workspace);
+    Ok(())
+}
+
+#[tokio::test]
+async fn affected_l3_fallback_tests_every_member_not_only_cargo_defaults() -> Result<()> {
+    let s = Sandbox::new()?;
+    let manifest = s.root.join("Cargo.toml");
+    let workspace = fs::read_to_string(&manifest)?.replace(
+        "[workspace]",
+        "[workspace]\ndefault-members = [\"crates/leaf-b\"]",
+    );
+    fs::write(&manifest, workspace)?;
+    let mut req = s.tests();
+    req.mode = TestRunMode::Affected;
+    req.spec.workspace = false;
+    let result = s.cargo.run_l3(req, no_cancel()).await?;
+    assert!(
+        result.complete && result.build_error.is_none(),
+        "{:?}",
+        result.log
+    );
+    assert_eq!(
+        result.selection_reason.as_deref(),
+        Some("fallback_full_workspace")
+    );
+    assert!(result.log.command.contains("--workspace"));
+    assert!(!result.log.command.contains(" -p "));
+    assert_eq!(result.summary.passed, 12, "{:?}", result.log);
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_and_affected_share_cache_and_revalidate_member_edges() -> Result<()> {
+    let mut s = Sandbox::new()?;
+    s.env.insert("REAL_CARGO".into(), env!("CARGO").into());
+    s.script(
+        "cargo",
+        r#"
+        echo "$*" >> invocations
+        exec "$REAL_CARGO" "$@"
+    "#,
+    )?;
+    let count = || {
+        fs::read_to_string(s.root.join("invocations"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let members = s.cargo.load_metadata(&s.root, &s.env).await?;
+    let leaf = "crates/leaf-a/src/lib.rs";
+    for _ in 0..3 {
+        assert_eq!(s.affected(&[leaf]).await?.packages, ["leaf-a"]);
+        assert_eq!(s.cargo.load_metadata(&s.root, &s.env).await?, members);
+    }
+    assert_eq!(count(), 1);
+    let mut other = s.env.clone();
+    other.insert("CARGO_NET_OFFLINE".into(), "true".into());
+    s.cargo.load_metadata(&s.root, &other).await?;
+    assert_eq!(count(), 2);
+    for file in ["Cargo.lock", "Cargo.toml"] {
+        let path = s.root.join(file);
+        fs::write(&path, fs::read_to_string(&path)? + "\n")?;
+        s.affected(&[leaf]).await?;
+    }
+    assert_eq!(count(), 4);
+
+    let manifest = s.root.join("crates/leaf-b/Cargo.toml");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)?
+            + "\n[dev-dependencies]\nrenamed = { package = 'leaf-a', path = '../leaf-a' }\n",
+    )?;
+    assert_eq!(s.affected(&[leaf]).await?.packages, ["leaf-a", "leaf-b"]);
+    assert_eq!(count(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn affected_l3_prunes_before_build_and_marks_partial_success() -> Result<()> {
+    let s = Sandbox::new()?;
+    let selection = s.affected(&["crates/leaf-a/src/lib.rs"]).await?;
+    let mut req = s.tests();
+    req.mode = TestRunMode::Affected;
+    req.spec.packages = selection.packages;
+    req.spec.workspace = selection.full_workspace;
+    // The sibling must not even be built.
+    fs::write(
+        s.root.join("crates/leaf-b/src/lib.rs"),
+        "compile_error!(\"unrelated\");",
+    )?;
+    let result = s.cargo.run_l3(req, no_cancel()).await?;
+    assert!(
+        !result.complete && result.build_error.is_none(),
+        "{:?}",
+        result.log
+    );
+    assert_eq!(result.selection_reason, Some(selection.reason));
+    assert!(result.log.command.contains("-p leaf-a"));
+    assert!(!result.log.command.contains("--workspace"));
+    assert_eq!(result.log.command.matches(" -p ").count(), 1);
+    assert_eq!(result.summary.passed, 5, "{:?}", result.log);
+    assert!(
+        result
+            .tests
+            .iter()
+            .any(|case| case.name == "quotes_trimmed_reading")
     );
     Ok(())
 }

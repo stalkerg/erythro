@@ -1,9 +1,342 @@
-//! Optional human summaries. The default JSON path never drops response fields.
+//! Agent JSON projections and optional human summaries of validated RPC results.
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use anyhow::Result;
 use erythro_protocol::*;
-use serde_json::Value;
+use serde_json::{Value, json};
+
+use crate::client;
+
+#[cfg(test)]
+mod tests;
+
+/// The daemon protocol stays unchanged. Only project known methods, and decode
+/// their required fields rather than defaulting a missing verdict to success.
+pub fn compact(method: &str, result: Value) -> Result<Value> {
+    Ok(match method {
+        "diagnostics.get" => diagnostics(serde_json::from_value(result)?),
+        "tests.run" => {
+            let ok = client::tests_succeeded(&result);
+            test_run(serde_json::from_value(result)?, ok)
+        }
+        "context.outline" => {
+            let r: ContextOutlineResponse = serde_json::from_value(result)?;
+            let items: Vec<_> = r
+                .items
+                .into_iter()
+                .map(|s| {
+                    let mut item = format!("{} {} @{}:{}", s.kind, s.name, s.line, s.col);
+                    if let Some(detail) = s.detail.filter(|d| !d.is_empty()) {
+                        item.push_str(&format!(" ({detail})"));
+                    }
+                    item
+                })
+                .collect();
+            json!({"rev":r.revision_id, "items":items})
+        }
+        "context.search_api" => {
+            let r: ContextSearchApiResponse = serde_json::from_value(result)?;
+            let matches: Vec<_> = r
+                .matches
+                .into_iter()
+                .map(|s| format!("{} {} {}:{}:{}", s.kind, s.name, s.file, s.line, s.col))
+                .collect();
+            json!({"rev":r.revision_id, "matches":matches})
+        }
+        "context.symbol" => {
+            let r: ContextSymbolResponse = serde_json::from_value(result)?;
+            sparse(json!({
+                "rev":r.revision_id, "sig":r.signature, "callers":r.callers_count,
+                "def":r.definition.as_ref().map(location),
+                "docs":r.docs.map(|docs| docs.trim().chars().take(300).collect::<String>())
+            }))
+        }
+        "context.references" | "context.implementations" => {
+            let r: ContextLocationsResponse = serde_json::from_value(result)?;
+            let locs: Vec<_> = r
+                .locations
+                .into_iter()
+                .map(|loc| {
+                    let mut at = location(&loc);
+                    if let Some(preview) = loc.preview.filter(|p| !p.is_empty()) {
+                        at.push_str(" | ");
+                        at.push_str(&preview);
+                    }
+                    at
+                })
+                .collect();
+            json!({"rev":r.revision_id, "locs":locs})
+        }
+        "context.expand_macro" => {
+            let r: ContextExpandMacroResponse = serde_json::from_value(result)?;
+            sparse(json!({"rev":r.revision_id, "name":r.name, "code":r.expanded}))
+        }
+        "effects.inspect" => {
+            let r: EffectsInspectResponse = serde_json::from_value(result)?;
+            let sources: Vec<_> = r
+                .sources
+                .into_iter()
+                .map(|s| format!("{} @{}: {}", s.tag, s.location, s.reason))
+                .collect();
+            json!({
+                "rev":r.revision_id, "target":r.target, "effects":r.effects,
+                "unsafe":r.direct_unsafe, "flags":r.completeness_flags, "sources":sources
+            })
+        }
+        _ => result,
+    })
+}
+
+fn location(loc: &LocationItem) -> String {
+    format!("{}:{}:{}", loc.file, loc.line, loc.col)
+}
+
+/// Omit optional fields only. Keep false and zero, including empty diffs.
+fn sparse(mut object: Value) -> Value {
+    if let Some(fields) = object.as_object_mut() {
+        fields.retain(|_, value| match value {
+            Value::Null => false,
+            Value::String(s) => !s.is_empty(),
+            Value::Array(v) => !v.is_empty(),
+            Value::Object(m) => !m.is_empty(),
+            _ => true,
+        });
+    }
+    object
+}
+
+fn diagnostic(d: Diagnostic) -> Value {
+    let at = d
+        .span
+        .as_ref()
+        .map(|s| format!("{}:{}:{}", s.file, s.line_start, s.col_start))
+        .or(d.file);
+    let label = d
+        .span
+        .and_then(|s| s.label)
+        .filter(|label| label != &d.message);
+    let sev = match d.severity {
+        DiagnosticSeverity::Error => "err",
+        DiagnosticSeverity::Warning => "warn",
+        DiagnosticSeverity::Note => "note",
+        DiagnosticSeverity::Help => "help",
+    };
+    let mut seen = HashSet::new();
+    let rel: Vec<_> = d
+        .related_spans
+        .into_iter()
+        .map(|s| format!("{}:{}", s.file, s.line_start))
+        .filter(|at| seen.insert(at.clone()))
+        .collect();
+    let ctx = d.semantic_context.map(|c| {
+        sparse(json!({
+            "sym":c.enclosing_symbol, "types":c.involved_types, "sigs":c.conflicting_signatures,
+            "await":c.await_points, "callers":c.callers_count
+        }))
+    });
+    let mut item = sparse(json!({
+        "at":at, "sev":sev, "code":d.code, "msg":d.message, "label":label, "rel":rel, "ctx":ctx
+    }));
+    if d.provisional {
+        item["provisional"] = json!(true);
+    }
+    match d.suggested_fixes.as_slice() {
+        [] => {}
+        [fix] if !fix.replacement.is_empty() => item["fix"] = json!(fix.replacement),
+        fixes => {
+            // Preserve locations for multi-part changes and empty replacements (deletions).
+            let edits: Vec<_> = fixes
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{}:{}:{}-{}:{} => {:?}",
+                        f.file, f.line_start, f.col_start, f.line_end, f.col_end, f.replacement
+                    )
+                })
+                .collect();
+            item["fix"] = json!(edits.join("; "));
+        }
+    }
+    item
+}
+
+fn diagnostics(r: DiagnosticsGetResponse) -> Value {
+    let s = r.summary;
+    let mut out = json!({
+        "rev":r.current_revision, "status":r.status, "level":r.source, "auth":r.authoritative,
+        "scope":r.scope,
+        "added":s.added_since_diff, "resolved":s.resolved_since_diff
+    });
+    if r.from_cache || r.status == DiagnosticStatus::Ok {
+        out["cached"] = json!(r.from_cache);
+    }
+    if r.build_error.is_none() || s.errors != 0 {
+        out["errors"] = json!(s.errors);
+    }
+    if r.build_error.is_none() || s.warnings != 0 {
+        out["warnings"] = json!(s.warnings);
+    }
+    if r.requested_revision != r.current_revision {
+        out["req_rev"] = json!(r.requested_revision);
+    }
+    match r.completeness {
+        Completeness::Workspace => {}
+        Completeness::PartialPackage => out["comp"] = json!("pkg"),
+        Completeness::FileOnly => out["comp"] = json!("file"),
+    }
+    if s.truncated {
+        out["truncated"] = json!(true);
+        out["total"] = json!(s.total_before_limit);
+    }
+    if let Some(error) = r.build_error {
+        build_error(&mut out, error, r.job_id);
+    } else {
+        // Keep counts from the full result, not from a filtered or deduplicated view.
+        let mut seen = HashSet::new();
+        let mut diags = Vec::new();
+        for d in r.diagnostics {
+            if d.severity == DiagnosticSeverity::Error
+                && let Some(code) = &d.code
+            {
+                // This boilerplate rustc note adds nothing to an already
+                // visible error code. Keep notes with spans, fixes or context.
+                let msg =
+                    format!("For more information about this error, try `rustc --explain {code}`.");
+                seen.insert(json!({"sev":"note", "msg":msg}));
+            }
+            let item = diagnostic(d);
+            if seen.insert(item.clone()) {
+                diags.push(item);
+            }
+        }
+        out["diags"] = Value::Array(diags);
+    }
+    sparse(out)
+}
+
+/// Keep the error headline and final cause even when a long path separates them.
+fn excerpt(text: &str, limit: usize) -> String {
+    let len = text.chars().count();
+    if len <= limit {
+        return text.to_owned();
+    }
+    let front = limit / 2;
+    text.chars()
+        .take(front)
+        .chain(['…'])
+        .chain(text.chars().skip(len - limit + front + 1))
+        .collect()
+}
+
+fn log_lines(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("note: run with `RUST_BACKTRACE="))
+}
+
+fn build_summary(error: &BuildErrorInfo) -> String {
+    let message = error.message.trim();
+    if error.kind == "lockfile_out_of_date" {
+        // Preserve the actual policy and avoid repeating Cargo's suggestion
+        // to bypass it. A lockfile change needs an explicit decision.
+        return ["--locked", "--frozen"]
+            .into_iter()
+            .find(|flag| message.contains(flag))
+            .map_or_else(
+                || excerpt(message, 140),
+                |flag| format!("Cargo.lock needs an update ({flag})"),
+            );
+    }
+    let mut lines: Vec<_> = log_lines(error.stderr_tail.as_deref().unwrap_or_default())
+        .rev()
+        .filter(|&line| {
+            line != message
+                && !matches!(line, "Caused by:" | "--- stderr" | "--- stdout")
+                && !line.starts_with("process didn't exit successfully:")
+                && !line.starts_with("Blocking ")
+                && !line.starts_with("Compiling ")
+                && !line.starts_with("Checking ")
+        })
+        .take(4)
+        .collect();
+    lines.reverse();
+    let mut summary = excerpt(message, 140);
+    if let Some(package) = message.strip_prefix("error: failed to run custom build command for ")
+        && let Some((name, _)) = package.split_once(" (")
+    {
+        summary = format!("build script failed for {}", name.trim_matches('`'));
+    }
+    for line in lines {
+        summary.push('\n');
+        summary.push_str(line);
+    }
+    summary
+}
+
+fn build_error(out: &mut Value, error: BuildErrorInfo, job: Option<JobId>) {
+    let mut summary = build_summary(&error);
+    if summary.trim().is_empty() {
+        summary = error.kind;
+    }
+    if let Some(id) = job.or(error.job_id) {
+        out["job"] = json!(id);
+        summary.push_str(&format!("\nerythro logs --job-id {id}"));
+    }
+    out["err"] = json!(excerpt(summary.trim(), 350));
+}
+
+fn test_run(r: TestsRunResponse, ok: bool) -> Value {
+    let s = r.summary;
+    let fallback = match r.fallback_reason.as_deref() {
+        Some("cargo-nextest not found on PATH") => Some("no nextest"),
+        reason => reason,
+    };
+    let mut out = json!({
+        "rev":r.revision_id, "ok":ok, "complete":r.complete,
+        "passed":s.passed, "failed":s.failed, "ms":s.duration_ms,
+        "sel":r.selection_reason.filter(|s| s != "workspace"), "fallback":fallback
+    });
+    if s.timed_out != 0 {
+        out["timed_out"] = json!(s.timed_out);
+    }
+    if s.skipped != 0 {
+        out["skipped"] = json!(s.skipped);
+    }
+    if let Some(error) = r.build_error {
+        out["status"] = json!(error.kind);
+        build_error(&mut out, error, r.job_id);
+    }
+    let mut doctests = false;
+    let mut doc_passed = false;
+    let mut failures = Vec::new();
+    for case in r.tests {
+        if case.binary_id == "doctest" || case.binary_id.starts_with("doctest:") {
+            doctests = true;
+            doc_passed |= case.status == TestOutcome::Passed;
+        }
+        if matches!(case.status, TestOutcome::Failed | TestOutcome::TimedOut) {
+            let mut failure = json!({"test":case.name});
+            if case.status == TestOutcome::TimedOut {
+                failure["timed_out"] = json!(true);
+            }
+            if let Some(tail) = case.failure_tail {
+                let tail = log_lines(&tail).collect::<Vec<_>>().join("\n");
+                failure["tail"] = json!(excerpt(&tail, 350));
+            }
+            failures.push(sparse(failure));
+        }
+    }
+    if doctests {
+        out["doctests"] = json!(true);
+        // A skipped-only doctest suite must not certify an explicit doc check.
+        if !doc_passed {
+            out["doc_passed"] = json!(false);
+        }
+    }
+    out["failures"] = Value::Array(failures);
+    sparse(out)
+}
 
 pub fn pretty(method: &str, result: Value) -> Result<String> {
     let mut text = String::new();
@@ -96,6 +429,12 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
                 r.summary.timed_out,
                 r.summary.skipped
             )?;
+            if let Some(selection) = r.selection_reason {
+                writeln!(text, "Selection: {selection}")?;
+            }
+            if let Some(reason) = r.fallback_reason {
+                writeln!(text, "Fallback: {reason}")?;
+            }
             for case in r.tests {
                 if matches!(case.status, TestOutcome::Failed | TestOutcome::TimedOut) {
                     writeln!(
@@ -170,6 +509,22 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
                 r.callers_count,
                 r.docs.unwrap_or_default()
             )?;
+        }
+        "effects.inspect" => {
+            let r: EffectsInspectResponse = serde_json::from_value(result)?;
+            writeln!(
+                text,
+                "{} @ {} (best effort): {:?}",
+                r.target, r.revision_id, r.effects
+            )?;
+            writeln!(
+                text,
+                "Direct unsafe: {}; flags: {:?}",
+                r.direct_unsafe, r.completeness_flags
+            )?;
+            for s in r.sources {
+                writeln!(text, "{} @{}: {}", s.tag, s.location, s.reason)?;
+            }
         }
         "job.cancel" => {
             let r: JobCancelResponse = serde_json::from_value(result)?;

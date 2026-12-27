@@ -137,14 +137,22 @@ pub fn succeeded(req: &RpcRequest, result: &Value) -> bool {
                 && ((result["source"] == "L2" && result["authoritative"] == true)
                     || (req.params["min_level"] == "L1" && result["source"] == "L1"))
         }
-        "tests.run" => {
-            result["complete"] == true
-                && result["build_error"].is_null()
-                && result["summary"]["failed"] == 0
-                && result["summary"]["timed_out"] == 0
-        }
+        "tests.run" => tests_succeeded(result),
         _ => true,
     }
+}
+
+/// Also used for the compact `ok` flag. A partial run is never a verified pass.
+pub fn tests_succeeded(result: &Value) -> bool {
+    result["complete"] == true
+        && result["build_error"].is_null()
+        && result["summary"]["failed"] == 0
+        && result["summary"]["timed_out"] == 0
+        && result["tests"].as_array().is_none_or(|cases| {
+            cases
+                .iter()
+                .all(|case| matches!(case["status"].as_str(), Some("passed" | "skipped")))
+        })
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use anyhow::{Result, bail, ensure};
 use erythro_protocol::*;
 use serde_json::{Value, from_value, json, to_value};
 use tokio::sync::{Mutex as AsyncMutex, RwLockReadGuard};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 use crate::DaemonServer;
 use crate::scheduler::{Priority, Scheduler, Work, diagnostics_response};
@@ -289,8 +289,8 @@ impl Coordinator {
         } else {
             None
         };
-        let snapshot = tree
-            .scan(self.server.cargo.as_ref(), &p.touched_paths)
+        let (snapshot, _) = tree
+            .scan_touched(self.server.cargo.as_ref(), &p.touched_paths)
             .await?;
         let toolchain = self
             .server
@@ -351,21 +351,43 @@ impl Coordinator {
                     .baseline(&tree.id, &response.check_spec_id, rev)
             });
         filter(&mut response, &p, baseline.as_deref());
+        // Enrich only the visible copy, never the cached L2 result. Do not
+        // start a worker or queue behind a semantic request loading build data.
+        if response.authoritative
+            && response.source == CheckLevel::L2
+            && response.status == DiagnosticStatus::Failed
+            && response
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == DiagnosticSeverity::Error)
+            // The L2 wait released its lease. Skip enrichment during revocation.
+            && let Ok(session) = tree.session.try_read()
+            && session.is_some()
+            && self.server.lsp.state(&tree.id).await == SemanticState::Ready
+        {
+            let _ = timeout(
+                Duration::from_millis(250),
+                self.server
+                    .lsp
+                    .enrich_diagnostics(&tree.id, &tree.root, &mut response.diagnostics),
+            )
+            .await;
+        }
         Ok(response)
     }
 
     async fn tests(self: &Arc<Self>, p: TestsRunParams) -> Result<TestsRunResponse> {
         let tree = self.open(&p.ctx).await?;
         let session = pull(&tree, &p.ctx).await?;
-        let snapshot = tree
-            .scan(self.server.cargo.as_ref(), &p.touched_paths)
+        let (snapshot, edits_through) = tree
+            .scan_touched(self.server.cargo.as_ref(), &p.touched_paths)
             .await?;
         let toolchain = self
             .server
             .cargo
             .resolve_toolchain(&tree.root, &p.ctx.env)
             .await?;
-        let check = DiagnosticsGetParams {
+        let mut check = DiagnosticsGetParams {
             ctx: p.ctx.clone(),
             command: Some(CheckCommand::Test),
             workspace: match p.mode {
@@ -380,6 +402,21 @@ impl Coordinator {
             lockfile_mode: p.lockfile_mode,
             ..Default::default()
         };
+        let selection = if p.mode == Some(TestRunMode::Affected) && p.packages.is_empty() {
+            let changed_paths = tree.changed_for_tests().await;
+            let selection = self
+                .server
+                .cargo
+                .select_affected_packages(&tree.root, &p.ctx.env, &changed_paths)
+                .await?;
+            check.workspace = Some(selection.full_workspace);
+            if !selection.full_workspace {
+                check.packages = selection.packages.clone();
+            }
+            Some(selection)
+        } else {
+            None
+        };
         let work = Work {
             tree: tree.clone(),
             snapshot,
@@ -390,7 +427,7 @@ impl Coordinator {
         };
         let ticket = self.scheduler.submit(work, Priority::Explicit)?;
         drop(session);
-        ticket.tests().await
+        ticket.tests(selection, edits_through).await
     }
 
     async fn context(self: &Arc<Self>, query: Query) -> Result<Value> {
@@ -435,6 +472,13 @@ impl Coordinator {
             })?,
             Query::Expand(p) => {
                 let mut result = lsp.expand_macro(id, root, &p.file, p.line, p.col).await?;
+                result.revision_id = revision_id;
+                to_value(result)?
+            }
+            Query::Effects(p) => {
+                let mut result = lsp
+                    .inspect_effects(id, root, &p.file, p.line, p.col, p.symbol.as_deref())
+                    .await?;
                 result.revision_id = revision_id;
                 to_value(result)?
             }
@@ -494,6 +538,7 @@ impl Coordinator {
                     .await?
             }
             "context.expand_macro" => self.context(Query::Expand(from_value(params)?)).await?,
+            "effects.inspect" => self.context(Query::Effects(from_value(params)?)).await?,
             _ => bail!(UnknownMethod),
         })
     }
@@ -524,6 +569,7 @@ enum Query {
     References(ContextLocationsParams),
     Implementations(ContextLocationsParams),
     Expand(ContextExpandMacroParams),
+    Effects(EffectsInspectParams),
 }
 
 impl Query {
@@ -536,6 +582,7 @@ impl Query {
                 (&p.ctx, std::slice::from_ref(&p.file))
             }
             Self::Expand(p) => (&p.ctx, std::slice::from_ref(&p.file)),
+            Self::Effects(p) => (&p.ctx, std::slice::from_ref(&p.file)),
         }
     }
 }

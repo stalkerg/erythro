@@ -4,18 +4,28 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use erythro_lsp::{LspBackendConfig, RustAnalyzerBackend};
-use erythro_protocol::{DiagnosticSeverity, SemanticBackend, SemanticState, ToolchainIdentity};
+use erythro_protocol::{
+    Diagnostic, DiagnosticSeverity, EffectCompleteness, EffectTag, SemanticBackend, SemanticState,
+    SourceSpan, ToolchainIdentity,
+};
+use serde_json::Value;
 
 struct Sandbox(PathBuf);
 
 impl Sandbox {
     fn new() -> Result<Self> {
-        let base = PathBuf::from(std::env::var_os("HOME").context("HOME is required")?)
-            .join("tmp/erythro-p0/worker2/test-sandboxes");
+        let home_tmp =
+            PathBuf::from(std::env::var_os("HOME").context("HOME is required")?).join("tmp");
+        let base = std::env::temp_dir();
+        let base = if base.starts_with(&home_tmp) {
+            base
+        } else {
+            home_tmp.join("erythro-lsp")
+        };
         fs::create_dir_all(&base)?;
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let root = base.join(format!("workspace #{}-{stamp}", std::process::id()));
@@ -337,5 +347,332 @@ async fn server_exit_fails_in_flight_requests_without_waiting_for_timeout() -> R
     .await?;
     backend.stop_worktree("crash").await?;
     assert_group_gone(pid).await;
+    Ok(())
+}
+
+fn package(root: &Path, name: &str, manifest: &str, lib: &str) -> Result<()> {
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{manifest}"
+        ),
+    )?;
+    fs::write(root.join("src/lib.rs"), lib)?;
+    Ok(())
+}
+
+// Exercise the real rustc span layout rather than guessing which token is
+// primary or which child diagnostic contains a type declaration.
+fn compiler_errors(root: &Path) -> Result<Vec<Diagnostic>> {
+    let output = std::process::Command::new("cargo")
+        .current_dir(root)
+        .args(["check", "--offline", "--message-format=json"])
+        .output()?;
+    assert_eq!(
+        output.status.code(),
+        Some(101),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut errors = vec![];
+    for line in String::from_utf8(output.stdout)?.lines() {
+        let value = serde_json::from_str::<Value>(line)?;
+        let msg = &value["message"];
+        if msg["level"] != "error" {
+            continue;
+        }
+        let mut diagnostic = Diagnostic {
+            message: msg["message"].as_str().unwrap().into(),
+            code: msg["code"]["code"].as_str().map(str::to_owned),
+            severity: DiagnosticSeverity::Error,
+            provisional: false,
+            file: None,
+            span: None,
+            semantic_context: None,
+            related_spans: vec![],
+            suggested_fixes: vec![],
+        };
+        for message in std::iter::once(msg).chain(msg["children"].as_array().into_iter().flatten())
+        {
+            for s in message["spans"].as_array().into_iter().flatten() {
+                let span = SourceSpan {
+                    file: s["file_name"].as_str().unwrap().into(),
+                    line_start: serde_json::from_value(s["line_start"].clone())?,
+                    line_end: serde_json::from_value(s["line_end"].clone())?,
+                    col_start: serde_json::from_value(s["column_start"].clone())?,
+                    col_end: serde_json::from_value(s["column_end"].clone())?,
+                    label: s["label"].as_str().map(str::to_owned),
+                };
+                if s["is_primary"] == true && diagnostic.span.is_none() {
+                    diagnostic.file = Some(span.file.clone());
+                    diagnostic.span = Some(span);
+                } else {
+                    diagnostic.related_spans.push(span);
+                }
+            }
+        }
+        if diagnostic.span.is_some() {
+            errors.push(diagnostic);
+        }
+    }
+    Ok(errors)
+}
+
+#[tokio::test]
+async fn real_wf4_library_index_borrow_context_and_workspace_effects() -> Result<()> {
+    let sandbox = Sandbox::new()?;
+    let root = &sandbox.0.join("bench");
+    let external = &sandbox.0.join("locked-api");
+    package(
+        external,
+        "locked-api",
+        "",
+        r#"
+pub trait ReplayCodec { fn describe(&self) -> usize; }
+pub fn hidden() { unsafe { std::env::set_var("VAR", "1"); } }
+"#,
+    )?;
+    package(
+        &root.join("vendor/foreign"),
+        "foreign",
+        "",
+        r#"
+pub fn hidden() { println!("outside"); }
+"#,
+    )?;
+    package(
+        &root.join("member"),
+        "member",
+        "",
+        r#"
+pub fn step() {
+    let _ = std::fs::read("file");
+    let _ = std::env::var("USER");
+    let _ = std::net::TcpListener::bind("127.0.0.1:0");
+}
+"#,
+    )?;
+    package(
+        root,
+        "agent",
+        r#"
+[workspace]
+members = ["member"]
+exclude = ["vendor/foreign"]
+[dependencies]
+locked-api = { path = "../locked-api" }
+foreign = { path = "vendor/foreign" }
+member = { path = "member" }
+"#,
+        r#"pub struct Packet { pub text: String, pub count: usize }
+impl Packet {
+    fn read(&self) -> &String { &self.text }
+    fn change(&mut self) { self.count += 1; }
+}
+pub fn send(p: Packet) -> usize {
+    let moved = p;
+    p.text.len() + moved.text.len()
+}
+pub fn update(p: &mut Packet) -> usize {
+    let borrowed = p.read();
+    p.change();
+    borrowed.len()
+}
+fn require_send<T: Send>(_: T) {}
+pub fn schedule() {
+    require_send(async {
+        let ptr = std::rc::Rc::new(1);
+        std::future::ready(()).await;
+        drop(ptr);
+    });
+}
+pub fn invoke(p: Packet) -> usize { send(p) }
+pub fn entry(n: u32) { if n > 0 { inner(n - 1); } }
+fn inner(n: u32) { member::step(); entry(n); }
+pub fn via_dep() { foreign::hidden(); locked_api::hidden(); }
+pub unsafe fn local_only() {}
+"#,
+    )?;
+    let mut errors = compiler_errors(root)?;
+    assert_eq!(errors.len(), 3, "{errors:#?}");
+    errors.push(errors[0].clone());
+    let backend = RustAnalyzerBackend::new(LspBackendConfig {
+        request_timeout_ms: 45_000,
+        ..Default::default()
+    });
+    let id = "workspace";
+    let toolchain = sandbox.launcher("exec rust-analyzer")?;
+    backend
+        .ensure_started(id, root, &toolchain, &env("p1.pid"))
+        .await?;
+    let file = Path::new("src/lib.rs");
+    let outline = backend.outline(id, root, file).await?;
+    assert_eq!(backend.state(id).await, SemanticState::Ready);
+
+    // Model a replay think interval, not a first search to warm the index.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let start = Instant::now();
+    let hits = backend
+        .search_api(id, root, "ReplayCodec", true, 50)
+        .await?;
+    let latency = start.elapsed();
+    eprintln!("first WF-4 search including dependencies: {latency:?}");
+    assert!(latency < Duration::from_millis(400));
+    assert!(
+        hits.iter()
+            .any(|s| s.name == "ReplayCodec" && Path::new(&s.file).starts_with(external))
+    );
+    assert!(
+        backend
+            .search_api(id, root, "ReplayCodec", false, 50)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        backend
+            .search_api(id, root, "VecDeque", true, 5)
+            .await?
+            .iter()
+            .any(|s| s.name == "VecDeque")
+    );
+
+    let start = Instant::now();
+    backend.enrich_diagnostics(id, root, &mut errors).await?;
+    eprintln!(
+        "three real compiler errors enriched in {:?}",
+        start.elapsed()
+    );
+    assert!(start.elapsed() < Duration::from_millis(250));
+    assert!(errors.last().unwrap().semantic_context.is_none());
+    let context = |name: &str| {
+        errors
+            .iter()
+            .filter_map(|d| d.semantic_context.as_ref())
+            .find(|ctx| ctx.enclosing_symbol.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("{name}: {errors:#?}"))
+    };
+    let moved = context("send");
+    assert!(errors.iter().any(|d| d.code.as_deref() == Some("E0382")));
+    assert!(
+        moved
+            .involved_types
+            .iter()
+            .any(|t| t.contains("struct Packet") && t.contains("text: String")),
+        "{moved:?}"
+    );
+    assert_eq!(moved.callers_count, Some(1));
+    let borrow = context("update");
+    assert!(errors.iter().any(|d| d.code.as_deref() == Some("E0502")));
+    for signature in ["fn read(&self)", "fn change(&mut self)"] {
+        assert!(
+            borrow
+                .conflicting_signatures
+                .iter()
+                .any(|s| s.contains(signature)),
+            "{borrow:?}"
+        );
+    }
+    assert_eq!(context("schedule").await_points, [19]);
+
+    let effects = backend
+        .inspect_effects(id, root, file, None, None, Some("entry"))
+        .await?;
+    assert_eq!(effects.target, "entry");
+    assert_eq!(
+        effects.effects,
+        [EffectTag::Fs, EffectTag::Net, EffectTag::Env]
+    );
+    assert!(
+        effects
+            .sources
+            .iter()
+            .all(|s| s.location.starts_with("member/src/lib.rs:"))
+    );
+    assert!(
+        effects
+            .completeness_flags
+            .contains(&EffectCompleteness::ExactWithinWorkspace)
+    );
+    assert!(!effects.direct_unsafe);
+    let entry = outline.iter().find(|s| s.name == "entry").unwrap();
+    let by_position = backend
+        .inspect_effects(id, root, file, Some(entry.line), Some(entry.col), None)
+        .await?;
+    assert_eq!(by_position.effects, effects.effects);
+
+    let foreign = backend
+        .inspect_effects(id, root, file, None, None, Some("via_dep"))
+        .await?;
+    assert!(foreign.effects.is_empty() && !foreign.direct_unsafe);
+    assert!(
+        foreign
+            .completeness_flags
+            .contains(&EffectCompleteness::UnlistedDep)
+    );
+    let all = backend
+        .inspect_effects(id, root, file, None, None, None)
+        .await?;
+    assert!(all.direct_unsafe && all.effects.contains(&EffectTag::Net));
+    std::os::unix::fs::symlink(external.join(file), root.join("escape.rs"))?;
+    for bad in [
+        "vendor/foreign/src/lib.rs",
+        "../locked-api/src/lib.rs",
+        "escape.rs",
+    ] {
+        assert!(
+            backend
+                .inspect_effects(id, root, Path::new(bad), None, None, None)
+                .await
+                .is_err()
+        );
+    }
+    backend.stop_worktree(id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn enrichment_skips_unready_workers_and_bounds_an_unresponsive_ready_worker() -> Result<()> {
+    let sandbox = Sandbox::new()?;
+    fs::write(sandbox.0.join("lib.rs"), "fn f() {}")?;
+    let backend = RustAnalyzerBackend::new(LspBackendConfig::default());
+    for (state, health, quiescent, budget_ms) in [
+        (SemanticState::Loading, "ok", false, 50),
+        (SemanticState::Degraded, "error", true, 50),
+        (SemanticState::Ready, "ok", true, 350),
+    ] {
+        let init = r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}"#;
+        let status = serde_json::json!({"jsonrpc":"2.0","method":"experimental/serverStatus","params":{"health":health,"quiescent":quiescent}}).to_string();
+        let toolchain = sandbox.launcher(&format!(
+            r#"
+            read -r header
+            printf 'Content-Length: {}\r\n\r\n%s' '{init}'
+            printf 'Content-Length: {}\r\n\r\n%s' '{status}'
+            exec sleep 30
+            "#,
+            init.len(),
+            status.len()
+        ))?;
+        backend
+            .ensure_started("slow", &sandbox.0, &toolchain, &env("pid"))
+            .await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while backend.state("slow").await != state {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let mut errors = [serde_json::from_value(serde_json::json!({
+            "severity":"error", "message":"moved", "code":"E0382",
+            "span":{"file":"lib.rs","line_start":1,"line_end":1,"col_start":4,"col_end":5}
+        }))?];
+        tokio::time::timeout(
+            Duration::from_millis(budget_ms),
+            backend.enrich_diagnostics("slow", &sandbox.0, &mut errors),
+        )
+        .await??;
+        assert!(errors[0].semantic_context.is_none());
+        backend.stop_worktree("slow").await?;
+    }
     Ok(())
 }

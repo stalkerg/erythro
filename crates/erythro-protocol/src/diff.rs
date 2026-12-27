@@ -105,6 +105,7 @@ mod tests {
             provisional: false,
             suggested_fixes: vec![],
             related_spans: vec![],
+            semantic_context: None,
         }
     }
 

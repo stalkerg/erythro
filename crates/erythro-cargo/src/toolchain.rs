@@ -172,6 +172,7 @@ struct Target {
 
 #[derive(Deserialize)]
 struct Dependency {
+    name: String,
     path: Option<PathBuf>,
 }
 
@@ -190,13 +191,16 @@ pub(crate) async fn load_metadata(root: &Path, env: &Env) -> Result<Vec<CrateInf
     metadata
         .packages
         .retain(|p| metadata.workspace_members.contains(&p.id));
-    // Resolve by path, not by alias: a dev dependency may repeat a renamed edge,
-    // and a registry dependency can have the same name as a workspace member.
+    // --no-deps identifies members by package ID but has no resolve.nodes.
+    // Match local edges by manifest path, never the dependency's rename.
+    // Keep normal, dev, optional, target-specific and build edges: any may
+    // participate in a test build, and repeated dev edges need only one visit.
     let members: BTreeMap<_, _> = metadata
         .packages
         .iter()
         .map(|p| (PathBuf::from(&p.manifest_path), p.name.clone()))
         .collect();
+    let names: BTreeSet<_> = members.values().collect();
     let mut crates: Vec<_> = metadata
         .packages
         .into_iter()
@@ -204,7 +208,12 @@ pub(crate) async fn load_metadata(root: &Path, env: &Env) -> Result<Vec<CrateInf
             let dependencies: BTreeSet<_> = p
                 .dependencies
                 .into_iter()
-                .filter_map(|d| members.get(&d.path?.join("Cargo.toml")).cloned())
+                .filter_map(|d| match d.path {
+                    Some(path) => members.get(&path.join("Cargo.toml")).cloned(),
+                    // A [patch] may resolve a registry name to a member; without
+                    // the resolved graph prefer an extra reverse edge to a miss.
+                    None => names.contains(&d.name).then_some(d.name),
+                })
                 .collect();
             CrateInfo {
                 name: p.name,

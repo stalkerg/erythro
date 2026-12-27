@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use erythro_protocol::{TestCaseResult, TestOutcome};
@@ -17,6 +18,7 @@ struct Event {
     stdout: Option<String>,
     stderr: Option<String>,
     exec_time: Option<f64>,
+    ignored: Option<usize>,
 }
 
 #[derive(Default)]
@@ -24,6 +26,14 @@ pub(super) struct Nextest {
     pub tests: Vec<TestCaseResult>,
     pub started: bool,
     pub malformed: bool,
+    pending: BTreeSet<String>,
+    ignored: usize,
+    missing_ignored: BTreeSet<String>,
+}
+
+// nextest encodes the binary and the libtest name as "crate::target$name".
+fn nextest_name(name: &str) -> (&str, &str) {
+    name.split_once('$').unwrap_or(("nextest", name))
 }
 
 impl Nextest {
@@ -36,12 +46,36 @@ impl Nextest {
             return;
         };
         self.started = true;
-        if event.kind != "test" || event.event == "started" {
+        if event.kind == "suite" {
+            // nextest can split a binary across suites and omit an ignored
+            // event. Only infer skips when the suite count accounts for every
+            // outstanding start. A later explicit outcome takes precedence.
+            if event.ignored == Some(self.ignored + self.pending.len()) {
+                self.missing_ignored.append(&mut self.pending);
+            }
+            self.pending.clear();
+            self.ignored = 0;
             return;
         }
+        if event.kind != "test" {
+            return;
+        }
+        let Some(name) = event.name else {
+            self.malformed = true;
+            return;
+        };
+        if event.event == "started" {
+            self.pending.insert(name);
+            return;
+        }
+        self.pending.remove(&name);
+        self.missing_ignored.remove(&name);
         let status = match event.event.as_str() {
             "ok" => TestOutcome::Passed,
-            "ignored" | "skipped" => TestOutcome::Skipped,
+            "ignored" | "skipped" => {
+                self.ignored += 1;
+                TestOutcome::Skipped
+            }
             "timeout" | "timed_out" => TestOutcome::TimedOut,
             "failed" if event.reason.as_deref() == Some("time limit exceeded") => {
                 TestOutcome::TimedOut
@@ -52,12 +86,7 @@ impl Nextest {
                 return;
             }
         };
-        let Some(name) = event.name else {
-            self.malformed = true;
-            return;
-        };
-        // nextest encodes the binary and the libtest name as "crate::target$name".
-        let (binary_id, name) = name.split_once('$').unwrap_or(("nextest", &name));
+        let (binary_id, name) = nextest_name(&name);
         let failure_tail =
             matches!(status, TestOutcome::Failed | TestOutcome::TimedOut).then(|| {
                 let mut tail = String::new();
@@ -76,6 +105,20 @@ impl Nextest {
             duration_ms: (event.exec_time.unwrap_or_default() * 1000.).round() as u64,
             failure_tail,
         });
+    }
+
+    pub fn finish(mut self) -> Vec<TestCaseResult> {
+        for name in self.missing_ignored {
+            let (binary_id, name) = nextest_name(&name);
+            self.tests.push(TestCaseResult {
+                binary_id: binary_id.into(),
+                name: name.into(),
+                status: TestOutcome::Skipped,
+                duration_ms: 0,
+                failure_tail: None,
+            });
+        }
+        self.tests
     }
 }
 
@@ -185,6 +228,31 @@ mod tests {
         assert_eq!(output.tests[2].status, TestOutcome::Failed);
         assert_eq!(output.tests[2].failure_tail.as_deref(), Some("panic!"));
         assert_eq!(output.tests[3].status, TestOutcome::TimedOut);
+    }
+
+    #[test]
+    fn nextest_split_suite_accounts_for_missing_ignored_event_once() {
+        let mut output = Nextest::default();
+        for line in [
+            r#"{"type":"suite","event":"started","test_count":3}"#,
+            r#"{"type":"test","event":"started","name":"pkg$broken"}"#,
+            r#"{"type":"test","event":"failed","name":"pkg$broken"}"#,
+            r#"{"type":"test","event":"started","name":"pkg$ignored"}"#,
+            r#"{"type":"suite","event":"failed","failed":1,"ignored":1}"#,
+            r#"{"type":"suite","event":"started","test_count":3}"#,
+            r#"{"type":"test","event":"ok","name":"pkg$other"}"#,
+            r#"{"type":"suite","event":"ok","passed":1,"ignored":1}"#,
+        ] {
+            output.line(line);
+        }
+        let results = output.finish();
+        assert_eq!(results.len(), 3);
+        let skipped = results
+            .iter()
+            .find(|case| case.status == TestOutcome::Skipped)
+            .unwrap();
+        assert_eq!(skipped.name, "ignored");
+        assert_eq!(skipped.binary_id, "pkg");
     }
 
     #[test]

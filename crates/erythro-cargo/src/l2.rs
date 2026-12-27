@@ -67,6 +67,7 @@ impl Message {
             provisional: false,
             suggested_fixes: vec![],
             related_spans: vec![],
+            semantic_context: None,
         };
         self.collect_spans(&mut diagnostic, true);
         diagnostic
@@ -234,13 +235,38 @@ mod tests {
         ] {
             let mut output = CargoOutput::default();
             output.line(line);
-            let result = output.result(log(code), false, 9);
+            let mut record = log(code);
+            record.stdout_tail = "s".repeat(crate::process::LOG_LIMIT);
+            record
+                .stderr_tail
+                .push_str(&"\n   Compiling a dependency\n\n".repeat(100));
+            record.stderr_tail.push_str(&"\u{1f980}".repeat(200));
+            record
+                .stderr_tail
+                .push_str("\n\n  build.rs: missing input\n");
+            let result = output.result(record.clone(), false, 9);
             assert_eq!(result.status, DiagnosticStatus::BuildError);
+            assert_eq!(result.log, record);
             let info = result.build_error.unwrap();
             assert_eq!(info.exit_code, Some(code));
             assert_eq!(info.job_id, Some(result.job_id));
-            assert_eq!(info.stderr_tail, Some(result.log.stderr_tail));
+            assert!(
+                info.message
+                    .starts_with("error: failed to run custom build")
+            );
+            let tail = info.stderr_tail.unwrap();
+            assert!(tail.len() <= 600);
+            assert!(!tail.contains("\n\n"));
+            assert!(tail.ends_with("build.rs: missing input"));
         }
+    }
+
+    #[test]
+    fn compact_build_error_preserves_last_twelve_nonempty_lines() {
+        let mut record = log(101);
+        record.stderr_tail.push_str(&"\n\n  \ncause".repeat(14));
+        let error = build_error(&record, false);
+        assert_eq!(error.stderr_tail.unwrap(), ["cause"; 12].join("\n"));
     }
 
     #[test]

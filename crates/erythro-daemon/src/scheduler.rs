@@ -147,18 +147,50 @@ impl Ticket {
         }
     }
 
-    pub async fn tests(self) -> Result<TestsRunResponse> {
+    pub async fn tests(
+        self,
+        selection: Option<AffectedSelection>,
+        edits_through: u64,
+    ) -> Result<TestsRunResponse> {
         let Admission::Job(job) = self.0 else {
             unreachable!()
         };
-        match job.wait().await.as_ref() {
-            Outcome::Tests(response) => Ok((**response).clone()),
+        let mut response = match job.wait().await.as_ref() {
+            Outcome::Tests(response) => (**response).clone(),
             Outcome::Superseded => {
                 bail!("test run superseded by workspace edits or a newer request")
             }
             Outcome::Error(err) => bail!("{err}"),
             Outcome::Check(_) => unreachable!(),
+        };
+        if let Some(selection) = selection {
+            response.selection_reason = Some(selection.reason);
+            response.fallback_reason = selection.fallback_reason.or(response.fallback_reason);
         }
+        let work = &job.work;
+        let params = work.tests.as_ref().expect("test job has test parameters");
+        let full_workspace = work.spec.completeness() == Completeness::Workspace
+            && params.filter.is_none()
+            && params.mode != Some(TestRunMode::Filter);
+        if params.mode == Some(TestRunMode::Affected) {
+            // Even if the runner finished every selected test, L3-fast is partial.
+            response.complete &= full_workspace;
+        }
+        // Wait for optimistic validation and cancellation before retiring edits.
+        // The runner can finish a package, filter or failing suite completely.
+        if full_workspace
+            && response.complete
+            && response.build_error.is_none()
+            && response.summary.failed == 0
+            && response.summary.timed_out == 0
+            && response
+                .tests
+                .iter()
+                .all(|case| matches!(case.status, TestOutcome::Passed | TestOutcome::Skipped))
+        {
+            work.tree.workspace_tests_passed(edits_through).await;
+        }
+        Ok(response)
     }
 }
 

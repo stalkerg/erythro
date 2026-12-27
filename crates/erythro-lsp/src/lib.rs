@@ -1,8 +1,11 @@
 //! Isolated per-worktree private `rust-analyzer` LSP client implementing `SemanticBackend`.
 
+mod effects;
+mod enrich;
 mod framing;
 mod mapping;
 mod session;
+mod source;
 mod uri;
 mod worker;
 
@@ -94,8 +97,7 @@ impl RustAnalyzerBackend {
         }
         let worker = self.ready(id, root).await?;
         let uri = worker.sync_file(file).await?;
-        let params =
-            json!({"textDocument":{"uri":uri}, "position":{"line":line-1, "character":col-1}});
+        let params = source::params(&uri, (line, col));
         Ok((worker, params))
     }
 
@@ -178,11 +180,13 @@ impl SemanticBackend for RustAnalyzerBackend {
             self.config.request_timeout_ms,
         )
         .await?;
+        let worker = Arc::new(worker);
+        worker.prime_library_index();
         let state = worker.state();
         self.workers
             .write()
             .await
-            .insert(worktree_id.to_owned(), Arc::new(worker));
+            .insert(worktree_id.to_owned(), worker);
         Ok(state)
     }
 
@@ -223,6 +227,25 @@ impl SemanticBackend for RustAnalyzerBackend {
         Ok(diagnostics)
     }
 
+    async fn enrich_diagnostics(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        diagnostics: &mut [Diagnostic],
+    ) -> Result<(), BackendError> {
+        // L2 is authoritative. Do not even queue behind worker admission.
+        let worker = self.workers.try_read().ok().and_then(|workers| {
+            workers
+                .get(worktree_id)
+                .filter(|w| w.state() == SemanticState::Ready && w.root() == root)
+                .cloned()
+        });
+        if let Some(worker) = worker {
+            enrich::run(&worker, diagnostics).await;
+        }
+        Ok(())
+    }
+
     async fn outline(
         &self,
         worktree_id: &str,
@@ -231,16 +254,26 @@ impl SemanticBackend for RustAnalyzerBackend {
     ) -> Result<Vec<SymbolItem>, BackendError> {
         let worker = self.ready(worktree_id, root).await?;
         let uri = worker.sync_file(file).await?;
-        let result = worker
-            .request(
-                "textDocument/documentSymbol",
-                json!({"textDocument":{"uri":uri}}),
-            )
-            .await?;
+        let result = worker.document_symbols(&uri).await?;
         Ok(mapping::outline(
             &uri::display_path(worker.root(), file),
             &result,
         ))
+    }
+
+    async fn inspect_effects(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+        line: Option<u32>,
+        col: Option<u32>,
+        symbol: Option<&str>,
+    ) -> Result<EffectsInspectResponse, BackendError> {
+        let worker = self.ready(worktree_id, root).await?;
+        worker
+            .bounded(effects::inspect(&worker, file, line, col, symbol))
+            .await
     }
 
     async fn search_api(

@@ -275,6 +275,20 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DiagnosticSemanticContext {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enclosing_symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub involved_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicting_signatures: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub await_points: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callers_count: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,6 +305,8 @@ pub struct Diagnostic {
     pub suggested_fixes: Vec<SuggestedFix>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related_spans: Vec<SourceSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_context: Option<DiagnosticSemanticContext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +364,52 @@ pub enum TestRunMode {
     Filter,
     Crate,
     Workspace,
+    Affected,
+}
+
+/// Result of Stage-1 Cargo target pruning for `TestRunMode::Affected`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AffectedSelection {
+    pub packages: Vec<String>,
+    pub full_workspace: bool,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+}
+
+/// External/environment side-effect categories for workspace-scoped Effect Footprint (P1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectTag {
+    Fs,
+    Net,
+    Env,
+    Clock,
+    Process,
+    Ffi,
+    GlobalState,
+    Rand,
+    Spawn,
+    Stdio,
+}
+
+/// Explicit incompleteness flags for best-effort Effect Footprint analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectCompleteness {
+    ExactWithinWorkspace,
+    GenericParam,
+    DynamicDispatch,
+    UnlistedDep,
+    DropNotTracked,
+}
+
+/// Concrete source site explaining an inferred effect or local `unsafe` block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectSource {
+    pub tag: String,
+    pub location: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

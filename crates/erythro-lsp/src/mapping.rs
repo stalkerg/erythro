@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::uri::{display_path, file_path};
 
-fn position(pos: &Value) -> Option<(u32, u32)> {
+pub fn position(pos: &Value) -> Option<(u32, u32)> {
     let one_based = |v: &Value| u32::try_from(v.as_u64()?).ok()?.checked_add(1);
     Some((one_based(&pos["line"])?, one_based(&pos["character"])?))
 }
@@ -64,12 +64,13 @@ pub fn diagnostics(root: &Path, path: &Path, items: &[Value]) -> Vec<Diagnostic>
                 provisional: true,
                 suggested_fixes: Vec::new(),
                 related_spans,
+                semantic_context: None,
             })
         })
         .collect()
 }
 
-fn symbol_kind(kind: u64) -> &'static str {
+pub fn symbol_kind(kind: u64) -> &'static str {
     match kind {
         1 => "file",
         2 => "module",
@@ -173,16 +174,18 @@ fn location(root: &Path, loc: &Value) -> Option<LocationItem> {
     })
 }
 
-pub async fn locations(root: &Path, result: &Value, limit: usize) -> Vec<LocationItem> {
-    let items = result
+/// Resolve locations without opening their files (which can be outside the workspace).
+pub fn targets<'a>(root: &'a Path, result: &'a Value) -> impl Iterator<Item = LocationItem> + 'a {
+    result
         .as_array()
         .map(Vec::as_slice)
-        .unwrap_or_else(|| std::slice::from_ref(result));
-    let mut locations: Vec<_> = items
+        .unwrap_or_else(|| std::slice::from_ref(result))
         .iter()
         .filter_map(|loc| location(root, loc))
-        .take(limit)
-        .collect();
+}
+
+pub async fn locations(root: &Path, result: &Value, limit: usize) -> Vec<LocationItem> {
+    let mut locations: Vec<_> = targets(root, result).take(limit).collect();
 
     // Keep server order, but read each referenced file only once.
     let mut by_file = HashMap::<_, Vec<_>>::new();

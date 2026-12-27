@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use erythro_cargo::{CargoBackendConfig, RealCargoBackend};
 use erythro_daemon::{DaemonConfig, DaemonServer};
 use erythro_lsp::{LspBackendConfig, RustAnalyzerBackend};
@@ -33,9 +33,12 @@ struct Cli {
     /// Workspace root (default: discover from the current directory).
     #[arg(long, global = true, value_name = "PATH")]
     root: Option<PathBuf>,
-    /// Print compact JSON (default).
+    /// Print JSON (compact by default).
     #[arg(long, global = true, conflicts_with = "pretty")]
     json: bool,
+    /// Return the full, unmodified daemon result instead of compact JSON.
+    #[arg(long, global = true, conflicts_with = "pretty")]
+    full: bool,
     /// Print human-readable summaries and formatted results.
     #[arg(long, global = true)]
     pretty: bool,
@@ -56,8 +59,10 @@ enum Command {
     Status,
     /// Pull current diagnostics (authoritative L2 by default).
     Check(Check),
-    /// Run filtered, crate or workspace tests.
+    /// Run filtered, crate, workspace or affected tests.
     Test(Test),
+    /// Inspect best-effort workspace effects for navigation, not test caching.
+    Effects(Effects),
     /// Fetch the output of a job (default: the latest).
     Logs {
         #[arg(long)]
@@ -191,7 +196,8 @@ impl Check {
 struct Test {
     #[command(flatten)]
     build: Build,
-    #[arg(long, value_parser = choices::<TestRunMode>(&["filter","crate","workspace"]))]
+    /// Affected prunes Cargo targets; use workspace for final verification.
+    #[arg(long, value_parser = choices::<TestRunMode>(&["filter","crate","workspace","affected"]))]
     mode: Option<TestRunMode>,
     /// Run tests matching this name.
     #[arg(long)]
@@ -220,6 +226,20 @@ impl Test {
             lockfile_mode: None,
         }
     }
+}
+
+#[derive(Args, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Effects {
+    file: PathBuf,
+    /// 1-based line.
+    #[arg(long)]
+    line: Option<NonZeroU32>,
+    /// 1-based column.
+    #[arg(long)]
+    col: Option<NonZeroU32>,
+    #[arg(long)]
+    symbol: Option<String>,
 }
 
 #[derive(Args, Deserialize)]
@@ -266,6 +286,9 @@ enum Context {
     /// Expand a macro at a source position.
     #[command(name = "expand")]
     ExpandMacro(Position),
+    // MCP routes effects through rust_context; the CLI exposes a top-level command.
+    #[command(skip)]
+    Effects(Effects),
 }
 
 impl Context {
@@ -305,6 +328,16 @@ impl Context {
                     file: p.file,
                     line: p.line.get(),
                     col: p.col.get(),
+                },
+            ),
+            Self::Effects(p) => request(
+                "effects.inspect",
+                EffectsInspectParams {
+                    ctx,
+                    file: p.file,
+                    line: p.line.map(NonZeroU32::get),
+                    col: p.col.map(NonZeroU32::get),
+                    symbol: p.symbol,
                 },
             ),
         }
@@ -357,6 +390,7 @@ impl Command {
             Self::Status => request("workspace.status", WorkspaceStatusParams { ctx }),
             Self::Check(check) => request("diagnostics.get", check.params(ctx)),
             Self::Test(test) => request("tests.run", test.params(ctx)),
+            Self::Effects(effects) => Context::Effects(effects).request(ctx),
             Self::Logs { job_id, tail } => request(
                 "build.logs",
                 BuildLogsParams {
@@ -426,8 +460,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     };
     if cli.pretty {
         println!("{}", output::pretty(&req.method, result)?);
-    } else {
+    } else if cli.full {
         println!("{result}");
+    } else {
+        println!("{}", output::compact(&req.method, result)?);
     }
     Ok(if ok {
         ExitCode::SUCCESS
@@ -438,6 +474,16 @@ async fn run(cli: Cli) -> Result<ExitCode> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // clap checks conflicts within each subcommand before propagating globals.
+    // Also reject flags split across levels, e.g. --pretty check --full.
+    if cli.pretty && (cli.full || cli.json) {
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--pretty cannot be combined with --full or --json",
+            )
+            .exit();
+    }
     let mcp = matches!(cli.command, Command::Mcp);
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -471,7 +517,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
 
     fn parse(args: &str) -> Cli {
         Cli::try_parse_from(std::iter::once("erythro").chain(args.split_whitespace())).unwrap()
@@ -503,6 +548,9 @@ mod tests {
         assert_eq!(rpc("trust --untrust --json").params["trusted"], false);
         assert_eq!(rpc("logs --job-id 8 --tail 10").params["tail_lines"], 10);
         assert_eq!(rpc("cancel --job-id 8").params["job_id"], "8");
+        assert!(parse("check --json --full").full);
+        assert!(parse("--full context outline lib.rs").full);
+        assert!(Cli::try_parse_from(["erythro", "check", "--pretty", "--full"]).is_err());
     }
 
     #[test]
@@ -533,6 +581,9 @@ mod tests {
 
     #[test]
     fn test_and_context_mapping() {
+        let affected = rpc("test --mode affected --touched src/lib.rs");
+        assert_eq!(affected.params["mode"], "affected");
+        assert_eq!(affected.params["touched_paths"][0], "src/lib.rs");
         let req = rpc(
             "test --mode filter --filter smoke -p leaf --doctests --all-features --timeout-ms 200 --touched lib.rs",
         );
@@ -552,6 +603,19 @@ mod tests {
             "src/lib.rs"
         );
         assert!(Cli::try_parse_from(["erythro", "context", "symbol", "lib.rs", "0", "1"]).is_err());
+    }
+
+    #[test]
+    fn effects_supports_file_position_and_symbol() {
+        let req = rpc("effects src/lib.rs --line 2 --col 3 --symbol load");
+        assert_eq!(req.method, "effects.inspect");
+        let p: EffectsInspectParams = serde_json::from_value(req.params).unwrap();
+        assert_eq!(p.file, PathBuf::from("src/lib.rs"));
+        assert_eq!((p.line, p.col), (Some(2), Some(3)));
+        assert_eq!(p.symbol.as_deref(), Some("load"));
+        let file = rpc("effects src/lib.rs");
+        assert!(file.params["line"].is_null() && file.params["symbol"].is_null());
+        assert!(Cli::try_parse_from(["erythro", "effects", "lib.rs", "--line", "0"]).is_err());
     }
 
     #[test]

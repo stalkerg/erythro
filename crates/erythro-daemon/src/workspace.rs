@@ -1,6 +1,6 @@
 //! Per-root state shared by request barriers, speculative checks and job validation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,6 +19,10 @@ struct Files {
     observed: BTreeSet<PathBuf>,
     // L2 must never wait for the LSP, nor discard edits needed by a later L1 pull.
     semantic_dirty: BTreeSet<PathBuf>,
+    // Only a successful full L3 run retires these hints. Keep the last edit
+    // number per path so an older run cannot erase a concurrent edit.
+    test_dirty: BTreeMap<PathBuf, u64>,
+    edit_number: u64,
 }
 
 pub(crate) struct Workspace {
@@ -54,8 +58,27 @@ impl Workspace {
     pub async fn scan(
         &self,
         cargo: &dyn CargoBackend,
-        touched: &[PathBuf],
+        inputs: &[PathBuf],
     ) -> Result<WorkspaceSnapshot> {
+        // File queries and job revalidation need fresh bytes, not new edit hints.
+        let (snapshot, _) = self.scan_inputs(cargo, inputs, &[]).await?;
+        Ok(snapshot)
+    }
+
+    pub async fn scan_touched(
+        &self,
+        cargo: &dyn CargoBackend,
+        touched: &[PathBuf],
+    ) -> Result<(WorkspaceSnapshot, u64)> {
+        self.scan_inputs(cargo, &[], touched).await
+    }
+
+    async fn scan_inputs(
+        &self,
+        cargo: &dyn CargoBackend,
+        inputs: &[PathBuf],
+        touched: &[PathBuf],
+    ) -> Result<(WorkspaceSnapshot, u64)> {
         // Serialize scans, not builds. Otherwise an older scan can overwrite the
         // digest or assign the same generation to two different sets of bytes.
         let mut files = self.files.lock().await;
@@ -63,18 +86,39 @@ impl Workspace {
             tokio::fs::canonicalize(&self.root).await? == self.root,
             "workspace root changed"
         );
-        let mut dirty = self.changes.drain();
+        let watcher_dirty = self.changes.drain();
+        let mut dirty = watcher_dirty.clone();
         dirty.extend(touched.iter().cloned());
+        dirty.extend(inputs.iter().cloned());
         let paths: Vec<_> = files.observed.union(&dirty).cloned().collect();
         let previous = files.snapshot.as_ref();
+        let prev_digest = previous.map(|s| s.content_digest.clone());
         let snapshot = cargo
             .scan_snapshot(
                 &self.root,
                 &paths,
                 previous.map_or(0, |s| s.revision_id),
-                previous.map(|s| s.content_digest.as_str()),
+                prev_digest.as_deref(),
             )
             .await?;
+        let content_changed = prev_digest.as_deref() != Some(snapshot.content_digest.as_str());
+        let mut test_changes = BTreeSet::new();
+        // Watcher-only rewrites with identical bytes (e.g. build.rs regenerating
+        // unchanged proto sources in-tree) must not poison affected test selection.
+        if content_changed {
+            test_changes.extend(watcher_dirty);
+        }
+        test_changes.extend(touched.iter().cloned());
+        if !test_changes.is_empty() {
+            files.edit_number += 1;
+            let edit = files.edit_number;
+            for path in &test_changes {
+                // Watcher paths are absolute; callers may use relative paths.
+                // Do not canonicalize: deleted inputs must reach the selector.
+                let path = path.strip_prefix(&self.root).unwrap_or(path);
+                files.test_dirty.insert(path.to_owned(), edit);
+            }
+        }
         for path in dirty {
             // Avoid accumulating editor temporary files and deleted inputs.
             if self.root.join(&path).is_file() {
@@ -86,7 +130,19 @@ impl Workspace {
         }
         self.revision.store(snapshot.revision_id, Ordering::Relaxed);
         files.snapshot = Some(snapshot.clone());
-        Ok(snapshot)
+        Ok((snapshot, files.edit_number))
+    }
+
+    pub async fn changed_for_tests(&self) -> Vec<PathBuf> {
+        self.files.lock().await.test_dirty.keys().cloned().collect()
+    }
+
+    pub async fn workspace_tests_passed(&self, through: u64) {
+        self.files
+            .lock()
+            .await
+            .test_dirty
+            .retain(|_, edit| *edit > through);
     }
 
     pub async fn sync_semantic(

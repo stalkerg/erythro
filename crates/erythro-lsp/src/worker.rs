@@ -31,6 +31,19 @@ struct ProcessGroup {
     pid: libc::pid_t,
 }
 
+fn command(program: &Path, root: &Path, env: &BTreeMap<String, String>) -> Command {
+    let mut cmd = Command::new(program);
+    // Match Cargo's client snapshot semantics. A key omitted by a new
+    // session must not inherit a previous client's flags from the daemon.
+    if env.contains_key("PATH") {
+        for key in CAPTURED_ENV_KEYS {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.current_dir(root).envs(env).kill_on_drop(true);
+    cmd
+}
+
 impl ProcessGroup {
     fn spawn(
         root: &Path,
@@ -41,18 +54,8 @@ impl ProcessGroup {
             .rust_analyzer_path
             .as_deref()
             .unwrap_or(Path::new("rust-analyzer"));
-        let mut cmd = Command::new(exe);
-        // Match Cargo's client snapshot semantics. A key omitted by a new
-        // session must not inherit a previous client's flags from the daemon.
-        if env.contains_key("PATH") {
-            for key in CAPTURED_ENV_KEYS {
-                cmd.env_remove(key);
-            }
-        }
-        cmd.current_dir(root)
-            .envs(env)
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
+        let mut cmd = command(exe, root, env);
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // SAFETY: post-fork, use only the async-signal-safe setpgid and errno.
@@ -120,6 +123,8 @@ async fn write_loop(
 
 pub struct LspWorker {
     session: Arc<Session>,
+    cargo: PathBuf,
+    env: BTreeMap<String, String>,
     pub identity: String,
     last_used: Mutex<Instant>,
     timeout_ms: u64,
@@ -195,6 +200,8 @@ impl LspWorker {
         });
         let mut worker = Self {
             session,
+            cargo: toolchain.cargo_path.clone(),
+            env: env.clone(),
             identity,
             last_used: Mutex::new(Instant::now()),
             timeout_ms,
@@ -230,6 +237,10 @@ impl LspWorker {
         &self.session.root
     }
 
+    pub fn cargo(&self) -> Command {
+        command(&self.cargo, self.root(), &self.env)
+    }
+
     pub fn touch(&self) {
         *self.last_used.lock().unwrap() = Instant::now();
     }
@@ -240,6 +251,33 @@ impl LspWorker {
 
     pub fn state(&self) -> SemanticState {
         *self.session.state.borrow()
+    }
+
+    /// RA's normal cache priming leaves the library symbol index cold. A
+    /// selective query builds it once, off the first include_deps request's
+    /// critical path. Never gate Ready or keep an idle/loading worker alive.
+    pub fn prime_library_index(self: &Arc<Self>) {
+        let mut state = self.session.state.subscribe();
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            if state
+                .wait_for(|s| *s != SemanticState::Loading)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            if let Some(worker) = weak.upgrade()
+                && worker.state() == SemanticState::Ready
+            {
+                let _ = worker
+                    .request(
+                        "workspace/symbol",
+                        json!({"query":"*#__erythro_prime_index"}),
+                    )
+                    .await;
+            }
+        });
     }
 
     pub async fn stop(&self) -> Result<(), BackendError> {
@@ -253,7 +291,7 @@ impl LspWorker {
         Ok(())
     }
 
-    async fn bounded<T>(
+    pub async fn bounded<T>(
         &self,
         operation: impl Future<Output = Result<T, BackendError>>,
     ) -> Result<T, BackendError> {
@@ -321,10 +359,14 @@ impl LspWorker {
     }
 
     pub async fn sync_file(&self, file: &Path) -> Result<String, BackendError> {
+        self.sync_source(file).await.map(|(uri, _)| uri)
+    }
+
+    pub async fn sync_source(&self, file: &Path) -> Result<(String, Arc<str>), BackendError> {
         self.bounded(async {
             let _guard = self.sync_lock.lock().await;
             let path = self.root().join(file);
-            let text = tokio::fs::read_to_string(&path).await?;
+            let text: Arc<str> = tokio::fs::read_to_string(&path).await?.into();
             let uri = file_uri(&path)?;
             // Reserve the pair together: no cancellation point between updating
             // the local version and queuing the document and its save.
@@ -333,19 +375,21 @@ impl LspWorker {
                 .reserve_many(2)
                 .await
                 .map_err(|_| disconnected())?;
-            let version = self.session.next_version(&path);
+            let Some(version) = self.session.update(&path, &text) else {
+                return Ok((uri, text));
+            };
             let doc = json!({"uri":uri, "version":version});
             let change = if version == 1 {
                 notification(
                     "textDocument/didOpen",
                     json!({"textDocument":{
-                        "uri":uri,"languageId":"rust","version":version,"text":text
+                        "uri":uri,"languageId":"rust","version":version,"text":&*text
                     }}),
                 )
             } else {
                 notification(
                     "textDocument/didChange",
-                    json!({"textDocument":doc,"contentChanges":[{"text":text}]}),
+                    json!({"textDocument":doc,"contentChanges":[{"text":&*text}]}),
                 )
             };
             let save = notification("textDocument/didSave", json!({"textDocument":{"uri":uri}}));
@@ -353,8 +397,16 @@ impl LspWorker {
             slots.next().unwrap().send((change, None));
             slots.next().unwrap().send((save, Some(tx)));
             rx.await.map_err(|_| disconnected())?;
-            Ok(uri)
+            Ok((uri, text))
         })
+        .await
+    }
+
+    pub async fn document_symbols(&self, uri: &str) -> Result<Value, BackendError> {
+        self.request(
+            "textDocument/documentSymbol",
+            json!({"textDocument":{"uri":uri}}),
+        )
         .await
     }
 

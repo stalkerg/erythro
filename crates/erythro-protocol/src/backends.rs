@@ -130,6 +130,21 @@ pub trait CargoBackend: Send + Sync {
 
     /// Sample total process-tree PSS (MiB) for the daemon and all its descendants.
     async fn sample_total_pss_mb(&self) -> u64;
+
+    /// Stage-1 Cargo target pruning: map changed workspace paths to affected packages + reverse deps.
+    async fn select_affected_packages(
+        &self,
+        _root: &Path,
+        _env: &BTreeMap<String, String>,
+        _changed_paths: &[PathBuf],
+    ) -> Result<AffectedSelection, BackendError> {
+        Ok(AffectedSelection {
+            packages: vec![],
+            full_workspace: true,
+            reason: "fallback_full_workspace".into(),
+            fallback_reason: Some("affected package selection not implemented".into()),
+        })
+    }
 }
 
 /// Backend responsible for per-worktree private `rust-analyzer` LSP lifecycle and L1 queries.
@@ -228,4 +243,29 @@ pub trait SemanticBackend: Send + Sync {
 
     /// Reap workers idle longer than `idle_secs` or exceeding `max_workers`.
     async fn reap_idle(&self, idle_secs: u64, max_workers: usize) -> usize;
+
+    /// Enrich L2 borrow-checker / async `!Send` diagnostics with non-blocking L1 context.
+    async fn enrich_diagnostics(
+        &self,
+        _worktree_id: &str,
+        _root: &Path,
+        _diagnostics: &mut [Diagnostic],
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    /// Best-effort workspace-scoped Effect Footprint inspection (never used for test caching).
+    async fn inspect_effects(
+        &self,
+        _worktree_id: &str,
+        _root: &Path,
+        _file: &Path,
+        _line: Option<u32>,
+        _col: Option<u32>,
+        _symbol: Option<&str>,
+    ) -> Result<EffectsInspectResponse, BackendError> {
+        Err(BackendError::SemanticUnavailable(
+            "effects inspection not implemented".into(),
+        ))
+    }
 }

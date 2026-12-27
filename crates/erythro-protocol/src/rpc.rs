@@ -390,3 +390,28 @@ pub struct JobCancelParams {
 pub struct JobCancelResponse {
     pub cancelled: Vec<JobId>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectsInspectParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    pub file: PathBuf,
+    #[serde(default)]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub col: Option<u32>,
+    #[serde(default)]
+    pub symbol: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectsInspectResponse {
+    pub revision_id: RevisionId,
+    pub target: String,
+    pub completeness_flags: Vec<EffectCompleteness>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<EffectTag>,
+    pub direct_unsafe: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<EffectSource>,
+}

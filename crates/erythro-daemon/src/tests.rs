@@ -25,10 +25,26 @@ type Env = BTreeMap<String, String>;
 const DEADLINE: Duration = Duration::from_secs(5);
 const NO_SPECULATION: u64 = 60_000;
 
+struct SelectionInput {
+    root: PathBuf,
+    env: Env,
+    paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy)]
+enum Enrichment {
+    Immediate,
+    Slow,
+    Error,
+}
+
 struct Mock {
     tools: AtomicUsize,
     checks: Mutex<Vec<L2RunRequest>>,
     tests: Mutex<Vec<L3RunRequest>>,
+    selections: Mutex<Vec<SelectionInput>>,
+    test_complete: AtomicBool,
+    test_summary: Mutex<TestSummary>,
     scans: Mutex<Vec<Vec<PathBuf>>>,
     hold: AtomicBool,
     permits: Semaphore,
@@ -38,6 +54,9 @@ struct Mock {
     lsp_starts: AtomicUsize,
     lsp_stop: AtomicUsize,
     lsp_hold: watch::Sender<bool>,
+    lsp_state: Mutex<SemanticState>,
+    enrichments: AtomicUsize,
+    enrichment: Mutex<Enrichment>,
     sync: Mutex<Vec<Vec<PathBuf>>>,
 }
 
@@ -47,6 +66,12 @@ impl Default for Mock {
             tools: AtomicUsize::default(),
             checks: Mutex::default(),
             tests: Mutex::default(),
+            selections: Mutex::default(),
+            test_complete: AtomicBool::new(true),
+            test_summary: Mutex::new(TestSummary {
+                passed: 1,
+                ..Default::default()
+            }),
             scans: Mutex::default(),
             hold: AtomicBool::new(false),
             permits: Semaphore::new(0),
@@ -56,6 +81,9 @@ impl Default for Mock {
             lsp_starts: AtomicUsize::default(),
             lsp_stop: AtomicUsize::default(),
             lsp_hold: watch::Sender::new(false),
+            lsp_state: Mutex::new(SemanticState::Stopped),
+            enrichments: AtomicUsize::default(),
+            enrichment: Mutex::new(Enrichment::Immediate),
             sync: Mutex::default(),
         }
     }
@@ -101,6 +129,7 @@ fn diagnostic(severity: DiagnosticSeverity, message: &str) -> Diagnostic {
         provisional: false,
         suggested_fixes: vec![],
         related_spans: vec![],
+        semantic_context: None,
     }
 }
 
@@ -208,6 +237,34 @@ impl CargoBackend for Mock {
         })
     }
 
+    async fn select_affected_packages(
+        &self,
+        root: &Path,
+        env: &Env,
+        paths: &[PathBuf],
+    ) -> Backend<AffectedSelection> {
+        self.selections.lock().unwrap().push(SelectionInput {
+            root: root.to_owned(),
+            env: env.clone(),
+            paths: paths.to_vec(),
+        });
+        if paths.is_empty() || paths.iter().any(|path| path.ends_with("Cargo.toml")) {
+            Ok(AffectedSelection {
+                packages: vec![],
+                full_workspace: true,
+                reason: "fallback_full_workspace".into(),
+                fallback_reason: Some("no safe subset".into()),
+            })
+        } else {
+            Ok(AffectedSelection {
+                packages: vec!["base".into(), "consumer".into()],
+                full_workspace: false,
+                reason: "changed crates and reverse dependencies".into(),
+                fallback_reason: None,
+            })
+        }
+    }
+
     async fn run_l3(
         &self,
         req: L3RunRequest,
@@ -218,13 +275,10 @@ impl CargoBackend for Mock {
         Ok(L3ExecutionResult {
             job_id: req.job_id.clone(),
             backend: "mock-nextest".into(),
-            complete: true,
+            complete: self.test_complete.load(SeqCst),
             selection_reason: Some("filter".into()),
             fallback_reason: None,
-            summary: TestSummary {
-                passed: 1,
-                ..Default::default()
-            },
+            summary: self.test_summary.lock().unwrap().clone(),
             tests: vec![],
             build_error: None,
             log: BuildLogRecord {
@@ -258,16 +312,18 @@ impl SemanticBackend for Mock {
         _: &Env,
     ) -> Backend<SemanticState> {
         self.lsp_starts.fetch_add(1, SeqCst);
+        *self.lsp_state.lock().unwrap() = SemanticState::Loading;
         self.lsp_hold
             .subscribe()
             .wait_for(|held| !*held)
             .await
             .unwrap();
+        *self.lsp_state.lock().unwrap() = SemanticState::Ready;
         Ok(SemanticState::Ready)
     }
 
     async fn state(&self, _: &str) -> SemanticState {
-        SemanticState::Ready
+        *self.lsp_state.lock().unwrap()
     }
 
     async fn sync_files(&self, _: &str, _: &Path, paths: &[PathBuf]) -> Backend<()> {
@@ -277,6 +333,68 @@ impl SemanticBackend for Mock {
 
     async fn file_diagnostics(&self, _: &str, _: &Path, _: &[PathBuf]) -> Backend<Vec<Diagnostic>> {
         Ok(vec![diagnostic(DiagnosticSeverity::Warning, "from LSP")])
+    }
+
+    async fn enrich_diagnostics(
+        &self,
+        id: &str,
+        root: &Path,
+        diagnostics: &mut [Diagnostic],
+    ) -> Backend<()> {
+        assert_eq!(id, worktree_id_for_path(root));
+        self.enrichments.fetch_add(1, SeqCst);
+        let behavior = *self.enrichment.lock().unwrap();
+        match behavior {
+            Enrichment::Immediate => {}
+            Enrichment::Slow => sleep(DEADLINE).await,
+            Enrichment::Error => return Err(BackendError::SemanticUnavailable("offline".into())),
+        }
+        for diagnostic in diagnostics {
+            if diagnostic.severity == DiagnosticSeverity::Error {
+                diagnostic.semantic_context = Some(DiagnosticSemanticContext {
+                    enclosing_symbol: Some("compute".into()),
+                    ..Default::default()
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn inspect_effects(
+        &self,
+        id: &str,
+        root: &Path,
+        file: &Path,
+        line: Option<u32>,
+        col: Option<u32>,
+        symbol: Option<&str>,
+    ) -> Backend<EffectsInspectResponse> {
+        assert_eq!(id, worktree_id_for_path(root));
+        assert!(
+            self.sync
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .contains(&file.to_owned())
+        );
+        Ok(EffectsInspectResponse {
+            revision_id: 0,
+            target: symbol.unwrap_or("file").into(),
+            completeness_flags: vec![EffectCompleteness::DropNotTracked],
+            effects: vec![EffectTag::Fs],
+            direct_unsafe: false,
+            sources: vec![EffectSource {
+                tag: "fs".into(),
+                location: format!(
+                    "{}:{}:{}",
+                    file.display(),
+                    line.unwrap_or_default(),
+                    col.unwrap_or_default()
+                ),
+                reason: "std::fs::read".into(),
+            }],
+        })
     }
 
     async fn outline(&self, _: &str, _: &Path, _: &Path) -> Backend<Vec<SymbolItem>> {
@@ -352,6 +470,7 @@ impl SemanticBackend for Mock {
 
     async fn stop_worktree(&self, _: &str) -> Backend<()> {
         self.lsp_stop.fetch_add(1, SeqCst);
+        *self.lsp_state.lock().unwrap() = SemanticState::Stopped;
         Ok(())
     }
 
@@ -445,10 +564,12 @@ struct Fixture {
 impl Fixture {
     async fn launch(debounce_ms: u64) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join("tmp/erythro-p0/worker3/test-sock")
+        let dir = std::env::var_os("TMPDIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join("tmp"))
             .join(format!(
-                "{}-{}",
+                "erythro-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, SeqCst)
             ));
@@ -771,6 +892,230 @@ async fn build_failures_and_test_runs_retain_their_own_log_tails() {
 }
 
 #[tokio::test]
+async fn affected_tests_select_from_watcher_and_caller_edits_until_full_fallback() {
+    let mut fixture = Fixture::launch(25).await;
+    let c = &fixture.client;
+    c.trust().await;
+    c.edit("changed");
+    // Let speculation drain the actual watcher event before the tests pull.
+    eventually(|| fixture.mock.checks() == 1).await;
+    c.idle().await;
+    c.check(json!({"touched_paths":["src/deleted.rs"]})).await;
+    let fast = c
+        .call(
+            "tests.run",
+            json!({
+                "mode":"affected", "env":{"CC":"clang"}, "touched_paths":["src/caller.rs"]
+            }),
+        )
+        .await;
+    assert_eq!(fast["complete"], false);
+    assert_eq!(
+        fast["selection_reason"],
+        "changed crates and reverse dependencies"
+    );
+    assert!(fast["fallback_reason"].is_null());
+    let expected = ["src/caller.rs", "src/deleted.rs", "src/lib.rs"].map(PathBuf::from);
+    {
+        let selections = fixture.mock.selections.lock().unwrap();
+        assert_eq!(selections.len(), 1);
+        assert_eq!(selections[0].root, c.root);
+        assert_eq!(selections[0].env["CC"], "clang");
+        assert_eq!(selections[0].paths, expected);
+    }
+    let request = fixture.mock.tests.lock().unwrap()[0].clone();
+    assert_eq!(request.mode, TestRunMode::Affected);
+    assert!(!request.spec.workspace);
+    assert_eq!(request.spec.packages, ["base", "consumer"]);
+    assert_eq!(fast["check_spec_id"], request.spec.id());
+
+    let full = c
+        .call(
+            "tests.run",
+            json!({
+                "mode":"affected", "touched_paths":["Cargo.toml"]
+            }),
+        )
+        .await;
+    assert_eq!(full["complete"], true);
+    assert_eq!(full["selection_reason"], "fallback_full_workspace");
+    assert_eq!(full["fallback_reason"], "no safe subset");
+    let mut with_manifest = vec![PathBuf::from("Cargo.toml")];
+    with_manifest.extend(expected);
+    assert_eq!(
+        fixture.mock.selections.lock().unwrap()[1].paths,
+        with_manifest
+    );
+    let request = fixture.mock.tests.lock().unwrap()[1].clone();
+    assert!(request.spec.workspace);
+    assert!(request.spec.packages.is_empty());
+    assert_eq!(full["check_spec_id"], request.spec.id());
+    // Reading a file for navigation is not itself an edit.
+    c.call("context.outline", json!({"path":"src/lib.rs"}))
+        .await;
+    c.call("tests.run", json!({"mode":"affected"})).await;
+    assert!(fixture.mock.selections.lock().unwrap()[2].paths.is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn package_filtered_failed_and_incomplete_runs_do_not_retire_edits() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    let explicit = c
+        .call(
+            "tests.run",
+            json!({
+                "mode":"affected", "packages":["explicit"], "touched_paths":["src/lib.rs"]
+            }),
+        )
+        .await;
+    assert_eq!(explicit["complete"], false);
+    assert!(fixture.mock.selections.lock().unwrap().is_empty());
+    assert_eq!(
+        fixture.mock.tests.lock().unwrap()[0].spec.packages,
+        ["explicit"]
+    );
+    c.call("tests.run", json!({"filter":"smoke"})).await;
+    fixture.mock.test_summary.lock().unwrap().failed = 1;
+    c.call("tests.run", json!({"mode":"workspace"})).await;
+    fixture.mock.test_summary.lock().unwrap().failed = 0;
+    fixture.mock.test_summary.lock().unwrap().timed_out = 1;
+    c.call("tests.run", json!({})).await;
+    fixture.mock.test_summary.lock().unwrap().timed_out = 0;
+    fixture.mock.test_complete.store(false, SeqCst);
+    c.call("tests.run", json!({})).await;
+    fixture.mock.test_complete.store(true, SeqCst);
+    let fast = c.call("tests.run", json!({"mode":"affected"})).await;
+    assert_eq!(fast["complete"], false);
+    assert_eq!(
+        fixture.mock.selections.lock().unwrap()[0].paths,
+        [PathBuf::from("src/lib.rs")]
+    );
+    c.call("tests.run", json!({"mode":"workspace"})).await;
+    c.call("tests.run", json!({"mode":"affected"})).await;
+    assert!(fixture.mock.selections.lock().unwrap()[1].paths.is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn full_run_does_not_erase_newer_hints_at_the_same_revision() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    fixture.mock.hold.store(true, SeqCst);
+    let running = c.start(
+        "tests.run",
+        json!({"touched_paths":["before.rs", "again.rs"]}),
+    );
+    eventually(|| fixture.mock.active_jobs.load(SeqCst) > 0).await;
+    c.check(json!({"min_level":"L1", "touched_paths":["again.rs", "during.rs"]}))
+        .await;
+    fixture.mock.hold.store(false, SeqCst);
+    fixture.mock.permits.add_permits(1);
+    assert_eq!(running.await.unwrap().result.unwrap()["complete"], true);
+    c.call("tests.run", json!({"mode":"affected"})).await;
+    assert_eq!(
+        fixture.mock.selections.lock().unwrap()[0].paths,
+        ["again.rs", "during.rs"].map(PathBuf::from)
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn only_visible_l2_errors_are_enriched_by_an_already_ready_worker() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.edit("error:borrow");
+    c.trust().await;
+    for state in [
+        SemanticState::Stopped,
+        SemanticState::Loading,
+        SemanticState::Degraded,
+    ] {
+        *fixture.mock.lsp_state.lock().unwrap() = state;
+        let result = c.check(json!({})).await;
+        assert_eq!(result["status"], "failed");
+        assert!(result["diagnostics"][0]["semantic_context"].is_null());
+    }
+    *fixture.mock.lsp_state.lock().unwrap() = SemanticState::Ready;
+    c.check(json!({"limit":0})).await;
+    assert_eq!(fixture.mock.enrichments.load(SeqCst), 0);
+    let result = c.check(json!({})).await;
+    assert_eq!(result["from_cache"], true);
+    assert_eq!(result["authoritative"], true);
+    assert_eq!(
+        result["diagnostics"][0]["semantic_context"]["enclosing_symbol"],
+        "compute"
+    );
+    assert_eq!(fixture.mock.enrichments.load(SeqCst), 1);
+    // A later failure to enrich must still return the original cached error.
+    *fixture.mock.enrichment.lock().unwrap() = Enrichment::Error;
+    let plain = c.check(json!({})).await;
+    assert_eq!(plain["status"], "failed");
+    assert!(plain["diagnostics"][0]["semantic_context"].is_null());
+    assert_eq!(fixture.mock.enrichments.load(SeqCst), 2);
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn slow_enrichment_times_out_without_losing_the_authoritative_error() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.edit("error:borrow");
+    c.trust().await;
+    *fixture.mock.lsp_state.lock().unwrap() = SemanticState::Ready;
+    *fixture.mock.enrichment.lock().unwrap() = Enrichment::Slow;
+    let result = timeout(Duration::from_secs(1), c.check(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(fixture.mock.enrichments.load(SeqCst), 1);
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["authoritative"], true);
+    assert_eq!(result["diagnostics"][0]["message"], "borrow");
+    assert!(result["diagnostics"][0]["semantic_context"].is_null());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn effects_inspection_requires_trust_and_uses_the_synced_revision() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let params = json!({"file":"src/lib.rs", "line":3, "col":9, "symbol":"load"});
+    let blocked = c.rpc("effects.inspect", params.clone()).await;
+    assert_eq!(blocked.error.unwrap().code, -32002);
+    assert!(fixture.mock.scans.lock().unwrap().is_empty());
+    assert_eq!(fixture.mock.tools.load(SeqCst), 0);
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
+    c.trust().await;
+    assert_eq!(
+        c.call("workspace.status", json!({})).await["revision_id"],
+        1
+    );
+    c.edit("new body");
+    let result = c.call("effects.inspect", params).await;
+    assert_eq!(result["revision_id"], 2);
+    assert_eq!(result["target"], "load");
+    assert_eq!(result["effects"], json!(["fs"]));
+    assert_eq!(result["sources"][0]["location"], "src/lib.rs:3:9");
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 1);
+    assert!(
+        fixture
+            .mock
+            .scans
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains(&PathBuf::from("src/lib.rs"))
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn client_timeout_only_detaches_and_cancel_stops_the_shared_job() {
     let mut fixture = Fixture::launch(NO_SPECULATION).await;
     let c = &fixture.client;
@@ -831,6 +1176,7 @@ async fn explicit_pull_preempts_speculation_and_latest_pending_wins() {
 async fn semantic_calls_are_causal_provisional_and_never_block_cached_l2() {
     let mut fixture = Fixture::launch(NO_SPECULATION).await;
     let c = &fixture.client;
+    c.edit("error:borrow");
     c.trust().await;
     let check = c.check(json!({"touched_paths":["src/lib.rs"]})).await;
     assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
@@ -842,6 +1188,8 @@ async fn semantic_calls_are_causal_provisional_and_never_block_cached_l2() {
         .unwrap();
     assert_eq!(cached["job_id"], check["job_id"]);
     assert_eq!(cached["from_cache"], true);
+    assert_eq!(cached["status"], "failed");
+    assert_eq!(fixture.mock.enrichments.load(SeqCst), 0);
     fixture.mock.lsp_hold.send_replace(false);
     let provisional = l1.await.unwrap().result.unwrap();
     assert_eq!(provisional["source"], "L1");

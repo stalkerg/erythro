@@ -189,13 +189,27 @@ pub(crate) fn build_error(log: &BuildLogRecord, locked: bool) -> BuildErrorInfo 
         .lines()
         .find(|s| s.trim_start().starts_with("error"))
         .or_else(|| log.stderr_tail.lines().rfind(|s| !s.trim().is_empty()))
-        .unwrap_or("Cargo did not report a successful build");
+        .unwrap_or("Cargo did not report a successful build")
+        .trim();
+    // Keep the headline and the last cause (e.g. a build script's panic).
+    // The full bounded streams remain available separately via build.logs.
+    let mut lines: Vec<_> = log
+        .stderr_tail
+        .lines()
+        .rev()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .take(12)
+        .collect();
+    lines.reverse();
+    let mut tail = String::new();
+    append_tail(&mut tail, &lines.join("\n"), 600);
     BuildErrorInfo {
         kind: kind.into(),
-        message: message.trim().into(),
+        message: message[..message.floor_char_boundary(300)].into(),
         job_id: Some(log.job_id.clone()),
         exit_code: log.exit_code,
-        stderr_tail: Some(log.stderr_tail.clone()),
+        stderr_tail: (!tail.is_empty()).then_some(tail),
     }
 }
 

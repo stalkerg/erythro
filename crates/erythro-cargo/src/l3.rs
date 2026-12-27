@@ -113,8 +113,9 @@ async fn run_step(
         && !locked
         && log.exit_code != Some(0)
         && format_error;
+    let malformed = json.malformed;
     let mut tests = if stage == Stage::Nextest {
-        json.tests
+        json.finish()
     } else {
         plain.finish(&binaries, stage == Stage::Doctest)
     };
@@ -129,7 +130,7 @@ async fn run_step(
             *tail = tail.trim().to_owned();
         }
     }
-    let error = (json.malformed || locked || (log.exit_code != Some(0) && !test_failure))
+    let error = (malformed || locked || (log.exit_code != Some(0) && !test_failure))
         .then(|| build_error(&log, locked));
     Ok(Step {
         tests,
@@ -151,8 +152,22 @@ pub(crate) async fn run_l3(
             req.spec.scope_label()
         }
         TestRunMode::Crate => {
-            req.spec.workspace = false;
+            req.spec.workspace = req.spec.packages.is_empty();
             req.spec.scope_label()
+        }
+        TestRunMode::Affected if !req.spec.workspace && !req.spec.packages.is_empty() => {
+            format!("affected_crates:{}", req.spec.packages.join(","))
+        }
+        TestRunMode::Affected => {
+            // Empty selection is a conservative fallback, not Cargo's default
+            // members. An explicit all-members selection must use --workspace too.
+            req.spec.workspace = true;
+            if req.spec.packages.is_empty() {
+                "fallback_full_workspace".into()
+            } else {
+                req.spec.packages.clear();
+                "all_members_affected".into()
+            }
         }
         TestRunMode::Filter => {
             let filter = req.filter.as_ref().ok_or_else(|| {
@@ -202,7 +217,8 @@ pub(crate) async fn run_l3(
             "cargo-test"
         }
         .into(),
-        complete: step.error.is_none(),
+        complete: step.error.is_none()
+            && (req.mode != TestRunMode::Affected || (req.spec.workspace && req.filter.is_none())),
         selection_reason: Some(selection),
         fallback_reason,
         summary,
