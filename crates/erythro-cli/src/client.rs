@@ -9,10 +9,13 @@ use std::time::Duration;
 use erythro_protocol::{CAPTURED_ENV_KEYS, ClientContext, RpcError, RpcRequest, RpcResponse};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
+
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn capture_client_context(root: Option<PathBuf>) -> io::Result<ClientContext> {
     let cwd = env::current_dir()?;
@@ -46,15 +49,54 @@ fn rpc_failure(err: io::Error) -> RpcError {
     }
 }
 
+async fn connect(socket: &Path) -> io::Result<UnixStream> {
+    timeout(IO_TIMEOUT, UnixStream::connect(socket))
+        .await
+        .map_err(|_| io::Error::new(ErrorKind::TimedOut, "timed out connecting to daemon"))?
+}
+
+fn reply_timeout(req: &RpcRequest) -> Duration {
+    // Allow a cold build or analyzer startup, plus time for the daemon to
+    // return its own timeout verdict. Even an unbounded job has a socket cap.
+    let ms = req.params["wait_ms"]
+        .as_u64()
+        .max(req.params["timeout_ms"].as_u64())
+        .unwrap_or_default();
+    Duration::from_millis(ms.saturating_add(30_000).clamp(120_000, 900_000))
+}
+
+async fn read_reply(stream: UnixStream, budget: Duration) -> io::Result<RpcResponse> {
+    // Bound the whole frame (including the newline), not each individual read.
+    let mut reader = BufReader::new(stream.take(MAX_REPLY_BYTES as u64));
+    let mut line = Vec::new();
+    let n = timeout(budget, reader.read_until(b'\n', &mut line))
+        .await
+        .map_err(|_| io::Error::new(ErrorKind::TimedOut, "timed out waiting for daemon reply"))??;
+    if !line.ends_with(b"\n") {
+        if n == MAX_REPLY_BYTES {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("daemon reply exceeds the {MAX_REPLY_BYTES}-byte frame limit"),
+            ));
+        }
+        return Err(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "incomplete daemon reply",
+        ));
+    }
+    Ok(serde_json::from_slice(&line)?)
+}
+
 async fn exchange(mut stream: UnixStream, req: &RpcRequest) -> io::Result<RpcResponse> {
     let mut payload = serde_json::to_vec(req)?;
     payload.push(b'\n');
-    stream.write_all(&payload).await?;
-    let mut line = String::new();
-    if BufReader::new(stream).read_line(&mut line).await? == 0 {
-        return Err(io::Error::new(ErrorKind::UnexpectedEof, "no daemon reply"));
-    }
-    let reply: RpcResponse = serde_json::from_str(&line)?;
+    timeout(IO_TIMEOUT, async {
+        stream.write_all(&payload).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(ErrorKind::TimedOut, "timed out writing daemon request"))??;
+    let reply = read_reply(stream, reply_timeout(req)).await?;
     if reply.jsonrpc != "2.0"
         || reply.id != req.id
         || reply.result.is_some() == reply.error.is_some()
@@ -89,12 +131,16 @@ async fn start_daemon(socket: &Path) -> io::Result<UnixStream> {
     let ping = RpcRequest::new(0, "daemon.ping", json!({}));
     let mut delay = Duration::from_millis(10);
     loop {
-        match UnixStream::connect(socket).await {
+        match connect(socket).await {
             Ok(stream) => {
                 let response = exchange(stream, &ping).await?;
                 if response.result.as_ref().is_some_and(|r| r["ok"] == true) {
-                    return UnixStream::connect(socket).await;
+                    return connect(socket).await;
                 }
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "daemon did not acknowledge startup ping",
+                ));
             }
             Err(err) if not_running(&err) => {}
             Err(err) => return Err(err),
@@ -105,7 +151,7 @@ async fn start_daemon(socket: &Path) -> io::Result<UnixStream> {
 }
 
 pub async fn call(socket: &Path, req: &RpcRequest) -> Result<Value, RpcError> {
-    let stream = match UnixStream::connect(socket).await {
+    let stream = match connect(socket).await {
         Ok(stream) => stream,
         // Status and stop must not create the very daemon they are probing.
         Err(err) if not_running(&err) && !req.method.starts_with("daemon.") => {
@@ -122,6 +168,23 @@ pub async fn call(socket: &Path, req: &RpcRequest) -> Result<Value, RpcError> {
         return Err(error);
     }
     Ok(reply.result.expect("validated daemon reply"))
+}
+
+/// Probe an existing daemon without starting one. Older daemons report only a PID.
+pub async fn ping_info(socket: &Path) -> Option<(u64, Option<String>, Option<u64>)> {
+    let ping = RpcRequest::new(1, "daemon.ping", json!({}));
+    let reply = timeout(Duration::from_secs(1), call(socket, &ping))
+        .await
+        .ok()?
+        .ok()?;
+    if reply["ok"] != true {
+        return None;
+    }
+    Some((
+        reply["pid"].as_u64()?,
+        reply["version"].as_str().map(str::to_owned),
+        reply["protocol"].as_u64(),
+    ))
 }
 
 /// Share the verdict between the CLI exit code and MCP's isError. In
@@ -148,9 +211,11 @@ pub fn succeeded(req: &RpcRequest, result: &Value) -> bool {
     }
 }
 
-/// Also used for the compact `ok` flag. A partial run is never a verified pass.
+/// Also used for the compact `ok` flag. Neither partial runs nor unmatched
+/// filters count as a verified pass.
 pub fn tests_succeeded(result: &Value) -> bool {
     result["complete"] == true
+        && result["no_matches"] != true
         && result["build_error"].is_null()
         && result["summary"]["failed"] == 0
         && result["summary"]["timed_out"] == 0
@@ -162,8 +227,39 @@ pub fn tests_succeeded(result: &Value) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::UnixListener;
+
+    pub struct MockDaemon {
+        pub socket: PathBuf,
+        listener: UnixListener,
+    }
+
+    impl MockDaemon {
+        pub fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let socket = env::temp_dir().join(format!("ec-{}-{id}", std::process::id()));
+            let listener = UnixListener::bind(&socket).unwrap();
+            Self { socket, listener }
+        }
+
+        pub async fn accept_request(&self) -> (UnixStream, RpcRequest) {
+            let (stream, _) = self.listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            (reader.into_inner(), serde_json::from_str(&line).unwrap())
+        }
+    }
+
+    impl Drop for MockDaemon {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.socket).unwrap();
+        }
+    }
 
     #[test]
     fn captures_only_present_build_variables_and_resolves_root_in_client_cwd() {
@@ -201,6 +297,58 @@ mod tests {
             let (response, ()) = tokio::join!(exchange(a, &req), server);
             assert_eq!(response.is_ok(), id == 1);
         }
+    }
+
+    #[test]
+    fn reply_budget_adds_headroom_and_bounds_extreme_timeouts() {
+        for (params, expected_secs) in [
+            (json!({}), 120),
+            (json!({"wait_ms":10}), 120),
+            (json!({"wait_ms":150_000}), 180),
+            (json!({"timeout_ms":600_000}), 630),
+            (json!({"timeout_ms":u64::MAX}), 900),
+        ] {
+            let req = RpcRequest::new(1, "tests.run", params);
+            assert_eq!(reply_timeout(&req), Duration::from_secs(expected_secs));
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_partial_reply_times_out_without_waiting_for_eof() {
+        let daemon = MockDaemon::new();
+        let stream = connect(&daemon.socket).await.unwrap();
+        let (mut peer, _) = daemon.listener.accept().await.unwrap();
+        peer.write_all(b"{").await.unwrap();
+        let error = timeout(
+            Duration::from_secs(5),
+            read_reply(stream, Duration::from_millis(20)),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn oversized_reply_fails_without_a_newline_or_replaying_the_request() {
+        let daemon = MockDaemon::new();
+        let req = RpcRequest::new(1, "tests.run", json!({}));
+        let server = async {
+            let (mut stream, request) = daemon.accept_request().await;
+            assert_eq!(request.method, req.method);
+            let mut frame = tokio::io::repeat(b'x').take(MAX_REPLY_BYTES as u64);
+            tokio::io::copy(&mut frame, &mut stream).await.unwrap();
+            // Keep the connection open so a client waiting for EOF would hang.
+            stream
+        };
+        let (result, _peer) = timeout(Duration::from_secs(5), async {
+            tokio::join!(call(&daemon.socket, &req), server)
+        })
+        .await
+        .unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.code, -32001);
+        assert!(error.message.contains("frame limit"), "{}", error.message);
     }
 
     #[test]

@@ -129,26 +129,31 @@ impl CargoOutput {
     }
 
     fn result(self, log: BuildLogRecord, locked: bool, duration_ms: u64) -> L2ExecutionResult {
-        let status = if locked {
-            DiagnosticStatus::LockfileOutOfDate
-        } else if log.exit_code != Some(0) || self.finished == Some(false) || self.invalid_json {
-            if self
-                .diagnostics
-                .iter()
-                .any(|d| d.severity == DiagnosticSeverity::Error)
-            {
-                DiagnosticStatus::Failed
-            } else {
-                DiagnosticStatus::BuildError
-            }
+        let (status, error) = if locked {
+            (
+                DiagnosticStatus::LockfileOutOfDate,
+                Some(build_error(&log, true)),
+            )
+        } else if self
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error)
+        {
+            (DiagnosticStatus::Failed, None)
+        } else if log.exit_code == Some(0) && self.finished == Some(true) && !self.invalid_json {
+            (DiagnosticStatus::Ok, None)
         } else {
-            DiagnosticStatus::Ok
+            let mut info = build_error(&log, false);
+            if log.exit_code == Some(0) {
+                info.message = if self.finished != Some(true) {
+                    "Cargo exited with code 0 without confirming build-finished { success: true }"
+                } else {
+                    "Cargo exited with code 0 but emitted invalid JSON"
+                }
+                .into();
+            }
+            (DiagnosticStatus::BuildError, Some(info))
         };
-        let error = matches!(
-            status,
-            DiagnosticStatus::BuildError | DiagnosticStatus::LockfileOutOfDate
-        )
-        .then(|| build_error(&log, locked));
         L2ExecutionResult {
             job_id: log.job_id.clone(),
             status,
@@ -226,10 +231,33 @@ mod tests {
     }
 
     #[test]
+    fn successful_finish_does_not_override_compiler_or_stream_errors() {
+        let mut output = CargoOutput::default();
+        output.line(
+            r#"{"reason":"compiler-message","message":{"message":"bad type","level":"error"}}"#,
+        );
+        output.line(r#"{"reason":"build-finished","success":true}"#);
+        let result = output.result(log(0), false, 1);
+        assert_eq!(result.status, DiagnosticStatus::Failed);
+        assert!(result.build_error.is_none());
+        assert_eq!(result.diagnostics[0].message, "bad type");
+
+        let mut output = CargoOutput::default();
+        output.line(r#"{"reason":"compiler-message","m"#);
+        output.line(r#"{"reason":"build-finished","success":true}"#);
+        let result = output.result(log(0), false, 1);
+        assert_eq!(result.status, DiagnosticStatus::BuildError);
+        assert!(result.build_error.unwrap().message.contains("invalid JSON"));
+    }
+
+    #[test]
     fn failed_or_truncated_build_without_diagnostics_is_not_green() {
         for (line, code) in [
+            ("", 0),
+            (r#"{"reason":"compiler-artifact","target":{}}"#, 0),
             (r#"{"reason":"build-finished","success":false}"#, 0),
             (r#"{"reason":"build-finished","success":false}"#, 101),
+            (r#"{"reason":"build-finished","success":true}"#, 101),
             (r#"{"reason":"compiler-message","m"#, 0),
             ("", 101),
         ] {
@@ -250,10 +278,14 @@ mod tests {
             let info = result.build_error.unwrap();
             assert_eq!(info.exit_code, Some(code));
             assert_eq!(info.job_id, Some(result.job_id));
-            assert!(
-                info.message
-                    .starts_with("error: failed to run custom build")
-            );
+            if code == 0 {
+                assert!(info.message.contains("build-finished { success: true }"));
+            } else {
+                assert!(
+                    info.message
+                        .starts_with("error: failed to run custom build")
+                );
+            }
             let tail = info.stderr_tail.unwrap();
             assert!(tail.len() <= 600);
             assert!(!tail.contains("\n\n"));

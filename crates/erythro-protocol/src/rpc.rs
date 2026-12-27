@@ -133,6 +133,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceTrustResponse {
     pub worktree_id: WorktreeId,
@@ -299,6 +303,8 @@ pub struct TestsRunResponse {
     pub check_spec_id: CheckSpecId,
     pub backend: String,
     pub complete: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_matches: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -398,6 +404,8 @@ pub struct ContextLocationsResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved: Option<LocationItem>,
     pub locations: Vec<LocationItem>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

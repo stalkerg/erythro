@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use erythro_protocol::{
-    BackendError, CAPTURED_ENV_KEYS, Diagnostic, SemanticState, ToolchainIdentity,
+    BackendError, CAPTURED_ENV_KEYS, Diagnostic, SemanticState, ToolchainIdentity, canonical_hash,
 };
 use serde_json::{Value, json};
 use tokio::process::{Child, ChildStdin, Command};
@@ -404,43 +404,97 @@ impl LspWorker {
     }
 
     pub async fn sync_source(&self, file: &Path) -> Result<(String, Arc<str>), BackendError> {
+        let (uri, text) = self
+            .sync_if_present(file)
+            .await?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        Ok((uri, text.into()))
+    }
+
+    async fn sync_if_present(&self, file: &Path) -> Result<Option<(String, String)>, BackendError> {
         self.bounded(async {
             let _guard = self.sync_lock.lock().await;
             let path = self.root().join(file);
-            let text: Arc<str> = tokio::fs::read_to_string(&path).await?.into();
             let uri = file_uri(&path)?;
-            // Reserve the pair together: no cancellation point between updating
-            // the local version and queuing the document and its save.
-            let mut slots = self
-                .outgoing
-                .reserve_many(2)
-                .await
-                .map_err(|_| disconnected())?;
-            let Some(version) = self.session.update(&path, &text) else {
-                return Ok((uri, text));
-            };
-            let doc = json!({"uri":uri, "version":version});
-            let change = if version == 1 {
-                notification(
-                    "textDocument/didOpen",
-                    json!({"textDocument":{
-                        "uri":uri,"languageId":"rust","version":version,"text":&*text
-                    }}),
-                )
-            } else {
-                notification(
-                    "textDocument/didChange",
-                    json!({"textDocument":doc,"contentChanges":[{"text":&*text}]}),
-                )
-            };
-            let save = notification("textDocument/didSave", json!({"textDocument":{"uri":uri}}));
-            let (tx, rx) = oneshot::channel();
-            slots.next().unwrap().send((change, None));
-            slots.next().unwrap().send((save, Some(tx)));
-            rx.await.map_err(|_| disconnected())?;
-            Ok((uri, text))
+            let text = self.sync_document(&path, &uri, None).await?;
+            Ok(text.map(|text| (uri, text)))
         })
         .await
+    }
+
+    pub async fn refresh_open_documents(&self) -> Result<(), BackendError> {
+        self.bounded(async {
+            // Keep the snapshot current until its notifications have been queued.
+            let _guard = self.sync_lock.lock().await;
+            for (path, digest) in self.session.open_documents() {
+                self.sync_document(&path, &file_uri(&path)?, Some(&digest))
+                    .await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    // Called under sync_lock. A missing file closes its overlay instead of reopening it.
+    async fn sync_document(
+        &self,
+        path: &Path,
+        uri: &str,
+        synced_digest: Option<&str>,
+    ) -> Result<Option<String>, BackendError> {
+        let text = match tokio::fs::read_to_string(path).await {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.close_document(path, uri).await?;
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let digest = canonical_hash(&text);
+        if synced_digest == Some(&digest) {
+            return Ok(Some(text));
+        }
+        // Reserve the pair together: no cancellation point between updating
+        // the local version and queuing the document and its save.
+        let mut slots = self
+            .outgoing
+            .reserve_many(2)
+            .await
+            .map_err(|_| disconnected())?;
+        let Some(version) = self.session.update(path, digest) else {
+            return Ok(Some(text));
+        };
+        let change = if version == 1 {
+            notification(
+                "textDocument/didOpen",
+                json!({"textDocument":{
+                    "uri":uri,"languageId":"rust","version":version,"text":text
+                }}),
+            )
+        } else {
+            notification(
+                "textDocument/didChange",
+                json!({"textDocument":{"uri":uri, "version":version},"contentChanges":[{"text":text}]}),
+            )
+        };
+        let save = notification("textDocument/didSave", json!({"textDocument":{"uri":uri}}));
+        let (tx, rx) = oneshot::channel();
+        slots.next().unwrap().send((change, None));
+        slots.next().unwrap().send((save, Some(tx)));
+        rx.await.map_err(|_| disconnected())?;
+        Ok(Some(text))
+    }
+
+    async fn close_document(&self, path: &Path, uri: &str) -> Result<(), BackendError> {
+        // As with edits, reserve a slot before committing the change locally.
+        let slot = self.outgoing.reserve().await.map_err(|_| disconnected())?;
+        if self.session.close(path) {
+            let close = notification("textDocument/didClose", json!({"textDocument":{"uri":uri}}));
+            let (tx, rx) = oneshot::channel();
+            slot.send((close, Some(tx)));
+            rx.await.map_err(|_| disconnected())?;
+        }
+        Ok(())
     }
 
     pub async fn document_symbols(&self, uri: &str) -> Result<Value, BackendError> {
@@ -452,31 +506,34 @@ impl LspWorker {
     }
 
     pub async fn sync_changed(&self, file: &Path) -> Result<(), BackendError> {
-        if file.extension().is_some_and(|ext| ext == "rs") {
-            match self.sync_file(file).await {
-                Ok(_) => return Ok(()),
-                Err(BackendError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
-        }
-        let _guard = self.sync_lock.lock().await;
-        let path = self.root().join(file);
-        let uri = file_uri(&path)?;
-        let deleted = !tokio::fs::try_exists(&path).await?;
-        if deleted && self.session.close(&path) {
-            self.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}))
-                .await?;
-        }
-        let kind = if deleted { 3 } else { 2 };
-        self.notify(
-            "workspace/didChangeWatchedFiles",
-            json!({"changes":[{"uri":uri, "type":kind}]}),
-        )
+        self.bounded(async {
+            let _guard = self.sync_lock.lock().await;
+            let path = self.root().join(file);
+            let uri = file_uri(&path)?;
+            let kind = if file.extension().is_some_and(|ext| ext == "rs") {
+                if self.sync_document(&path, &uri, None).await?.is_some() {
+                    return Ok(());
+                }
+                3
+            } else if tokio::fs::try_exists(&path).await? {
+                2
+            } else {
+                self.close_document(&path, &uri).await?;
+                3
+            };
+            self.notify(
+                "workspace/didChangeWatchedFiles",
+                json!({"changes":[{"uri":uri, "type":kind}]}),
+            )
+            .await
+        })
         .await
     }
 
     pub async fn diagnostics(&self, file: &Path) -> Result<Vec<Diagnostic>, BackendError> {
-        let uri = self.sync_file(file).await?;
+        let Some((uri, _)) = self.sync_if_present(file).await? else {
+            return Ok(Vec::new());
+        };
         let path = self.root().join(file);
         let mut published = self.session.published(&path).ok_or_else(disconnected)?;
         if self.pull_diagnostics {

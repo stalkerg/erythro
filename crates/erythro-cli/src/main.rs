@@ -913,6 +913,7 @@ enum Daemon {
         jobs: Option<NonZeroUsize>,
     },
     /// Shut down the running daemon without starting a new one.
+    #[command(visible_alias = "shutdown")]
     Stop,
     /// Ping the running daemon without starting a new one.
     Status,
@@ -1094,6 +1095,7 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["erythro", "daemon", "start", "--jobs", "0"]).is_err());
         assert_eq!(rpc("daemon stop").method, "daemon.shutdown");
+        assert_eq!(rpc("daemon shutdown").method, "daemon.shutdown");
         assert_eq!(rpc("daemon status").method, "daemon.ping");
         assert_eq!(rpc("trust --untrust --json").params["trusted"], false);
         assert_eq!(rpc("logs --job-id 8 --tail 10").params["tail_lines"], 10);

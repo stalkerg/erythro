@@ -91,7 +91,11 @@ pub fn compact(method: &str, result: Value) -> Result<Value> {
                     at
                 })
                 .collect();
-            with_resolved(json!({"rev":r.revision_id, "locs":locs}), r.resolved)
+            let mut out = json!({"rev":r.revision_id, "locs":locs});
+            if r.truncated {
+                out["truncated"] = json!(true);
+            }
+            with_resolved(out, r.resolved)
         }
         "context.expand_macro" => {
             let r: ContextExpandMacroResponse = serde_json::from_value(result)?;
@@ -353,6 +357,9 @@ fn test_run(r: TestsRunResponse, ok: bool) -> Value {
         "passed":s.passed, "failed":s.failed, "ms":s.duration_ms,
         "sel":r.selection_reason.filter(|s| s != "workspace"), "fallback":fallback
     });
+    if r.no_matches {
+        out["no_matches"] = json!(true);
+    }
     if s.timed_out != 0 {
         out["timed_out"] = json!(s.timed_out);
     }
@@ -515,6 +522,9 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
                 r.summary.timed_out,
                 r.summary.skipped
             )?;
+            if r.no_matches {
+                writeln!(text, "No tests matched filter")?;
+            }
             if let Some(selection) = r.selection_reason {
                 writeln!(text, "Selection: {selection}")?;
             }
@@ -639,6 +649,9 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
                     loc.col,
                     loc.preview.unwrap_or_default()
                 )?;
+            }
+            if r.truncated {
+                writeln!(text, "(truncated; pass --limit N for more)")?;
             }
         }
         "context.expand_macro" => {

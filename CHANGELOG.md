@@ -2,6 +2,19 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.5.1] - 2026-12-28
+
+### Fixed
+
+- **Stale LSP overlays on cross-file rename (`erythro-lsp`, `erythro-daemon`)**: implemented `SemanticBackend::refresh_open_documents` using `canonical_hash` to re-sync modified open documents and close deleted ones on unattributed disk edits and unconditionally before `context.rename`, plus verify `old_name` matches the requested `--symbol` before applying.
+- **Ambiguous rename & silent truncation guards (`erythro-daemon`, `erythro-cli`)**: raised workspace symbol resolution search cap (256 / 64 container fallback) and refused `rename` when results are truncated; added explicit `truncated: true` to `context.references` and `context.implementations` responses when more locations exist than `limit`.
+- **No false green on empty `--filter` runs (`erythro-cargo`, `erythro-daemon`, `erythro-cli`)**: explicit filtered test runs that match zero tests now return `no_matches: true` and `complete: false` (nonzero CLI exit, MCP `isError: true`, never retiring dirty hints) on both `cargo-nextest` and `cargo test`.
+- **Strict L2 build confirmation (`erythro-cargo`)**: `DiagnosticStatus::Ok` now requires explicit `build-finished { success: true }` alongside exit 0 and zero compiler errors instead of treating empty or truncated JSON output as green.
+- **Deleted `.rs` files in L1 diagnostics (`erythro-lsp`)**: `file_diagnostics` now closes and skips deleted files cleanly instead of failing the whole batch with `NotFound`.
+- **Bounded client transport & daemon version checks (`erythro-cli`, `erythro-daemon`)**: added connect/write/read deadlines and a 16 MiB response frame limit in the CLI/MCP client, closed daemon connections cleanly on write timeouts, added `version`/`protocol` to `daemon.ping` with version-mismatch warnings in `erythro doctor`, and added `erythro daemon shutdown` alias.
+- **Semantic Codex TOML config merging (`erythro-cli`)**: replaced line-by-line scanning in `erythro setup` with `toml_edit` so multiline strings and dotted keys (`mcp_servers.erythro.*`) are handled safely and validated before writing.
+- **CI reliability & docs**: moved hosted `macos-latest` CI checks in `.github/workflows/ci.yml` to nightly/manual runs so `main` pushes are not blocked by GitHub hosted arm64 runner capacity outages, and added `rust-src` to `README.md` Quick Start.
+
 ## [0.5.0] - 2026-12-28
 
 ### Added

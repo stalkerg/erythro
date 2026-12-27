@@ -225,6 +225,7 @@ impl Ticket {
         if full_workspace
             && spec.extra_args.is_empty()
             && response.complete
+            && !response.no_matches
             && response.build_error.is_none()
             && response.summary.failed == 0
             && response.summary.timed_out == 0
@@ -531,6 +532,7 @@ impl Scheduler {
                     check_spec_id: job.key.check_spec_id.clone(),
                     backend: result.backend,
                     complete: result.complete,
+                    no_matches: result.no_matches,
                     selection_reason: result.selection_reason,
                     fallback_reason: result.fallback_reason,
                     summary: result.summary,

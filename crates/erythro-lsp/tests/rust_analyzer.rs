@@ -218,11 +218,23 @@ async fn real_rust_analyzer_navigation_diagnostics_and_stop() -> Result<()> {
     let absolute = root.join(leaf);
     let source = fs::read_to_string(&absolute)?;
     let broken = format!("{source}\npub fn bad() -> u32 {{ false }}\n");
+    // A deleted file at the front of the batch must not hide the next file's error.
+    let removed = PathBuf::from("crates/leaf-a/src/removed.rs");
+    fs::write(root.join(&removed), "fn removed() {}\n")?;
+    backend
+        .sync_files(id, root, std::slice::from_ref(&removed))
+        .await?;
+    fs::remove_file(root.join(&removed))?;
     fs::write(&absolute, broken)?;
-    let paths = [absolute.clone()];
+    let paths = [removed, absolute.clone()];
     backend.sync_files(id, root, &paths).await?;
     let diagnostics = backend.file_diagnostics(id, root, &paths).await?;
     assert!(diagnostics.iter().all(|d| d.provisional));
+    assert!(
+        diagnostics
+            .iter()
+            .all(|d| d.file.as_deref() == leaf.to_str())
+    );
     assert!(
         diagnostics
             .iter()
@@ -330,6 +342,24 @@ async fn real_rust_analyzer_rename_previews_exact_cross_crate_edits() -> Result<
         let occurrence: String = chars[range].iter().collect();
         assert_eq!(occurrence, "scaled", "{edit:?}");
     }
+
+    backend.outline(id, root, leaf_a).await?;
+    // Miss the caller's watcher event entirely: only the refresh can move
+    // its open overlay before the next rename at the definition.
+    fs::write(root.join(leaf_a), format!("\n\n{}", originals[leaf_a]))?;
+    backend.refresh_open_documents(id, root).await?;
+    let refreshed = backend
+        .rename(id, root, core, line, col, "scale_units")
+        .await?;
+    let mut expected = preview.edits;
+    for edit in &mut expected {
+        if Path::new(&edit.file) == leaf_a {
+            edit.line_start += 2;
+            edit.line_end += 2;
+        }
+    }
+    assert_eq!(refreshed.edits, expected);
+
     let error = backend
         .rename(id, root, core, 1, 9, "nothing")
         .await

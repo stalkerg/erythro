@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * *"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -13,18 +16,43 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: Format, Clippy & Tests (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux
-            os: ubuntu-latest
-          - name: macOS
-            os: macos-latest
-    runs-on: ${{ matrix.os }}
+  check-linux:
+    name: Format, Clippy & Tests (Linux)
+    runs-on: ubuntu-latest
     timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, rust-analyzer, rust-src
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@cargo-nextest
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace --all-targets --locked
+
+      - name: Verify benchmark fixtures
+        run: |
+          cargo test --manifest-path benchmarks/fixtures/small-crate/Cargo.toml --locked
+          cargo test --manifest-path benchmarks/fixtures/erythro-bench-ws/Cargo.toml --workspace --locked
+          cargo check --manifest-path benchmarks/fixtures/erythro-bench-ws/Cargo.toml --workspace --locked --features extra
+
+  # Hosted macOS arm64 runners frequently time out waiting for capacity on every
+  # push; keep macOS verification active on nightly schedules and manual runs.
+  check-macos:
+    name: Format, Clippy & Tests (macOS)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
 

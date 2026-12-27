@@ -68,7 +68,7 @@ Linux (`x86_64`, `aarch64`) or macOS (Apple Silicon), Rust 1.95+:
 
 ```sh
 cargo install --git https://github.com/stalkerg/erythro erythro-cli --locked
-rustup component add rust-analyzer clippy
+rustup component add rust-analyzer clippy rust-src
 erythro doctor --pretty
 ```
 

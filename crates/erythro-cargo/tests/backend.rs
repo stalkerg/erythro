@@ -518,6 +518,28 @@ async fn exact_l2_flags_override_client_paths_and_keep_bounded_tails() -> Result
 }
 
 #[tokio::test]
+async fn l2_rejects_exit_zero_without_a_successful_finish() -> Result<()> {
+    let mut s = Sandbox::new()?;
+    s.script("cargo", r#"printf '%s' "$STREAM""#)?;
+    for stream in [
+        "",
+        r#"{"reason":"compiler-artifact"}"#,
+        r#"{"reason":"build-finished","success":"#,
+        r#"{"reason":"build-finished","success":false}"#,
+    ] {
+        let mut req = s.check();
+        req.env.insert("STREAM".into(), stream.into());
+        let result = s.cargo.run_l2(req, no_cancel()).await?;
+        assert_eq!(result.status, DiagnosticStatus::BuildError, "{stream:?}");
+        assert_eq!(result.log.stdout_tail, stream);
+        let error = result.build_error.unwrap();
+        assert_eq!(error.exit_code, Some(0));
+        assert!(error.message.contains("build-finished { success: true }"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn build_script_and_stale_lock_are_not_green() -> Result<()> {
     let mut s = Sandbox::new()?;
     s.env.insert("ERYTHRO_BUILD_MODE".into(), "fail".into());
@@ -531,8 +553,12 @@ async fn build_script_and_stale_lock_are_not_green() -> Result<()> {
             .unwrap()
             .contains("ERYTHRO_BUILD_MODE=fail")
     );
-    let test = s.cargo.run_l3(s.tests(), no_cancel()).await?;
-    assert!(!test.complete && test.build_error.is_some() && test.tests.is_empty());
+    let mut req = s.tests();
+    req.mode = TestRunMode::Filter;
+    req.filter = Some("quotes_trimmed".into());
+    let test = s.cargo.run_l3(req, no_cancel()).await?;
+    assert!(!test.complete && !test.no_matches);
+    assert!(test.build_error.is_some() && test.tests.is_empty());
     if std::env::split_paths(&s.env["PATH"]).any(|dir| dir.join("cargo-nextest").is_file()) {
         assert_eq!(
             test.backend, "cargo-nextest",
@@ -560,28 +586,64 @@ async fn build_script_and_stale_lock_are_not_green() -> Result<()> {
     Ok(())
 }
 
+async fn check_filters(s: &Sandbox, runner: &str) -> Result<()> {
+    let mut req = s.tests();
+    req.mode = TestRunMode::Filter;
+    req.filter = Some("quotes_trimemd".into());
+    let missing = s.cargo.run_l3(req.clone(), no_cancel()).await?;
+    assert_eq!(missing.backend, runner, "{:?}", missing.log);
+    assert!(missing.build_error.is_none(), "{:?}", missing.log);
+    assert!(missing.no_matches && !missing.complete, "{:?}", missing.log);
+    assert_eq!(missing.summary.passed, 0);
+    assert!(missing.tests.is_empty());
+
+    req.filter = Some("quotes_trimmed".into());
+    let filtered = s.cargo.run_l3(req, no_cancel()).await?;
+    assert_eq!(filtered.backend, runner, "{:?}", filtered.log);
+    assert!(
+        filtered.complete && !filtered.no_matches,
+        "{:?}",
+        filtered.log
+    );
+    assert_eq!(filtered.summary.passed, 1, "{:?}", filtered.log);
+    assert_eq!(filtered.tests[0].name, "quotes_trimmed_reading");
+    assert!(!filtered.tests[0].binary_id.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_l3_filters_with_nextest_and_cargo_test() -> Result<()> {
+    let mut s = Sandbox::new()?;
+    if std::env::split_paths(&s.env["PATH"]).any(|dir| dir.join("cargo-nextest").is_file()) {
+        check_filters(&s, "cargo-nextest").await?;
+    }
+    s.script(
+        "cargo-nextest",
+        "echo 'error: unsupported libtest-json' >&2; exit 2",
+    )?;
+    check_filters(&s, "cargo-test").await
+}
+
 #[tokio::test]
 async fn filter_then_workspace_with_doctests() -> Result<()> {
     let s = Sandbox::new()?;
     let mut req = s.tests();
-    req.mode = TestRunMode::Filter;
-    req.filter = Some("quotes_trimmed".into());
-    let filtered = s.cargo.run_l3(req, no_cancel()).await?;
-    assert_eq!(filtered.summary.passed, 1, "{:?}", filtered.log);
-    assert_eq!(filtered.tests[0].name, "quotes_trimmed_reading");
-    assert!(!filtered.tests[0].binary_id.is_empty());
-    if std::env::split_paths(&s.env["PATH"]).any(|dir| dir.join("cargo-nextest").is_file()) {
-        assert_eq!(
-            filtered.backend, "cargo-nextest",
-            "{:?}",
-            filtered.fallback_reason
-        );
-    }
-
-    let mut req = s.tests();
     req.include_doctests = true;
+    // Workspace mode accepts an explicit filter too.
+    req.filter = Some("MissingInvoice".into());
+    let missing = s.cargo.run_l3(req.clone(), no_cancel()).await?;
+    assert!(missing.no_matches && !missing.complete, "{:?}", missing.log);
+
+    // Only a doctest matches this filter.
+    req.filter = Some("Invoice".into());
+    let docs = s.cargo.run_l3(req.clone(), no_cancel()).await?;
+    assert!(docs.complete && !docs.no_matches, "{:?}", docs.log);
+    assert_eq!(docs.summary.passed, 1, "{:?}", docs.log);
+    assert!(docs.tests[0].binary_id.starts_with("doctest:"));
+
+    req.filter = None;
     let result = s.cargo.run_l3(req, no_cancel()).await?;
-    assert!(result.complete, "{:?}", result.log);
+    assert!(result.complete && !result.no_matches, "{:?}", result.log);
     assert_eq!(result.summary.passed, 16, "{:?}", result.log);
     assert_eq!(
         result
@@ -593,6 +655,18 @@ async fn filter_then_workspace_with_doctests() -> Result<()> {
     );
     assert_eq!(result.log.command.matches("--doc").count(), 1);
     assert!(result.log.stdout_tail.len() <= 16384 && result.log.stderr_tail.len() <= 16384);
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_unfiltered_suite_is_complete() -> Result<()> {
+    let s = Sandbox::new()?;
+    let mut req = s.tests();
+    req.mode = TestRunMode::Crate;
+    req.spec.packages = vec!["macros".into()];
+    let result = s.cargo.run_l3(req, no_cancel()).await?;
+    assert!(result.tests.is_empty());
+    assert!(result.complete && !result.no_matches, "{:?}", result.log);
     Ok(())
 }
 
@@ -627,7 +701,7 @@ async fn real_test_failure_is_not_a_build_error_or_a_reason_to_retry() -> Result
     let mut req = s.tests();
     req.mode = TestRunMode::Crate;
     req.spec.packages = vec!["leaf-a".into()];
-    let result = s.cargo.run_l3(req, no_cancel()).await?;
+    let result = s.cargo.run_l3(req.clone(), no_cancel()).await?;
     assert_eq!(result.summary.failed, 1, "{:?}", result.log);
     assert_eq!(result.summary.skipped, 1);
     assert!(result.build_error.is_none());
@@ -639,6 +713,12 @@ async fn real_test_failure_is_not_a_build_error_or_a_reason_to_retry() -> Result
         .unwrap();
     assert_eq!(case.name, "quotes_trimmed_reading");
     assert!(case.failure_tail.as_ref().unwrap().contains("Some(21)"));
+
+    req.filter = Some("skipped".into());
+    let ignored = s.cargo.run_l3(req, no_cancel()).await?;
+    assert_eq!(ignored.summary.skipped, 1, "{:?}", ignored.log);
+    assert_eq!(ignored.summary.passed, 0);
+    assert!(ignored.complete && !ignored.no_matches);
     Ok(())
 }
 

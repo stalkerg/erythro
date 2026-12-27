@@ -56,24 +56,34 @@ impl RustAnalyzerBackend {
         }
     }
 
-    async fn worker(&self, id: &str, root: &Path) -> Result<Arc<LspWorker>, BackendError> {
+    async fn running_worker(
+        &self,
+        id: &str,
+        root: &Path,
+    ) -> Result<Option<Arc<LspWorker>>, BackendError> {
         let worker = self
             .workers
             .read()
             .await
             .get(id)
             .cloned()
-            .filter(|worker| worker.state() != SemanticState::Stopped)
-            .ok_or_else(|| {
-                BackendError::SemanticUnavailable(format!("no running worker for {id}"))
-            })?;
+            .filter(|worker| worker.state() != SemanticState::Stopped);
+        let Some(worker) = worker else {
+            return Ok(None);
+        };
         if worker.root() != root && tokio::fs::canonicalize(root).await? != worker.root() {
             return Err(BackendError::SemanticUnavailable(format!(
                 "worktree root mismatch for {id}"
             )));
         }
         worker.touch();
-        Ok(worker)
+        Ok(Some(worker))
+    }
+
+    async fn worker(&self, id: &str, root: &Path) -> Result<Arc<LspWorker>, BackendError> {
+        self.running_worker(id, root)
+            .await?
+            .ok_or_else(|| BackendError::SemanticUnavailable(format!("no running worker for {id}")))
     }
 
     async fn ready(&self, id: &str, root: &Path) -> Result<Arc<LspWorker>, BackendError> {
@@ -207,6 +217,17 @@ impl SemanticBackend for RustAnalyzerBackend {
         let worker = self.worker(worktree_id, root).await?;
         for path in paths {
             worker.sync_changed(path).await?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_open_documents(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+    ) -> Result<(), BackendError> {
+        if let Some(worker) = self.running_worker(worktree_id, root).await? {
+            worker.refresh_open_documents().await?;
         }
         Ok(())
     }
@@ -447,5 +468,20 @@ impl SemanticBackend for RustAnalyzerBackend {
             }
         }
         count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn refresh_without_a_worker_does_not_require_a_workspace() {
+        let backend = RustAnalyzerBackend::new(LspBackendConfig::default());
+        backend
+            .refresh_open_documents("absent", Path::new("missing-root"))
+            .await
+            .unwrap();
+        assert!(backend.workers.read().await.is_empty());
     }
 }

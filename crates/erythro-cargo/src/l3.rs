@@ -368,6 +368,10 @@ pub(crate) async fn run_l3(
             TestOutcome::Skipped => summary.skipped += 1,
         }
     }
+    // Both runners include ignored tests as skipped cases and doctests are already merged.
+    let no_matches = (req.mode == TestRunMode::Filter || req.filter.is_some())
+        && step.error.is_none()
+        && step.tests.is_empty();
     Ok(L3ExecutionResult {
         job_id: req.job_id,
         backend: if stage == Stage::Nextest {
@@ -377,8 +381,10 @@ pub(crate) async fn run_l3(
         }
         .into(),
         complete: step.error.is_none()
+            && !no_matches
             && req.spec.target_args.is_empty()
             && (req.mode != TestRunMode::Affected || (req.spec.workspace && req.filter.is_none())),
+        no_matches,
         selection_reason: Some(selection),
         fallback_reason,
         summary,

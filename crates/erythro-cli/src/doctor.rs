@@ -7,9 +7,7 @@ use std::process::{ExitCode, Stdio};
 use std::time::Duration;
 
 use anyhow::Result;
-use erythro_protocol::RpcRequest;
 use serde::Serialize;
-use serde_json::json;
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -212,12 +210,37 @@ async fn tools() -> Vec<Tool> {
     ]
 }
 
-async fn reachable(socket: &Path) -> bool {
-    let ping = RpcRequest::new(1, "daemon.ping", json!({}));
-    matches!(
-        timeout(Duration::from_secs(1), client::call(socket, &ping)).await,
-        Ok(Ok(reply)) if reply["ok"] == true
-    )
+#[derive(Serialize)]
+struct DaemonReport {
+    daemon_pid: u64,
+    daemon_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    daemon_protocol: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    daemon_warning: Option<String>,
+}
+
+impl DaemonReport {
+    async fn probe(socket: &Path) -> Option<Self> {
+        let (daemon_pid, daemon_version, daemon_protocol) = client::ping_info(socket).await?;
+        let cli_version = env!("CARGO_PKG_VERSION");
+        let daemon_warning = (daemon_version.as_deref() != Some(cli_version)).then(|| {
+            let reason = match &daemon_version {
+                Some(version) => format!("Daemon {version} does not match CLI {cli_version}."),
+                None => format!("Daemon did not report its version (CLI {cli_version})."),
+            };
+            format!(
+                "{reason} Run `erythro daemon shutdown`; the next workspace command will \
+                 auto-start the updated daemon."
+            )
+        });
+        Some(Self {
+            daemon_pid,
+            daemon_version,
+            daemon_protocol,
+            daemon_warning,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -226,17 +249,20 @@ struct Report<'a> {
     tools: Vec<Tool>,
     socket: &'a Path,
     reachable: bool,
+    #[serde(flatten)]
+    daemon: Option<DaemonReport>,
 }
 
 impl<'a> Report<'a> {
     async fn collect(socket: &'a Path) -> Self {
-        let (tools, reachable) = tokio::join!(tools(), reachable(socket));
+        let (tools, daemon) = tokio::join!(tools(), DaemonReport::probe(socket));
         let ok = tools.iter().all(|t| t.level != "required" || t.available);
         Self {
             ok,
             tools,
             socket,
-            reachable,
+            reachable: daemon.is_some(),
+            daemon,
         }
     }
 
@@ -250,12 +276,16 @@ impl<'a> Report<'a> {
             }
             text.push('\n');
         }
-        let status = if self.reachable {
-            "reachable"
+        write!(text, "Daemon: {} ", self.socket.display())?;
+        if let Some(daemon) = &self.daemon {
+            let version = daemon.daemon_version.as_deref().unwrap_or("unknown");
+            write!(text, "(reachable, version {version})")?;
+            if let Some(warning) = &daemon.daemon_warning {
+                write!(text, "\nWarning: {warning}")?;
+            }
         } else {
-            "not reachable; auto-starts on demand"
-        };
-        write!(text, "Daemon: {} ({status})", self.socket.display())?;
+            text.push_str("(not reachable; auto-starts on demand)");
+        }
         Ok(text)
     }
 }
@@ -277,6 +307,54 @@ pub async fn run(socket: &Path, pretty: bool) -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::tests::MockDaemon;
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn only_stale_or_legacy_daemons_need_a_restart() {
+        let daemon = MockDaemon::new();
+        for (version, warn) in [
+            (Some(env!("CARGO_PKG_VERSION")), false),
+            (Some("0.0.1"), true),
+            (None, true),
+        ] {
+            let server = async {
+                let (mut stream, request) = daemon.accept_request().await;
+                assert_eq!(request.method, "daemon.ping");
+                let mut result = json!({"ok":true,"pid":42});
+                if let Some(version) = version {
+                    result["version"] = json!(version);
+                    result["protocol"] = json!(1);
+                }
+                let reply = json!({"jsonrpc":"2.0","id":request.id,"result":result});
+                stream
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            };
+            let (report, served) = tokio::join!(
+                Report::collect(&daemon.socket),
+                timeout(Duration::from_secs(5), server),
+            );
+            served.unwrap();
+            let data = json!(report);
+            assert_eq!(data["reachable"], true);
+            assert_eq!(data["daemon_pid"], 42);
+            assert_eq!(data.get("daemon_version"), Some(&json!(version)));
+            assert_eq!(data["daemon_protocol"], json!(version.map(|_| 1)));
+            let pretty = report.pretty().unwrap();
+            assert!(pretty.contains(version.unwrap_or("unknown")));
+            assert_eq!(pretty.contains("erythro daemon shutdown"), warn);
+            assert_eq!(data.get("daemon_warning").is_some(), warn);
+            if warn {
+                let warning = data["daemon_warning"].as_str().unwrap();
+                assert!(
+                    warning.contains("erythro daemon shutdown") && warning.contains("auto-start")
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn json_has_local_tools_and_install_hints_without_a_running_daemon() {
@@ -285,6 +363,8 @@ mod tests {
         let data = json!(report);
         assert_eq!(data["socket"], json!(socket));
         assert_eq!(data["reachable"], false);
+        assert!(data.get("daemon_version").is_none());
+        assert!(data.get("daemon_warning").is_none());
         assert!(!socket.exists());
         let checks = data["tools"].as_array().unwrap();
         assert_eq!(

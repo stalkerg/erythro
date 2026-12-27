@@ -726,7 +726,15 @@ impl Coordinator {
         let id = &tree.id;
         let root = &tree.root;
         let position = |line, col| {
-            resolve::position(lsp.as_ref(), &tree, paths.first(), line, col, name.as_ref())
+            resolve::resolve_target(
+                lsp.as_ref(),
+                &tree,
+                paths.first(),
+                line,
+                col,
+                name.as_ref(),
+                matches!(query, Query::Rename(_)),
+            )
         };
         Ok(match &query {
             Query::Outline(p) => to_value(ContextOutlineResponse {
@@ -749,17 +757,21 @@ impl Coordinator {
             Query::References(p) | Query::Implementations(p) => {
                 let (at, resolved) = position(p.line, p.col).await?;
                 let limit = p.limit.unwrap_or(50);
-                let locations = if matches!(query, Query::References(_)) {
-                    lsp.references(id, root, &at.file, at.line, at.col, limit)
+                let fetch = limit.saturating_add(1);
+                let mut locations = if matches!(query, Query::References(_)) {
+                    lsp.references(id, root, &at.file, at.line, at.col, fetch)
                         .await?
                 } else {
-                    lsp.implementations(id, root, &at.file, at.line, at.col, limit)
+                    lsp.implementations(id, root, &at.file, at.line, at.col, fetch)
                         .await?
                 };
+                let truncated = locations.len() > limit;
+                locations.truncate(limit);
                 to_value(ContextLocationsResponse {
                     revision_id,
                     resolved,
                     locations,
+                    truncated,
                 })?
             }
             Query::Expand(p) => {
@@ -774,9 +786,18 @@ impl Coordinator {
             Query::Rename(p) => {
                 ensure!(!p.new_name.trim().is_empty(), "new_name must not be empty");
                 let (at, resolved) = position(p.line, p.col).await?;
+                // Edits can span open files whose watcher events have not arrived yet.
+                lsp.refresh_open_documents(id, root).await?;
                 let mut result = lsp
                     .rename(id, root, &at.file, at.line, at.col, &p.new_name)
                     .await?;
+                if let (Some(name), Some(actual)) = (&name, &result.old_name) {
+                    ensure!(
+                        name.matches_leaf(actual),
+                        "rename target mismatch: requested '{}', but rust-analyzer resolved '{actual}'",
+                        name.leaf
+                    );
+                }
                 result.revision_id = revision_id;
                 result.resolved = resolved;
                 result.applied = false;
@@ -790,7 +811,7 @@ impl Coordinator {
                     lsp.inspect_effects(id, root, file, p.line, p.col, p.symbol.as_deref())
                         .await?
                 } else if let Some(name) = name {
-                    let at = resolve::workspace_position(lsp.as_ref(), &tree, &name).await?;
+                    let at = resolve::workspace_position(lsp.as_ref(), &tree, &name, false).await?;
                     lsp.inspect_effects(
                         id,
                         root,
@@ -839,7 +860,10 @@ impl Coordinator {
     async fn route(self: &Arc<Self>, method: &str, params: Value) -> Result<Value> {
         let params = if params.is_null() { json!({}) } else { params };
         Ok(match method {
-            "daemon.ping" => json!({"ok": true, "pid": std::process::id()}),
+            "daemon.ping" => json!({
+                "ok": true, "pid": std::process::id(),
+                "version": env!("CARGO_PKG_VERSION"), "protocol": 1
+            }),
             "daemon.shutdown" => json!({"ok": true}),
             "workspace.trust" => to_value(self.trust(from_value(params)?).await?)?,
             "workspace.overview" => to_value(self.overview(from_value(params)?).await?)?,

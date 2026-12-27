@@ -19,6 +19,7 @@ struct Files {
     observed: BTreeSet<PathBuf>,
     // L2 must never wait for the LSP, nor discard edits needed by a later L1 pull.
     semantic_dirty: BTreeSet<PathBuf>,
+    semantic_needs_refresh: bool,
     // Only a successful full L3 run retires these hints. Keep the last edit
     // number per path so an older run cannot erase a concurrent edit.
     test_dirty: BTreeMap<PathBuf, u64>,
@@ -120,6 +121,7 @@ impl Workspace {
         } else if observed_edit && watcher_dirty.is_empty() && touched.is_empty() {
             // A pull may beat the watcher, or events may have been lost. An
             // empty path list requests revalidation of the workspace index.
+            files.semantic_needs_refresh = true;
             self.docs.invalidate_paths(&self.root, &[]).await;
         }
         let mut test_changes = BTreeSet::new();
@@ -173,7 +175,20 @@ impl Workspace {
     ) -> Result<Vec<PathBuf>> {
         lsp.ensure_started(&self.id, &self.root, toolchain, &ctx.env)
             .await?;
-        let dirty = std::mem::take(&mut self.files.lock().await.semantic_dirty);
+        let dirty = {
+            let mut files = self.files.lock().await;
+            if files.semantic_needs_refresh {
+                // Don't block scans on the LSP or clear a newer scan's refresh request.
+                let revision = self.revision();
+                drop(files);
+                lsp.refresh_open_documents(&self.id, &self.root).await?;
+                files = self.files.lock().await;
+                if self.revision() == revision {
+                    files.semantic_needs_refresh = false;
+                }
+            }
+            std::mem::take(&mut files.semantic_dirty)
+        };
         let paths: Vec<_> = dirty.into_iter().collect();
         if let Err(err) = lsp.sync_files(&self.id, &self.root, &paths).await {
             self.files.lock().await.semantic_dirty.extend(paths);

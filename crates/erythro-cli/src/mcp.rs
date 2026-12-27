@@ -995,18 +995,21 @@ mod tests {
             "complete":false, "tests":[],
             "summary":{"passed":1,"failed":0,"timed_out":0,"skipped":0,"duration_ms":25}
         });
-        for complete in [false, true] {
+        for (complete, no_matches) in [(false, false), (true, false), (true, true)] {
             value["complete"] = json!(complete);
+            value["no_matches"] = json!(no_matches);
+            value["summary"]["passed"] = json!(u32::from(!no_matches));
+            let ok = complete && !no_matches;
             for full in [false, true] {
                 let result = tool_result(&req, value.clone(), full);
-                assert_eq!(result["isError"], !complete);
+                assert_eq!(result["isError"], !ok);
                 let body: Value =
                     serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
                 if full {
                     assert_eq!(body, value);
                 } else {
                     assert_eq!(body["rev"], 5);
-                    assert_eq!(body["ok"], complete);
+                    assert_eq!(body["ok"], ok);
                     assert!(body.get("summary").is_none());
                 }
             }

@@ -45,6 +45,7 @@ pub struct L3ExecutionResult {
     pub job_id: JobId,
     pub backend: String,
     pub complete: bool,
+    pub no_matches: bool,
     pub selection_reason: Option<String>,
     pub fallback_reason: Option<String>,
     pub summary: TestSummary,
@@ -239,6 +240,16 @@ pub trait SemanticBackend: Send + Sync {
         root: &Path,
         paths: &[PathBuf],
     ) -> Result<(), BackendError>;
+
+    /// Re-verify every currently open document against disk (`didChange` or `didClose`),
+    /// preventing stale LSP overlays when filesystem watcher events are delayed or missed.
+    async fn refresh_open_documents(
+        &self,
+        _worktree_id: &str,
+        _root: &Path,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
 
     /// Provisional per-file L1 diagnostics (never authoritative).
     async fn file_diagnostics(

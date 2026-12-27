@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use erythro_protocol::{LocationItem, PositionTarget, SemanticBackend, SymbolItem};
 
 use crate::workspace::Workspace;
@@ -61,8 +61,12 @@ impl<'a> Name<'a> {
         Ok(Self { full, prefix, leaf })
     }
 
+    pub fn matches_leaf(&self, actual: &str) -> bool {
+        ident(actual) == self.leaf
+    }
+
     fn in_outline(&self, item: &SymbolItem) -> bool {
-        ident(&item.name) == self.leaf
+        self.matches_leaf(&item.name)
             && self
                 .prefix
                 .last()
@@ -217,18 +221,31 @@ pub(super) async fn workspace_position(
     lsp: &dyn SemanticBackend,
     tree: &Workspace,
     name: &Name<'_>,
+    strict_for_rename: bool,
 ) -> Result<PositionTarget> {
     let id = &tree.id;
     let root = &tree.root;
+    let truncated_error = || {
+        anyhow!(
+            "workspace symbol list was truncated while resolving '{}'; narrow the search with file or use file:line:col",
+            name.full
+        )
+    };
+    let search = async |query: &str, limit: usize| -> Result<_> {
+        // Check the raw list before discarding fuzzy hits or duplicate locations.
+        let mut raw = lsp.search_api(id, root, query, false, limit + 1).await?;
+        let truncated = raw.len() > limit;
+        if truncated && strict_for_rename {
+            return Err(truncated_error());
+        }
+        raw.truncate(limit);
+        Ok((raw.into_iter().filter(workspace_item), truncated))
+    };
     let mut matches = Vec::new();
     let mut suggestions = Vec::new();
-    for item in lsp
-        .search_api(id, root, name.leaf, false, 64)
-        .await?
-        .into_iter()
-        .filter(workspace_item)
-    {
-        if ident(&item.name) == name.leaf && matches_prefix(&item, &name.prefix) {
+    let (items, mut truncated) = search(name.leaf, 256).await?;
+    for item in items {
+        if name.matches_leaf(&item.name) && matches_prefix(&item, &name.prefix) {
             matches.push(item);
         } else if suggestions.len() < 5 {
             suggestions.push(item);
@@ -238,15 +255,13 @@ pub(super) async fn workspace_position(
     // workspace/symbol may omit fields and inherent methods. Restrict the
     // fallback to files declaring the requested parent; never walk the tree.
     if matches.is_empty()
+        && !truncated
         && let Some((container, prefix)) = name.prefix.split_last()
     {
         let mut files = HashSet::new();
-        for parent in lsp
-            .search_api(id, root, container, false, 32)
-            .await?
-            .into_iter()
-            .filter(workspace_item)
-        {
+        let (parents, parents_truncated) = search(container, 64).await?;
+        truncated = parents_truncated;
+        for parent in parents {
             if ident(&parent.name) != *container || !matches_prefix(&parent, prefix) {
                 continue;
             }
@@ -258,6 +273,8 @@ pub(super) async fn workspace_position(
                 // A single hit from a truncated search is not a unique target.
                 if !matches.is_empty() {
                     unique(name.full, matches, &[])?;
+                } else if truncated {
+                    return Err(truncated_error());
                 }
                 bail!(
                     "too many files declare '{container}'; pass file or a more specific symbol path"
@@ -270,6 +287,9 @@ pub(super) async fn workspace_position(
                     .filter(|item| name.in_outline(item) && workspace_item(item)),
             );
         }
+    }
+    if truncated && matches.is_empty() {
+        return Err(truncated_error());
     }
     let item = unique(name.full, matches, &suggestions)?;
     let file = workspace_file(root, Path::new(&item.file)).await?;
@@ -285,13 +305,14 @@ pub(super) async fn workspace_position(
 }
 
 /// Exact coordinates intentionally omit the optional resolution metadata.
-pub(super) async fn position(
+pub(super) async fn resolve_target(
     lsp: &dyn SemanticBackend,
     tree: &Workspace,
     file: Option<&PathBuf>,
     line: Option<u32>,
     col: Option<u32>,
     name: Option<&Name<'_>>,
+    strict_for_rename: bool,
 ) -> Result<(PositionTarget, Option<LocationItem>)> {
     let Some(name) = name else {
         let (Some(file), Some(line), Some(col)) = (file, line, col) else {
@@ -343,7 +364,10 @@ pub(super) async fn position(
                 None,
             )
         }
-        (None, None) => (workspace_position(lsp, tree, name).await?, None),
+        (None, None) => (
+            workspace_position(lsp, tree, name, strict_for_rename).await?,
+            None,
+        ),
         (None, Some(_)) => bail!("line requires file; pass a symbol alone for workspace search"),
     };
     let preview = match preview {

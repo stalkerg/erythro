@@ -12,6 +12,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 use serde_json::{Value, json};
+use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 use crate::{Command, client};
 
@@ -293,44 +294,53 @@ fn merge(base: &Path, name: &str, key: &str, server: Value) -> Result<Action> {
 }
 
 fn codex_config(text: &str, binary: &str) -> Result<Option<String>> {
-    // Append only. Leave existing tables, spelling, comments and formatting intact.
-    let mut table = String::new();
-    for line in text.lines() {
-        let key: String = line
-            .split(['#', '='])
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .filter(|c| !c.is_whitespace() && !matches!(c, '\'' | '"'))
-            .collect();
-        if key.starts_with('[') {
-            if key == "[mcp_servers.erythro]" || key.starts_with("[mcp_servers.erythro.") {
-                return Ok(None);
-            }
-            table = key;
-        } else if table.is_empty() {
-            ensure!(
-                key != "mcp_servers",
-                "cannot append a table to inline mcp_servers; add erythro manually"
-            );
-            if key == "mcp_servers.erythro" || key.starts_with("mcp_servers.erythro.") {
-                return Ok(None);
-            }
-        } else if table == "[mcp_servers]" && (key == "erythro" || key.starts_with("erythro.")) {
+    let mut config = text.parse::<DocumentMut>().map_err(|error| {
+        // The parser's display includes the source line, which may contain secrets.
+        let offset = error.span().map_or(0, |span| span.start);
+        let line = 1 + text.bytes().take(offset).filter(|b| *b == b'\n').count();
+        anyhow!("invalid TOML in Codex config at line {line}")
+    })?;
+    if let Some(servers) = config.get("mcp_servers") {
+        ensure!(servers.is_table_like(), "expected a table at mcp_servers");
+        if servers.get("erythro").is_some() {
             return Ok(None);
         }
     }
-    let mut config = text.to_owned();
-    if !config.is_empty() && !config.ends_with('\n') {
-        config.push('\n');
+
+    let mut args = Array::new();
+    args.push("mcp");
+    let mut server = Table::new();
+    server["command"] = value(binary);
+    server["args"] = value(args);
+    server["tool_timeout_sec"] = value(600);
+
+    if let Some(inline) = config
+        .get_mut("mcp_servers")
+        .and_then(Item::as_inline_table_mut)
+    {
+        // TOML prohibits extending an inline table with a separate header.
+        inline.insert("erythro", server.into_inline_table().into());
+    } else {
+        // Keep even trailing comments above the appended server.
+        let mut prefix = config.trailing().as_str().unwrap_or_default().to_owned();
+        if !prefix.is_empty() && !prefix.ends_with('\n') {
+            prefix.push('\n');
+        }
+        config.set_trailing("");
+        server.set_position(usize::MAX);
+        server.decor_mut().set_prefix(prefix);
+        let servers = config.entry("mcp_servers").or_insert_with(|| {
+            let mut table = Table::new();
+            table.set_implicit(true);
+            Item::Table(table)
+        });
+        servers["erythro"] = Item::Table(server);
     }
-    // JSON string escapes are also valid TOML basic string escapes. TOML
-    // additionally forbids a literal DEL character.
-    let command = serde_json::to_string(binary)?.replace('\u{7f}', "\\u007f");
-    config.push_str(&format!(
-        "[mcp_servers.erythro]\ncommand = {command}\nargs = [\"mcp\"]\ntool_timeout_sec = 600\n"
-    ));
-    Ok(Some(config))
+    let updated = config.to_string();
+    updated
+        .parse::<DocumentMut>()
+        .map_err(|_| anyhow!("invalid TOML after merging the Codex MCP server"))?;
+    Ok(Some(updated))
 }
 
 fn read_file(path: &Path) -> Result<Option<String>> {
@@ -579,10 +589,13 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(actions.last(), Some(Action::Append(_))));
-        let expected = format!(
-            "{original}\n[mcp_servers.erythro]\ncommand = \"/tools/\\\"my app\\\"\"\nargs = [\"mcp\"]\ntool_timeout_sec = 600\n"
-        );
-        assert_eq!(fs::read_to_string(&config).unwrap(), expected);
+        let expected = fs::read_to_string(&config).unwrap();
+        assert!(expected.starts_with(&format!("{original}\n[mcp_servers.erythro]\n")));
+        let doc = expected.parse::<DocumentMut>().unwrap();
+        let server = &doc["mcp_servers"]["erythro"];
+        assert_eq!(server["command"].as_str(), Some("/tools/\"my app\""));
+        assert_eq!(server["args"][0].as_str(), Some("mcp"));
+        assert_eq!(server["tool_timeout_sec"].as_integer(), Some(600));
         assert_eq!(
             config.metadata().unwrap().permissions().mode() & 0o777,
             0o640
@@ -605,11 +618,70 @@ mod tests {
             "[ mcp_servers . 'erythro' ] # custom\ncommand = 'mine'",
             "[mcp_servers]\nerythro = { command = 'mine' }",
             "mcp_servers.erythro.command = 'mine'",
+            "mcp_servers = { erythro = { command = 'mine' } }",
             "[mcp_servers.erythro.env]\nPATH = '/bin'",
+            r#"developer_instructions = """
+[review]
+"""
+mcp_servers.erythro.command = "custom"
+"#,
         ] {
             assert!(codex_config(text, "new").unwrap().is_none());
         }
-        assert!(codex_config("mcp_servers = { other = {} }", "new").is_err());
+    }
+
+    #[test]
+    fn codex_ignores_headers_in_multiline_strings_and_preserves_comments() {
+        let original = r#"# Local preferences
+developer_instructions = """
+[mcp_servers.erythro]
+"""
+model  =  'custom'  # keep this spacing
+# End of preferences"#;
+        let updated = codex_config(original, "new").unwrap().unwrap();
+        assert!(updated.starts_with(&format!("{original}\n[mcp_servers.erythro]\n")));
+        let doc = updated.parse::<DocumentMut>().unwrap();
+        assert_eq!(
+            doc["developer_instructions"].as_str(),
+            Some("[mcp_servers.erythro]\n")
+        );
+        assert_eq!(
+            doc["mcp_servers"]["erythro"]["command"].as_str(),
+            Some("new")
+        );
+        assert!(codex_config(&updated, "different").unwrap().is_none());
+    }
+
+    #[test]
+    fn codex_merges_into_inline_and_dotted_server_maps() {
+        for original in [
+            "mcp_servers = { other = { command = 'old' } } # keep me\n",
+            "mcp_servers.other.command = 'old' # keep me\n",
+        ] {
+            let updated = codex_config(original, "new").unwrap().unwrap();
+            assert!(updated.contains("# keep me"));
+            let doc = updated.parse::<DocumentMut>().unwrap();
+            let servers = &doc["mcp_servers"];
+            assert_eq!(servers["other"]["command"].as_str(), Some("old"));
+            assert_eq!(servers["erythro"]["command"].as_str(), Some("new"));
+            assert!(codex_config(&updated, "different").unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_codex_toml_stops_setup_before_any_writes_without_echoing_secrets() {
+        let dir = Sandbox::new();
+        let config = dir.home().join(".codex/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let invalid = "[mcp_servers.erythro]\ntoken = 'secret";
+        fs::write(&config, invalid).unwrap();
+        let error = dir.install(&["--client", "codex"]).await.err().unwrap();
+        let message = format!("{error:#}");
+        assert!(message.contains("invalid TOML") && message.contains("line 2"));
+        assert!(!message.contains("secret"));
+        assert_eq!(fs::read_to_string(&config).unwrap(), invalid);
+        assert!(!dir.home().join(".agents").exists());
+        assert!(codex_config("mcp_servers = false", "new").is_err());
     }
 
     #[test]

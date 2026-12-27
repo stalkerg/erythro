@@ -151,6 +151,34 @@ fn build_errors_keep_the_cause_policy_and_log_handle() {
 }
 
 #[test]
+fn unmatched_filter_is_not_a_success_even_without_failures() {
+    let mut raw = passing_tests();
+    raw["summary"]["passed"] = json!(0);
+    raw["no_matches"] = json!(true);
+    assert!(!client::tests_succeeded(&raw));
+    let out = compact("tests.run", raw.clone()).unwrap();
+    assert_eq!(out["ok"], false);
+    assert_eq!(out["no_matches"], true);
+    assert!(
+        pretty("tests.run", raw)
+            .unwrap()
+            .contains("No tests matched filter")
+    );
+
+    let mut matched = passing_tests();
+    matched["no_matches"] = json!(false);
+    assert_eq!(
+        compact("tests.run", matched.clone()).unwrap(),
+        compact("tests.run", passing_tests()).unwrap()
+    );
+    assert!(
+        !pretty("tests.run", matched)
+            .unwrap()
+            .contains("No tests matched filter")
+    );
+}
+
+#[test]
 fn tests_distinguish_affected_timeouts_and_skipped_doctests() {
     let mut raw = passing_tests();
     raw["complete"] = json!(false);
@@ -223,6 +251,29 @@ fn compact_navigation_and_effects_preserve_locations_and_incompleteness() {
             "flags":["dynamic_dispatch","drop_not_tracked"],"sources":["fs @lib.rs:2:3: File::open"]
         })
     );
+}
+
+#[test]
+fn navigation_flags_only_truncated_location_lists() {
+    for method in ["context.references", "context.implementations"] {
+        let mut raw = json!({
+            "revision_id":5, "locations":[{"file":"lib.rs","line":2,"col":3,"preview":"read()"}],
+            "truncated":false
+        });
+        let full = compact(method, raw.clone()).unwrap();
+        assert!(full.get("truncated").is_none());
+        let text = pretty(method, raw.clone()).unwrap();
+        assert!(!text.contains("truncated"));
+
+        raw["truncated"] = json!(true);
+        let cut = compact(method, raw.clone()).unwrap();
+        assert_eq!(cut["locs"], full["locs"]);
+        assert_eq!(cut["truncated"], true);
+        assert_eq!(
+            pretty(method, raw).unwrap(),
+            format!("{text}\n(truncated; pass --limit N for more)")
+        );
+    }
 }
 
 #[test]

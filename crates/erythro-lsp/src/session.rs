@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use erythro_protocol::{Diagnostic, SemanticState};
 use serde_json::{Value, json};
@@ -21,7 +21,8 @@ pub type Outbound = (Value, Option<oneshot::Sender<()>>);
 #[derive(Default)]
 struct Document {
     version: i32,
-    source: Option<Arc<str>>,
+    // A diagnostics push can create an entry without a corresponding didOpen.
+    synced_digest: Option<String>,
     published: watch::Sender<Option<Vec<Diagnostic>>>,
 }
 
@@ -76,16 +77,27 @@ impl Session {
         }))
     }
 
-    pub fn update(&self, path: &Path, source: &Arc<str>) -> Option<i32> {
+    pub fn open_documents(&self) -> Vec<(PathBuf, String)> {
+        self.documents
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(path, doc)| {
+                let digest = doc.synced_digest.as_ref()?;
+                Some((path.clone(), digest.clone()))
+            })
+            .collect()
+    }
+
+    pub fn update(&self, path: &Path, digest: String) -> Option<i32> {
         let mut docs = self.documents.lock().unwrap();
         let doc = docs.entry(path.into()).or_default();
         // A navigation request following sync_files is not another edit.
-        // Compare bytes, not timestamps, and keep current push diagnostics.
-        if doc.source.as_ref() == Some(source) {
+        // Compare content, not timestamps, and keep current push diagnostics.
+        if doc.synced_digest.as_ref() == Some(&digest) {
             return None;
         }
-        // Do not retain a second copy of large generated sources in the daemon.
-        doc.source = (source.len() <= 512 * 1024).then(|| source.clone());
+        doc.synced_digest = Some(digest);
         doc.version += 1;
         doc.published.send_replace(None);
         Some(doc.version)
@@ -96,7 +108,7 @@ impl Session {
             .lock()
             .unwrap()
             .remove(path)
-            .is_some_and(|doc| doc.version > 0)
+            .is_some_and(|doc| doc.synced_digest.is_some())
     }
 
     pub fn published(&self, path: &Path) -> Option<watch::Receiver<Option<Vec<Diagnostic>>>> {
@@ -355,20 +367,46 @@ mod tests {
     }
 
     #[test]
+    fn open_documents_tracks_synced_content_but_not_unsolicited_diagnostics() {
+        let session = Session::new("/ws".into());
+        let path = Path::new("/ws/generated.rs");
+        let report = json!({"uri":"file:///ws/generated.rs", "diagnostics":[]});
+        session.publish(&report);
+        assert!(session.open_documents().is_empty());
+
+        let source = " ".repeat(512 * 1024 + 1);
+        let digest = erythro_protocol::canonical_hash(&source);
+        assert_eq!(session.update(path, digest.clone()), Some(1));
+        let snapshot = session.open_documents();
+        assert_eq!(session.update(path, digest.clone()), None);
+        assert_eq!(session.update(path, "changed".into()), Some(2));
+        assert_eq!(snapshot, [(path.to_owned(), digest)]);
+        assert_eq!(
+            session.open_documents(),
+            [(path.to_owned(), "changed".into())]
+        );
+
+        assert!(session.close(path));
+        session.publish(&report);
+        assert!(session.open_documents().is_empty());
+        assert!(!session.close(path));
+    }
+
+    #[test]
     fn publishes_only_for_the_current_version_and_clears_on_edit() {
         let session = Session::new("/ws".into());
         let path = Path::new("/ws/a b.rs");
         let report = |version| json!({"uri":"file:///ws/a%20b.rs","version":version,"diagnostics":[{"code":1,"message":"error"}]});
-        assert_eq!(session.update(path, &"first".into()), Some(1));
+        assert_eq!(session.update(path, "first".into()), Some(1));
         session.publish(&report(1));
         let rx = session.published(path).unwrap();
         let items = rx.borrow().clone().unwrap();
         assert!(items[0].provisional);
         assert_eq!(items[0].file.as_deref(), Some("a b.rs"));
         assert_eq!(items[0].code.as_deref(), Some("1"));
-        assert_eq!(session.update(path, &"first".into()), None);
+        assert_eq!(session.update(path, "first".into()), None);
         assert!(rx.borrow().is_some());
-        assert_eq!(session.update(path, &"other".into()), Some(2));
+        assert_eq!(session.update(path, "other".into()), Some(2));
         session.publish(&report(1));
         assert!(rx.borrow().is_none());
     }
