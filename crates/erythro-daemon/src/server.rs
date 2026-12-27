@@ -101,10 +101,19 @@ impl Coordinator {
         ctx: &ClientContext,
     ) -> Result<Arc<Workspace>> {
         let tree = self.tree(root);
-        if tree.session.read().await.is_none() {
+        let trusted = self.trust.lock().await.is_trusted(&tree.root);
+        let has_session = tree.session.read().await.is_some();
+        if trusted && !has_session {
             let mut session = tree.session.write().await;
             if session.is_none() && self.trust.lock().await.is_trusted(&tree.root) {
                 *session = Some(self.watch(&tree, ctx).await?);
+            }
+        } else if !trusted && has_session {
+            let mut session = tree.session.write().await;
+            if !self.trust.lock().await.is_trusted(&tree.root) && session.take().is_some() {
+                tree.changes.cancel_debounce();
+                self.scheduler.revoke(&tree.id).await;
+                self.server.lsp.stop_worktree(&tree.id).await?;
             }
         }
         Ok(tree)

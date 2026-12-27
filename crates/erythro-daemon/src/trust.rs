@@ -3,28 +3,77 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+fn stamp(file: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(file).ok()?;
+    Some(FileStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+    })
+}
+
+fn read_roots(file: &Path) -> Result<BTreeSet<PathBuf>> {
+    match fs::read(file) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("invalid workspace trust file"),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub(crate) struct TrustStore {
     file: PathBuf,
+    stamp: Option<FileStamp>,
     roots: BTreeSet<PathBuf>,
 }
 
 impl TrustStore {
     pub fn load(file: PathBuf) -> Result<Self> {
-        let roots = match fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("invalid workspace trust file")?,
-            Err(e) if e.kind() == ErrorKind::NotFound => BTreeSet::new(),
-            Err(e) => return Err(e.into()),
-        };
-        Ok(Self { file, roots })
+        let current = stamp(&file);
+        let roots = read_roots(&file)?;
+        Ok(Self {
+            file,
+            stamp: current,
+            roots,
+        })
     }
 
-    pub fn is_trusted(&self, root: &Path) -> bool {
+    fn reload_if_changed(&mut self) {
+        let current = stamp(&self.file);
+        if current == self.stamp {
+            return;
+        }
+        match read_roots(&self.file) {
+            Ok(roots) => {
+                self.roots = roots;
+                self.stamp = current;
+            }
+            Err(_) => {
+                // Fail closed if an external edit corrupted the trust file.
+                self.roots.clear();
+                self.stamp = current;
+            }
+        }
+    }
+
+    pub fn is_trusted(&mut self, root: &Path) -> bool {
+        self.reload_if_changed();
         // Never follow a newly substituted symlink at a previously trusted path.
         self.roots.contains(root) && root.canonicalize().is_ok_and(|path| path == root)
     }
@@ -35,6 +84,12 @@ impl TrustStore {
             canonical == root && canonical.is_dir(),
             "workspace root changed"
         );
+        // Merge against the latest on-disk allowlist so concurrent updates never clobber each other.
+        let current = stamp(&self.file);
+        if current != self.stamp {
+            self.roots = read_roots(&self.file)?;
+            self.stamp = current;
+        }
         let mut next = self.roots.clone();
         let changed = if trusted {
             next.insert(canonical)
@@ -69,6 +124,7 @@ impl TrustStore {
         }
         // Keep the live policy unchanged if any step of the replacement failed.
         self.roots = next;
+        self.stamp = stamp(&self.file);
         Ok(())
     }
 }

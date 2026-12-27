@@ -2279,3 +2279,32 @@ async fn an_explicit_pull_cancels_the_debounce_timer() {
     assert_eq!(fixture.mock.checks(), 1);
     fixture.stop().await;
 }
+
+#[tokio::test]
+async fn external_trust_file_updates_are_reloaded_by_running_daemon() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    assert_eq!(
+        c.call("workspace.status", json!({})).await["trusted"],
+        false
+    );
+
+    // Simulate an external process or second instance granting trust in trusted.json.
+    fs::create_dir_all(fixture.config.trust_file.parent().unwrap()).unwrap();
+    fs::write(
+        &fixture.config.trust_file,
+        serde_json::to_vec_pretty(&[&c.root]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(c.call("workspace.status", json!({})).await["trusted"], true);
+    assert_eq!(c.check(json!({})).await["status"], "ok");
+
+    // External revocation is also picked up immediately and blocks execution.
+    fs::write(&fixture.config.trust_file, b"[]\n").unwrap();
+    assert_eq!(
+        c.call("workspace.status", json!({})).await["trusted"],
+        false
+    );
+    assert_eq!(c.check(json!({})).await["status"], "untrusted_workspace");
+    fixture.stop().await;
+}

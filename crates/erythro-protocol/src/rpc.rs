@@ -11,7 +11,8 @@ use crate::types::*;
 /// Default Unix socket filename inside `$XDG_RUNTIME_DIR` (or fallback user runtime dir).
 pub const DEFAULT_SOCKET_NAME: &str = "erythro.sock";
 
-/// Resolve the default daemon Unix socket path without touching global `/tmp` when XDG_RUNTIME_DIR is set.
+/// Resolve the default daemon Unix socket path consistently across shells and
+/// stripped-environment MCP launchers without touching global `/tmp`.
 pub fn default_socket_path() -> PathBuf {
     if let Ok(path) = std::env::var("ERYTHRO_SOCKET")
         && !path.is_empty()
@@ -23,12 +24,25 @@ pub fn default_socket_path() -> PathBuf {
     {
         return PathBuf::from(xdg).join(DEFAULT_SOCKET_NAME);
     }
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = linux_user_runtime_dir() {
+        return dir.join(DEFAULT_SOCKET_NAME);
+    }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home)
         .join(".local")
         .join("state")
         .join("erythro")
         .join(DEFAULT_SOCKET_NAME)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_user_runtime_dir() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    let dir = PathBuf::from(format!("/run/user/{uid}"));
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    (meta.is_dir() && meta.uid() == uid && (meta.mode() & 0o077) == 0).then_some(dir)
 }
 
 /// JSON-RPC 2.0 request envelope (newline-delimited JSON over Unix domain socket).
@@ -593,4 +607,18 @@ pub struct DocsSearchResponse {
     pub hits: Vec<DocSearchHit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_runtime_dir_matches_xdg_runtime_dir_when_present() {
+        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+            && xdg.starts_with("/run/user/")
+        {
+            assert_eq!(linux_user_runtime_dir(), Some(PathBuf::from(xdg)));
+        }
+    }
 }
