@@ -76,7 +76,9 @@ impl ProcessGroup {
         // SAFETY: the negative child PID targets only our private process group.
         if unsafe { libc::kill(-self.pid, signal) } == -1 {
             let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ESRCH) {
+            let gone = err.raw_os_error() == Some(libc::ESRCH)
+                || (cfg!(target_os = "macos") && err.raw_os_error() == Some(libc::EPERM));
+            if gone {
                 return Ok(false);
             }
             return Err(err);
@@ -88,6 +90,7 @@ impl ProcessGroup {
         if self.signal(libc::SIGTERM)? {
             // The leader may exit immediately while cargo or proc-macro-srv ignores TERM.
             sleep(Duration::from_millis(150)).await;
+            let _ = self.child.try_wait();
             self.signal(libc::SIGKILL)?;
         }
         self.pid = 0;

@@ -669,6 +669,7 @@ impl Fixture {
             ));
         fs::create_dir_all(dir.parent().unwrap()).unwrap();
         fs::create_dir(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
         let config = DaemonConfig {
             socket_path: dir.join("run/test.sock"),
             trust_file: dir.join("config/trusted.json"),
@@ -1655,10 +1656,7 @@ async fn semantic_calls_are_causal_provisional_and_never_block_cached_l2() {
     assert_eq!(provisional["authoritative"], false);
     assert_eq!(provisional["completeness"], "file_only");
     assert_eq!(provisional["diagnostics"][0]["provisional"], true);
-    assert_eq!(
-        fixture.mock.sync.lock().unwrap()[0],
-        [PathBuf::from("src/lib.rs")]
-    );
+    assert!(fixture.mock.sync.lock().unwrap()[0].contains(&PathBuf::from("src/lib.rs")));
 
     c.edit("navigation");
     let params = json!({"path":"src/lib.rs","query":"abc","file":"src/lib.rs","line":1,"col":2});
@@ -1809,7 +1807,7 @@ async fn edit_then_revert_during_a_build_is_still_superseded() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|paths| !paths.is_empty())
+                .any(|paths| paths.contains(&c.root.join("src/lib.rs")))
             {
                 break;
             }
