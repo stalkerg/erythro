@@ -804,6 +804,7 @@ async fn filter_then_workspace_with_doctests() -> Result<()> {
     req.filter = Some("MissingInvoice".into());
     let missing = s.cargo.run_l3(req.clone(), no_cancel()).await?;
     assert!(missing.no_matches && !missing.complete, "{:?}", missing.log);
+    assert_eq!(missing.summary.doc_count, Some(0));
 
     // Only a doctest matches this filter.
     req.filter = Some("Invoice".into());
@@ -811,6 +812,7 @@ async fn filter_then_workspace_with_doctests() -> Result<()> {
     assert!(docs.complete && !docs.no_matches, "{:?}", docs.log);
     assert!(docs.effective_filtered);
     assert_eq!(docs.summary.passed, 1, "{:?}", docs.log);
+    assert_eq!(docs.summary.doc_count, Some(1));
     assert!(docs.tests[0].binary_id.starts_with("doctest:"));
 
     req.filter = None;
@@ -818,6 +820,7 @@ async fn filter_then_workspace_with_doctests() -> Result<()> {
     assert!(result.complete && !result.no_matches, "{:?}", result.log);
     assert!(!result.effective_filtered);
     assert_eq!(result.summary.passed, 16, "{:?}", result.log);
+    assert_eq!(result.summary.doc_count, Some(4));
     assert_eq!(
         result
             .tests
@@ -856,9 +859,53 @@ async fn empty_unfiltered_suite_is_complete() -> Result<()> {
     let mut req = s.tests();
     req.mode = TestRunMode::Crate;
     req.spec.packages = vec!["macros".into()];
+    let result = s.cargo.run_l3(req.clone(), no_cancel()).await?;
+    assert!(result.tests.is_empty());
+    assert!(result.complete && !result.no_matches, "{:?}", result.log);
+    assert_eq!(result.summary.doc_count, None);
+
+    req.include_doctests = true;
     let result = s.cargo.run_l3(req, no_cancel()).await?;
     assert!(result.tests.is_empty());
     assert!(result.complete && !result.no_matches, "{:?}", result.log);
+    assert!(result.log.command.contains("--doc"));
+    assert_eq!(result.summary.doc_count, Some(0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn skipped_or_failed_doctest_build_has_no_count() -> Result<()> {
+    for (script, ran_docs) in [
+        ("exit 101", false),
+        (r#"case " $* " in *" --doc "*) exit 101 ;; esac"#, true),
+    ] {
+        let mut s = Sandbox::new()?;
+        s.script("cargo", script)?;
+        let mut req = s.tests();
+        req.include_doctests = true;
+        let result = s.cargo.run_l3(req, no_cancel()).await?;
+        assert!(result.build_error.is_some(), "{:?}", result.log);
+        assert_eq!(result.log.command.contains("--doc"), ran_docs);
+        assert_eq!(result.summary.doc_count, None);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctest_only_run_counts_failed_cases_unless_interrupted() -> Result<()> {
+    for (finish, count) in [("exit 101", Some(1)), ("kill -KILL $$", None)] {
+        let mut s = Sandbox::new()?;
+        s.script(
+            "cargo",
+            &format!("echo 'running 1 test'; echo 'test doc ... FAILED'; {finish}"),
+        )?;
+        let mut req = s.tests();
+        req.spec.command = CheckCommand::Doctest;
+        req.include_doctests = true;
+        let result = s.cargo.run_l3(req, no_cancel()).await?;
+        assert_eq!(result.summary.failed, 1, "{:?}", result.log);
+        assert_eq!(result.summary.doc_count, count, "{:?}", result.log);
+    }
     Ok(())
 }
 
@@ -878,6 +925,7 @@ async fn rejected_nextest_format_falls_back_without_double_doctests() -> Result<
     assert_eq!(result.backend, "cargo-test");
     assert!(result.fallback_reason.unwrap().contains("libtest-json"));
     assert_eq!(result.summary.passed, 7, "{:?}", result.log);
+    assert_eq!(result.summary.doc_count, Some(1));
     Ok(())
 }
 

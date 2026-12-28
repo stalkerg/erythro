@@ -580,6 +580,10 @@ pub struct TestSummary {
     pub timed_out: usize,
     pub skipped: usize,
     pub duration_ms: u64,
+    /// Number of doctest cases observed when the doctest stage ran (`Some(0)` proves
+    /// `cargo test --doc` executed and found zero doctests).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

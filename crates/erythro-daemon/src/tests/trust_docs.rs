@@ -95,8 +95,101 @@ fn prewarm_config() -> DaemonConfig {
     DaemonConfig {
         prewarm_semantic: true,
         debounce_ms: NO_SPECULATION,
+        auto_trust: false,
+        trusted_dirs: vec![],
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn prefix_trust_does_not_open_a_manifestless_monorepo() {
+    let mut fixture = Fixture::launch_with(prewarm_config()).await;
+    let c = &fixture.client;
+    let root = fixture.dir.join("monorepo");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    let apirs = Fixture::client(&root, "services/apirs", &c.socket);
+    Fixture::client(&root, "services/pcirs", &c.socket);
+    let grant = c
+        .call(
+            "workspace.trust",
+            json!({"root": root, "prefix": true, "trusted": true}),
+        )
+        .await;
+    assert_eq!(grant["trusted"], true);
+
+    let expected = format!(
+        r#"No Cargo.toml found at {}. Pass root (e.g. "services/apirs", "services/pcirs"). File paths are relative to the selected root."#,
+        root.display()
+    );
+    for (method, mut params) in [
+        ("workspace.status", json!({})),
+        ("workspace.overview", json!({"root": root})),
+        ("diagnostics.get", json!({})),
+        ("tests.run", json!({})),
+        (
+            "context.outline",
+            json!({"file": "services/apirs/src/lib.rs"}),
+        ),
+        (
+            "context.batch",
+            json!({"queries": [{"kind": "outline", "path": "services/pcirs/src/lib.rs"}]}),
+        ),
+        ("verify.discover", json!({})),
+        ("verify.run", json!({"kind": "miri"})),
+        ("docs.crates", json!({})),
+        ("docs.item", json!({"path": "pkg"})),
+        ("docs.items", json!({"paths": ["pkg"]})),
+        ("docs.search", json!({"query": "pkg"})),
+        ("workspace.trust", json!({"root": root, "trusted": true})),
+    ] {
+        params["cwd"] = json!(root);
+        let err = c.rpc(method, params).await.error.unwrap();
+        assert_eq!(err.message, expected, "{method}");
+    }
+    let capabilities = c.call("docs.capabilities", json!({"cwd": root})).await;
+    assert_eq!(capabilities["trusted"], false);
+    assert_eq!(capabilities["erythro_version"], "mock");
+    assert!(fixture.docs.take_call()["root"].is_null());
+    let mock = &fixture.mock;
+    assert_eq!(mock.lsp_starts.load(SeqCst), 0);
+    assert_eq!(mock.pss_samples.load(SeqCst), 0);
+    assert_eq!(mock.tools.load(SeqCst), 0);
+    assert!(mock.scans.lock().unwrap().is_empty());
+    assert_eq!(mock.checks(), 0);
+
+    let status = c
+        .call("workspace.status", json!({"cwd": root, "root": apirs.root}))
+        .await;
+    assert_eq!(status["root"], json!(apirs.root));
+    assert_eq!(status["trusted"], true);
+    eventually(|| mock.lsp_starts.load(SeqCst) == 1).await;
+    fixture.stop().await;
+    // Shutdown stops one worker per watch session, even if prewarm never ran.
+    assert_eq!(fixture.mock.lsp_stop.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn single_workspace_trust_requires_a_regular_manifest() {
+    let mut fixture = Fixture::launch_with(prewarm_config()).await;
+    let c = &fixture.client;
+    let manifest = c.root.join("Cargo.toml");
+    fs::remove_file(&manifest).unwrap();
+    for is_directory in [false, true] {
+        if is_directory {
+            fs::create_dir(&manifest).unwrap();
+        }
+        let err = c.rpc("workspace.trust", json!({})).await.error.unwrap();
+        assert_eq!(
+            err.message,
+            format!(
+                "No Cargo.toml found at {} or its ancestors. Run inside a Cargo workspace or pass root.",
+                c.root.display()
+            )
+        );
+        assert!(!fixture.config.trust_file.exists());
+    }
+    fixture.stop().await;
+    assert_eq!(fixture.mock.lsp_stop.load(SeqCst), 0);
 }
 
 #[tokio::test]
@@ -322,14 +415,14 @@ async fn revocation_during_prewarm_stops_even_a_late_worker() {
 async fn docs_capabilities_never_probes_cargo_without_a_trusted_manifest() {
     let mut fixture = Fixture::launch(NO_SPECULATION).await;
     let c = &fixture.client;
-    // Even an explicitly trusted directory is not a Cargo workspace by itself.
-    let outside = fixture.dir.join("outside");
-    fs::create_dir_all(outside.join(".git")).unwrap();
-    c.call("workspace.trust", json!({"root": outside})).await;
+    // An old grant must not turn a directory back into a Cargo workspace.
+    let outside = Fixture::client(&fixture.dir, "outside", &c.socket);
+    outside.trust().await;
+    fs::remove_file(outside.root.join("Cargo.toml")).unwrap();
     for (cwd, root) in [
         (c.root.join("src"), Some(&c.root)),
-        (outside.clone(), None),
-        (outside.join("missing"), None),
+        (outside.root.clone(), None),
+        (outside.root.join("missing"), None),
     ] {
         let response = c
             .call(
@@ -348,6 +441,15 @@ async fn docs_capabilities_never_probes_cargo_without_a_trusted_manifest() {
             })
         );
     }
+    let status = outside.rpc("workspace.status", json!({})).await;
+    assert!(status.error.unwrap().message.contains("No Cargo.toml"));
+    let revoked = outside
+        .call("workspace.trust", json!({"trusted": false}))
+        .await;
+    assert_eq!(revoked["trusted"], false);
+    let roots: Vec<PathBuf> =
+        serde_json::from_slice(&fs::read(&fixture.config.trust_file).unwrap()).unwrap();
+    assert!(roots.is_empty());
     assert_eq!(fixture.mock.tools.load(SeqCst), 0);
     assert!(fixture.mock.scans.lock().unwrap().is_empty());
     assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);

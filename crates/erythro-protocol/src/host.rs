@@ -1,7 +1,7 @@
 //! Shared host environment isolation, tool discovery, install hints, and
 //! filesystem-only Cargo workspace root detection.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -220,4 +220,66 @@ pub fn discover_cargo_workspace_root(dir: &Path, implicit: bool) -> io::Result<P
         }
     }
     Ok(nearest.unwrap_or(dir).to_owned())
+}
+
+/// Bounded filesystem-only BFS for child Cargo project roots under a manifestless
+/// directory (e.g. a polyglot monorepo). Never follows symlinks or descends past a
+/// discovered `Cargo.toml`, and bounds visited directories to stay fast on large trees.
+pub fn find_child_cargo_roots(dir: &Path, max_depth: usize, limit: usize) -> Vec<PathBuf> {
+    const MAX_DIRS_VISITED: usize = 512;
+    let mut found = Vec::new();
+    if limit == 0 || max_depth == 0 {
+        return found;
+    }
+    let mut queue = VecDeque::new();
+    queue.push_back((dir.to_path_buf(), 0usize));
+    let mut visited = 0usize;
+
+    while let Some((current, depth)) = queue.pop_front() {
+        if found.len() >= limit || visited >= MAX_DIRS_VISITED {
+            break;
+        }
+        visited += 1;
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .collect();
+        children.sort_unstable();
+
+        for child in children {
+            if found.len() >= limit {
+                break;
+            }
+            let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.')
+                || matches!(
+                    name,
+                    "target" | "node_modules" | "vendor" | "dist" | "build"
+                )
+            {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            if fs::symlink_metadata(child.join("Cargo.toml")).is_ok_and(|m| m.is_file()) {
+                if let Ok(rel) = child.strip_prefix(dir) {
+                    found.push(rel.to_path_buf());
+                }
+                continue;
+            }
+            if depth + 1 < max_depth && visited + queue.len() < MAX_DIRS_VISITED {
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+    found.sort_unstable();
+    found
 }

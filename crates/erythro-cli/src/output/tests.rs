@@ -37,15 +37,21 @@ fn compact_green_payloads_fit_in_120_bytes() {
     let mut raw = passing_tests();
     raw["backend"] = json!("cargo-test");
     raw["fallback_reason"] = json!("cargo-nextest not found on PATH");
+    raw["summary"]["doc_count"] = json!(0);
+    let no_docs = compact("tests.run", raw.clone()).unwrap();
+    assert_eq!(no_docs["doc_count"], 0);
+    raw["summary"]["doc_count"] = json!(1);
     raw["tests"] = json!([
         {"binary_id":"doctest:lib", "name":"doc", "status":"passed", "duration_ms":0}
     ]);
     let docs = compact("tests.run", raw).unwrap();
     assert_eq!(docs["doctests"], true);
+    assert!(docs.get("doc_count").is_none());
     assert_eq!(docs["fallback"], "no nextest");
     for (name, payload) in [
         ("check", check),
         ("test", tests),
+        ("test with zero doctests and fallback", no_docs),
         ("test with doctests and fallback", docs),
     ] {
         let bytes = serde_json::to_vec(&payload).unwrap().len();
@@ -131,13 +137,77 @@ fn compact_diagnostics_retain_fixes_context_and_provisional_markers() {
     assert_eq!(v["level"], "L1");
     assert_eq!(v["comp"], "file");
     assert_eq!(v["errors"], 2);
+    assert_eq!(v["warnings"], 1);
     assert_eq!(
         v["diags"],
         json!([{
             "at":"a.rs:3:5","sev":"err","msg":"moved","code":"E0382","fix":"&x",
-            "provisional":true, "rel":["a.rs:3"],
+            "provisional":true, "rel":["a.rs:3"], "n":2,
             "ctx":{"sym":"send","types":["Packet"],"sigs":["fn send(x: Packet)"],"await":[4],"callers":0}
         }, {"sev":"warn","msg":"unused"}, {"sev":"note","msg":"a useful note"}])
+    );
+}
+
+#[test]
+fn compact_related_spans_keep_distinct_labels_and_deduplicate_plain_lines() {
+    let span = |line, col, label: Option<&str>| {
+        json!({
+            "file":"a.rs","line_start":line,"col_start":col,"line_end":line,"col_end":col+1,"label":label
+        })
+    };
+    let long = format!("{}{}", "α".repeat(100), "β".repeat(100));
+    let mut raw = clean_check();
+    raw["status"] = json!("failed");
+    raw["summary"] = json!({"errors":1,"warnings":0,"total_before_limit":1});
+    raw["diagnostics"] = json!([{
+        "severity":"error","message":"not Send","span":span(1, 1, Some(" future ")),
+        "related_spans":[
+            span(3, 5, Some("  held across await  ")),
+            span(3, 5, Some("held across await")),
+            span(3, 5, Some("borrowed here")),
+            span(3, 7, Some("borrowed here")),
+            span(3, 9, None), span(3, 11, None),
+            span(4, 1, Some("  ")), span(5, 1, Some(" not Send ")),
+            span(6, 1, Some("future")), span(7, 2, Some(&long))
+        ]
+    }]);
+    let out = compact("diagnostics.get", raw).unwrap();
+    assert_eq!(
+        out["diags"][0]["rel"],
+        json!([
+            "a.rs:3:5 | held across await",
+            "a.rs:3:5 | borrowed here",
+            "a.rs:3:7 | borrowed here",
+            "a.rs:3",
+            "a.rs:4",
+            "a.rs:5",
+            "a.rs:6",
+            format!("a.rs:7:2 | {}…{}", "α".repeat(80), "β".repeat(79))
+        ])
+    );
+}
+
+#[test]
+fn compact_multiplicity_counts_projected_matches_without_changing_summary_or_order() {
+    let mut raw = clean_check();
+    raw["status"] = json!("failed");
+    raw["summary"] = json!({"errors":7,"warnings":3,"total_before_limit":10,"truncated":true});
+    let error = json!({
+        "severity":"error","message":"moved",
+        "span":{"file":"a.rs","line_start":2,"col_start":1,"line_end":2,"col_end":3}
+    });
+    let mut wider = error.clone();
+    wider["span"]["col_end"] = json!(5);
+    raw["diagnostics"] = json!([error, {"severity":"warning","message":"unused"}, wider, error]);
+    let out = compact("diagnostics.get", raw).unwrap();
+    assert_eq!(out["errors"], 7);
+    assert_eq!(out["warnings"], 3);
+    assert_eq!(
+        out["diags"],
+        json!([
+            {"sev":"err","msg":"moved","at":"a.rs:2:1","n":3},
+            {"sev":"warn","msg":"unused"}
+        ])
     );
 }
 
@@ -261,6 +331,31 @@ fn unmatched_filter_is_not_a_success_even_without_failures() {
 }
 
 #[test]
+fn zero_doctests_distinguishes_an_empty_stage_from_an_unreported_one() {
+    let mut raw = passing_tests();
+    raw["tests"] = json!([{"binary_id":"lib","name":"smoke","status":"passed","duration_ms":1}]);
+    let out = compact("tests.run", raw.clone()).unwrap();
+    assert!(out.get("doc_count").is_none());
+    assert!(
+        !pretty("tests.run", raw.clone())
+            .unwrap()
+            .contains("Doctests:")
+    );
+
+    raw["summary"]["doc_count"] = json!(0);
+    let out = compact("tests.run", raw.clone()).unwrap();
+    assert_eq!(out["doc_count"], 0);
+    assert!(out.get("doctests").is_none());
+    assert!(out.get("doc_passed").is_none());
+    assert_eq!(out["ok"], true);
+    assert!(
+        pretty("tests.run", raw)
+            .unwrap()
+            .contains("Doctests: 0 observed")
+    );
+}
+
+#[test]
 fn tests_distinguish_affected_timeouts_and_skipped_doctests() {
     let mut raw = passing_tests();
     raw["complete"] = json!(false);
@@ -276,6 +371,7 @@ fn tests_distinguish_affected_timeouts_and_skipped_doctests() {
     raw["summary"]["failed"] = json!(1);
     raw["summary"]["timed_out"] = json!(1);
     raw["summary"]["skipped"] = json!(1);
+    raw["summary"]["doc_count"] = json!(1);
     raw["tests"] = json!([
         {"binary_id":"lib","name":"fail","status":"failed","duration_ms":0,"failure_tail":"◇".repeat(900)},
         {"binary_id":"lib","name":"slow","status":"timed_out","duration_ms":50},
@@ -295,6 +391,7 @@ fn tests_distinguish_affected_timeouts_and_skipped_doctests() {
         json!({"test":"slow","bin":"lib","timed_out":true})
     );
     assert_eq!(v["doctests"], true);
+    assert!(v.get("doc_count").is_none());
     assert_eq!(v["doc_passed"], false);
     raw["tests"][2]["status"] = json!("passed");
     let v = compact("tests.run", raw).unwrap();

@@ -36,6 +36,15 @@ static TOOLS: LazyLock<[Value; 7]> = LazyLock::new(|| {
     let strings = json!({"type":"array","items":string});
     let flag = json!({"type":"boolean"});
     let number = json!({"type":"integer","minimum":0});
+    let context_file = json!({
+        "type":"string","minLength":1,
+        "description":"Rust file for outline, narrowing a symbol lookup or specifying an exact position. Effects also accepts a file alone."
+    });
+    let outline_path = json!({
+        "type":"string","minLength":1,"description":"Alias for file in outline only. Do not pass both."
+    });
+    let verdict =
+        "A failed or incomplete verdict sets isError: true. Inspect the JSON instead of retrying.";
     [
         tool(
             "rust_workspace",
@@ -45,7 +54,9 @@ static TOOLS: LazyLock<[Value; 7]> = LazyLock::new(|| {
         ),
         tool(
             "rust_check",
-            "Check or lint the workspace or packages. Pass touched_paths after edits. Only authoritative L2 is final.",
+            &format!(
+                "Check or lint the workspace or packages. Pass touched_paths after edits. Only authoritative L2 is final. {verdict}"
+            ),
             json!({
                 "command":{"type":"string","enum":["check","clippy"]},
                 "deny_warnings":{"type":"boolean","default":false,"description":"Fail on compiler or Clippy warnings (CI-equivalent -D warnings)."},
@@ -62,7 +73,9 @@ static TOOLS: LazyLock<[Value; 7]> = LazyLock::new(|| {
         ),
         tool(
             "rust_test",
-            "Run a filter, packages or the workspace. Use affected with touched_paths for fast target pruning, workspace for final verification. Doctests are opt-in.",
+            &format!(
+                "Run a filter, packages or the workspace. Use affected with touched_paths for fast target pruning, workspace for final verification. Doctests are opt-in. {verdict}"
+            ),
             json!({
                 "mode":{"type":"string","enum":["filter","crate","workspace","affected"]},
                 "filter":string,"packages":strings,"include_doctests":flag,"features":strings,
@@ -80,23 +93,24 @@ static TOOLS: LazyLock<[Value; 7]> = LazyLock::new(|| {
             r#"Prefer rust_context over rg/grep for compiler-resolved Rust navigation via rust-analyzer: callers (references), implementations, definitions and types (symbol), outlines, API search, macro expansion, effects and rename. No column counting: pass symbol ("Handler" or "Config::secret") with optional file and line, or exact 1-based file + line + col. Batch read-only lookups with kind: "batch", queries: [...]. Rename previews edits unless apply=true."#,
             json!({
                 "kind":{"type":"string","enum":["outline","search_api","symbol","references","implementations","expand_macro","rename","effects","batch"],
-                        "description":"Use path for outline, query for search_api, queries for batch, and symbol or an exact source position for other operations."},
+                        "description":"Use file for outline (path is an alias), query for search_api, queries for batch, and symbol or an exact source position for other operations."},
                 "queries":{"type":"array","minItems":1,"maxItems":MAX_CONTEXT_BATCH,
                     "items":{"type":"object","required":["kind"],"additionalProperties":false,
                         "properties":{
-                            "kind":{"type":"string","enum":["outline","search_api","symbol","references","implementations","expand_macro","effects"]},
-                            "symbol":nonempty,"file":nonempty,"line":coordinate,"col":coordinate,
-                            "path":nonempty,"query":nonempty,"include_deps":flag,"limit":number
+                            "kind":{"type":"string","enum":["outline","search_api","symbol","references","implementations","expand_macro","effects"],
+                                    "description":"Use file for outline (path is an alias) and query for search_api."},
+                            "symbol":nonempty,"file":context_file,"line":coordinate,"col":coordinate,
+                            "path":outline_path,"query":nonempty,"include_deps":flag,"limit":number
                         }
                     }
                 },
                 "symbol":{"type":"string","minLength":1,"description":"Name or qualified name (e.g. Handler or Config::secret) for symbol, references, implementations, expand_macro, rename or effects. Add file and optionally line to disambiguate."},
-                "file":{"type":"string","minLength":1,"description":"Rust file to narrow a symbol lookup or supply an exact position. Effects also accepts a file alone."},
+                "file":context_file,
                 "line":{"type":"integer","minimum":1,"description":"1-based line in file. With symbol, no col is needed."},
                 "col":{"type":"integer","minimum":1,"description":"1-based character column for an exact position; requires file and line. Omit for symbol lookups by name."},
                 "new_name":{"type":"string","minLength":1,"description":"Required for rename only: the replacement identifier."},
                 "apply":{"type":"boolean","default":false,"description":"Rename only: set true to write edits after reviewing the preview."},
-                "path":nonempty,"query":nonempty,"include_deps":flag,"limit":number
+                "path":outline_path,"query":nonempty,"include_deps":flag,"limit":number
             }),
             &["kind"],
         ),
@@ -108,7 +122,9 @@ static TOOLS: LazyLock<[Value; 7]> = LazyLock::new(|| {
         ),
         tool(
             "rust_verify",
-            "Discover Miri candidates and existing harnesses by package, or run one L4 kind. For run, target is a test filter (miri/sanitizer), mutation regex (mutants) or harness name (harness).",
+            &format!(
+                "Discover Miri candidates and existing harnesses by package, or run one L4 kind. For run, target is a test filter (miri/sanitizer), mutation regex (mutants) or harness name (harness). {verdict}"
+            ),
             json!({
                 "action":{"type":"string","enum":["discover","run"]},
                 "kind":{"type":"string","enum":["miri","sanitizer","mutants","harness"],"description":"Required for run only."},
@@ -734,6 +750,14 @@ mod tests {
                 "rust_docs",
             ]
         );
+        for tool in [&tools[1], &tools[2], &tools[5]] {
+            assert!(
+                tool["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("isError: true")
+            );
+        }
         let check = &tools[1]["inputSchema"]["properties"];
         assert_eq!(check["retry_superseded"]["type"], "boolean");
         assert_eq!(check["retry_superseded"]["default"], true);
@@ -795,6 +819,19 @@ mod tests {
             ])
         );
         assert_eq!(fields.as_object().unwrap().len(), 9);
+        for schema in [context, fields] {
+            for key in ["kind", "file", "path"] {
+                assert!(
+                    schema[key]["description"]
+                        .as_str()
+                        .unwrap()
+                        .contains("outline")
+                );
+            }
+            for key in ["file", "path"] {
+                assert_eq!(schema[key]["minLength"], 1);
+            }
+        }
         for key in [
             "symbol",
             "file",
@@ -1015,6 +1052,41 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn context_outline_accepts_one_nonempty_file_or_path_and_sends_path() {
+        for key in ["file", "path"] {
+            let query = json!({"kind":"outline",(key):"src/lib.rs"});
+            let (single, _) = tool_request("rust_context", query.clone(), None).unwrap();
+            assert_eq!(single.method, "context.outline");
+            assert_eq!(single.params["path"], "src/lib.rs");
+            assert!(single.params.get("file").is_none());
+
+            let args = json!({"kind":"batch","queries":[query]});
+            let (batch, _) = tool_request("rust_context", args, None).unwrap();
+            assert_eq!(batch.method, "context.batch");
+            assert_eq!(
+                batch.params["queries"],
+                json!([{"kind":"outline","path":"src/lib.rs"}])
+            );
+        }
+        for (query, message) in [
+            (
+                json!({"kind":"outline","file":"a.rs","path":"a.rs"}),
+                "duplicate field",
+            ),
+            (json!({"kind":"outline","file":""}), "must not be empty"),
+            (json!({"kind":"outline","path":""}), "must not be empty"),
+            (json!({"kind":"outline","file":" "}), "must not be empty"),
+            (json!({"kind":"outline","path":" "}), "must not be empty"),
+        ] {
+            let batch = json!({"kind":"batch","queries":[query]});
+            for args in [query, batch] {
+                let err = tool_request("rust_context", args.clone(), None).unwrap_err();
+                assert!(err.to_string().contains(message), "{args}: {err}");
+            }
+        }
     }
 
     #[test]

@@ -330,6 +330,7 @@ pub struct TestsRunResponse {
 pub struct ContextOutlineParams {
     #[serde(flatten)]
     pub ctx: ClientContext,
+    #[serde(rename(deserialize = "file"), alias = "path")]
     pub path: PathBuf,
 }
 
@@ -481,6 +482,7 @@ pub const MAX_CONTEXT_BATCH: usize = 16;
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContextBatchQuery {
     Outline {
+        #[serde(rename(deserialize = "file"), alias = "path")]
         path: PathBuf,
     },
     SearchApi {

@@ -14,7 +14,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -44,8 +44,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 walkdir = "2"
 
-erythro-protocol = { version = "0.7.1", path = "crates/erythro-protocol" }
-erythro-cargo = { version = "0.7.1", path = "crates/erythro-cargo" }
-erythro-lsp = { version = "0.7.1", path = "crates/erythro-lsp" }
-erythro-docs = { version = "0.7.1", path = "crates/erythro-docs" }
-erythro-daemon = { version = "0.7.1", path = "crates/erythro-daemon" }
+erythro-protocol = { version = "0.7.2", path = "crates/erythro-protocol" }
+erythro-cargo = { version = "0.7.2", path = "crates/erythro-cargo" }
+erythro-lsp = { version = "0.7.2", path = "crates/erythro-lsp" }
+erythro-docs = { version = "0.7.2", path = "crates/erythro-docs" }
+erythro-daemon = { version = "0.7.2", path = "crates/erythro-daemon" }

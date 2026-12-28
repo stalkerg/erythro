@@ -2,6 +2,24 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.7.2] - 2026-12-28
+
+### Added
+
+- **Related-span labels in compact `rust_check` diagnostics**: `rel` entries now preserve meaningful `related_spans[].label` text (`file:line:col | label`, capped at 160 chars) so async/`!Send`/borrow/trait-bound errors are actionable without a second `full: true` call.
+- **Explicit `doc_count: 0` on empty doctest runs**: `TestSummary.doc_count` records completed doctest observations from `cargo test --doc`; compact `rust_test` emits `"doc_count": 0` when `include_doctests: true` executed and observed zero doctests (while keeping green doctest payloads within the 120-byte budget).
+- **Multiplicity `"n"` on collapsed compact diagnostics**: when multiple distinct diagnostics project to the same compact entry, `diags` reports `"n": <count>` so `summary.errors` matches visible items transparently.
+
+### Fixed
+
+- **Manifestless monorepo root guard**: directories without `Cargo.toml` (such as polyglot monorepo roots under a trusted `--dir` prefix) no longer start recursive watchers, semantic prewarm, or speculative checks; instead `erythro` returns an actionable error listing discovered child Cargo project roots (`services/...`, `libs/...`). Non-Cargo `docs.capabilities`, `trust --dir`, and `--untrust` remain unaffected.
+- **Duplicate `--all-targets` L2 diagnostics**: `erythro-cargo` deduplicates exact structural duplicate compiler messages in first-seen order before caching and limiting.
+- **Unified `file` parameter for `rust_context` `outline`**: `outline` (single and `batch`) now accepts `file` in addition to `path` (keeping `path` on the daemon wire for compatibility and rejecting duplicates).
+
+### Changed
+
+- **MCP verdict guidance & internal DRY/KISS cleanup**: clarified `isError: true` verification semantics in `rust_check`/`rust_test`/`rust_verify` descriptions and `SKILL.md`, replaced hand-rolled TOML parsers with workspace `toml_edit`, unified isolated process & host tool discovery in `erythro-protocol::host`, and split large CLI/daemon modules.
+
 ## [0.7.1] - 2026-12-28
 
 ### Added

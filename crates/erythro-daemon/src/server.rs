@@ -104,6 +104,7 @@ impl Coordinator {
         root: PathBuf,
         ctx: &ClientContext,
     ) -> Result<Arc<Workspace>> {
+        // A trusted prefix authorizes its Cargo roots, not the whole directory tree.
         verify_workspace_root(&root).await?;
         let tree = self.tree(root);
         let trusted = self.trust.lock().await.is_trusted(&tree.root);
@@ -274,7 +275,7 @@ impl Coordinator {
             });
         }
         let root = discover_root(&p.ctx).await?;
-        // Revocation must still work for old, now-invalid member grants.
+        // Revocation must still work after a manifest is deleted or a package joins a workspace.
         if p.trusted {
             verify_workspace_root(&root).await?;
         }

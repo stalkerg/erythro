@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "erythro"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "erythro-cargo"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "erythro-daemon"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "erythro-docs"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "async-trait",
  "blake3",
@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "erythro-lsp"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "erythro-protocol"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "async-trait",
  "blake3",

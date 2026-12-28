@@ -101,6 +101,7 @@ pub(super) async fn with_hooks(
             if log.exit_code != Some(0) {
                 return Ok(Step {
                     tests: Vec::new(),
+                    doc_count: None,
                     error: Some(failure("setup", &log)),
                     log,
                     unsupported: false,

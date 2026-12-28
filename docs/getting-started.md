@@ -167,6 +167,10 @@ targets the occurrence on that line. The MCP equivalent is
 `rust_context {"kind":"references","symbol":"secret","file":"src/config.rs","line":42}`.
 Check `at` (full: `resolved`) for the source position erythro used.
 
+For a file outline, use `rust_context {"kind":"outline","file":"src/lib.rs"}`.
+In both single and batch queries, `path` is an alias for `file` on `outline`;
+pass only one.
+
 If you already know the position, `erythro context symbol FILE LINE COL`
 still works; `refs`, `impls` and `expand` take the same arguments. Lines and
 character columns start at 1. To inspect effects, use `erythro effects --symbol load`
@@ -247,6 +251,9 @@ Standard library docs need `rust-src` for the active toolchain. Check
 For a final workspace check require `status: "ok"`, `level: "L2"`,
 `auth: true`, `errors: 0`, `scope: "workspace"`, and no `req_rev`, `comp` or
 `err`. Checks restricted to `--lib`, `--bins` or `--tests` are partial.
+In compact diagnostics, `rel` shows related spans as `file:line:col | label`
+or just `file:line` without a distinct label. Identical compact entries
+collapse into one with `n` occurrences. Use `errors` and `warnings` for totals.
 If the first nonempty replacement in `fix` differs in location or extent
 from the primary span, `fix_at` gives its range. Use `--full` for all spans,
 fixes and job IDs.
@@ -270,6 +277,10 @@ exploratory step with `&&` as if it were a final pass. Before committing:
 erythro check --workspace --wait-ms 120000
 erythro test --mode workspace --doctests
 ```
+
+With `--doctests` (MCP `include_doctests: true`), compact `doc_count: 0` means
+the doctest stage ran but found no cases. Otherwise, `doctests: true` marks
+observed cases and `doc_passed: false` means none passed.
 
 For focused tests, try `erythro test --mode filter -p erythro --filter verify`.
 For faster iteration, try `erythro test --mode affected --touched tests/parse.rs --linker auto`
@@ -441,6 +452,10 @@ Once authorized, ask for `rust_check` with `{"command":"check"}` or
 `full`; no open-session call is required. When the server starts outside
 the project, pass an absolute `root` on each call, or configure
 `["mcp", "--root", "/absolute/path/to/worktree"]` as its arguments.
+
+`rust_check`, `rust_test` and `rust_verify` set `isError: true` for a failed or
+incomplete verification verdict. Read the JSON diagnostics or results to see
+what failed or remains unchecked. Don't assume the tool crashed.
 
 ## 5. Install the agent skill
 

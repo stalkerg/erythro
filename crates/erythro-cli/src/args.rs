@@ -765,7 +765,10 @@ pub(crate) enum Context {
     #[serde(skip)]
     Batch(Batch),
     /// List declarations in a Rust source file.
-    Outline { path: PathBuf },
+    Outline {
+        #[serde(rename(deserialize = "file"), alias = "path")]
+        path: PathBuf,
+    },
     /// Search symbols, including locked dependencies by default.
     #[command(name = "search")]
     SearchApi {

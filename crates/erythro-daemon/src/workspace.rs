@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use erythro_protocol::*;
 use tokio::sync::{Mutex, RwLock};
 
@@ -256,8 +256,53 @@ fn docs_paths(root: &Path, dirty: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     paths
 }
 
+async fn has_cargo_manifest(root: &Path) -> bool {
+    tokio::fs::metadata(root.join("Cargo.toml"))
+        .await
+        .is_ok_and(|m| m.is_file())
+}
+
+fn missing_manifest_error(root: &Path) -> anyhow::Error {
+    let children = find_child_cargo_roots(root, 3, 6);
+    if !children.is_empty() {
+        let examples = children
+            .iter()
+            .map(|path| format!("{path:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return anyhow!(
+            "No Cargo.toml found at {}. Pass root (e.g. {examples}). File paths are relative to the selected root.",
+            root.display()
+        );
+    }
+    // An explicit --root can point inside a package. Keep the workspace
+    // hint in that case, but never open or grant trust to the parent.
+    if let Some(package) = root
+        .ancestors()
+        .take_while(|dir| !dir.join(".git").exists())
+        .filter_map(Path::parent)
+        .find(|dir| dir.join("Cargo.toml").is_file())
+        && let Ok(actual) = discover_cargo_workspace_root(package, false)
+    {
+        return anyhow!(
+            "No Cargo.toml found at {}. Review the workspace and use --root {} for trust and subsequent commands",
+            root.display(),
+            actual.display()
+        );
+    }
+    anyhow!(
+        "No Cargo.toml found at {} or its ancestors. Run inside a Cargo workspace or pass root.",
+        root.display()
+    )
+}
+
 /// Never run Cargo (including rustup proxies) to decide whether to grant trust.
 pub(crate) async fn verify_workspace_root(root: &Path) -> Result<()> {
+    // Discovery falls back to the starting directory when it finds no manifest.
+    if !has_cargo_manifest(root).await {
+        let root = root.to_owned();
+        return Err(tokio::task::spawn_blocking(move || missing_manifest_error(&root)).await?);
+    }
     let actual = cargo_root(root, false).await?;
     ensure!(
         root == actual,
@@ -268,14 +313,10 @@ pub(crate) async fn verify_workspace_root(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Unlike a trust request, a capability probe outside Cargo has no root.
+/// A capability probe outside Cargo can still report self-capabilities.
 pub(crate) async fn discover_cargo_root(ctx: &ClientContext) -> Option<PathBuf> {
     let root = discover_root(ctx).await.ok()?;
-    tokio::fs::metadata(root.join("Cargo.toml"))
-        .await
-        .ok()?
-        .is_file()
-        .then_some(root)
+    has_cargo_manifest(&root).await.then_some(root)
 }
 
 /// Discovery must be filesystem-only: CargoBackend::resolve_workspace_root may

@@ -68,6 +68,43 @@ async fn unattributed_edits_require_a_successful_open_document_refresh() {
 }
 
 #[tokio::test]
+async fn outline_accepts_file_or_path_but_not_both_in_single_and_batch_queries() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    let file = "src/lib.rs";
+    for key in ["file", "path"] {
+        let single = c.call("context.outline", json!({key: file})).await;
+        let batch = c
+            .call(
+                "context.batch",
+                json!({"queries": [{"kind": "outline", key: file}]}),
+            )
+            .await;
+        let entry = &batch["results"][0];
+        assert_eq!(entry["ok"], true);
+        assert_eq!(entry["target"], file);
+        assert_eq!(entry["result"], single);
+    }
+    for (method, params) in [
+        ("context.outline", json!({"file": file, "path": file})),
+        (
+            "context.batch",
+            json!({"queries": [{"kind": "outline", "file": file, "path": file}]}),
+        ),
+    ] {
+        let err = c.rpc(method, params).await.error.unwrap();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("duplicate field `file`"), "{err:?}");
+    }
+    assert_eq!(
+        fixture.mock.take_semantic_calls(),
+        vec![json!(["outline", file]); 4]
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn context_batch_shares_one_barrier_and_matches_single_queries_in_order() {
     let mut fixture = Fixture::launch(NO_SPECULATION).await;
     let c = &fixture.client;
@@ -777,9 +814,7 @@ async fn context_paths_cannot_escape_the_workspace_even_during_sync() {
             "context.rename",
             "effects.inspect",
         ] {
-            let params = json!({
-                "path":file, "file":file, "line":1, "col":4, "new_name":"renamed"
-            });
+            let params = json!({"file":file, "line":1, "col":4, "new_name":"renamed"});
             let error = c.rpc(method, params).await.error.unwrap();
             assert!(error.message.contains(expected), "{method}: {error:?}");
         }
@@ -1155,7 +1190,7 @@ async fn semantic_calls_are_causal_provisional_and_never_block_cached_l2() {
     assert!(fixture.mock.sync.lock().unwrap()[0].contains(&PathBuf::from("src/lib.rs")));
 
     c.edit("navigation");
-    let params = json!({"path":"src/lib.rs","query":"abc","file":"src/lib.rs","line":1,"col":2});
+    let params = json!({"query":"abc","file":"src/lib.rs","line":1,"col":2});
     for method in [
         "context.outline",
         "context.search_api",

@@ -23,7 +23,7 @@ use `full: true` / `--full` for raw results or CLI `--pretty` for humans.
 | Crates, toolchain, jobs, trust | `rust_workspace` action: `overview`, `status`, `trust` | `erythro overview`, `erythro status`, `erythro trust [--dir PATH] [--untrust]` |
 | Callers and uses (not `rg`) | `rust_context { kind: "references", symbol: "Config::secret" }` | `erythro context refs --symbol Config::secret` |
 | Definitions, types, impls, macros | `rust_context` kind: `symbol`, `implementations`, `expand_macro` with `symbol` | `erythro context {symbol,impls,expand} --symbol NAME` |
-| Outline or find a name | `rust_context`: `outline` + `path`; `search_api` + `query` | `erythro context outline PATH`; `erythro context search QUERY` |
+| Outline or find a name | `rust_context`: `outline` + `file` (alias `path`); `search_api` + `query` | `erythro context outline PATH`; `erythro context search QUERY` |
 | Up to 16 read-only lookups; check each `ok` | `rust_context { kind: "batch", queries: [...] }` | `erythro context batch symbol:Config refs:Config::secret` |
 | Preview rename | `rust_context { kind: "rename", symbol: "old", new_name: "new" }` | `erythro context rename --symbol old --to new` |
 | Effects | `rust_context { kind: "effects", symbol: "load" }` | `erythro effects --symbol load` |
@@ -51,10 +51,11 @@ use `full: true` / `--full` for raw results or CLI `--pretty` for humans.
 
 ## Verify and interpret results
 
-- On the next check or test, pass **all** edited paths (including manifests and build inputs) in
-  `touched_paths` (repeat `--touched PATH`).
+- `rust_check`, `rust_test` and `rust_verify` set `isError: true` for failed or incomplete verdicts. Read the JSON; don't assume a tool crash.
+- Pass **all** edited paths (including manifests and build inputs) to the next check or test in `touched_paths` (repeat `--touched PATH`).
 - For noisy edits use the previous `rev` as `diff_from_revision` with `limit` (`--diff-from REV --limit 10`).
   Empty diffs and truncated lists do not certify a build. `fix_at` gives the edit range when it differs from the primary span.
+  `rel` lists related locations and labels; `n` counts occurrences of a repeated compact diagnostic.
 - Final workspace check: require `status: "ok"`, `level: "L2"`, `auth: true`, `errors: 0`, `scope: "workspace"`
   and no `err`, `req_rev` or `comp`. L1 is provisional. Packages and `--lib`/`--bins`/`--tests` are partial.
   Check and Clippy differ. Match CI features, `target_kinds`, `target_triple` (`--target`) and warning policy.
@@ -68,8 +69,9 @@ use `full: true` / `--full` for raw results or CLI `--pretty` for humans.
   `complete: false`, `ok: false` and nonzero exit even if selected tests pass. `no_matches: true` is never a pass.
   For faster iteration try `--linker auto` (`linker: "auto"`).
 - **Before committing**, run `erythro test --mode workspace --doctests` (`rust_test`: `mode: "workspace"`,
-  `include_doctests: true`) without filters, `extra_args` or linker/codegen overrides. Require `ok` and `complete`; check counts,
-  failures (`bin` + `test`) and timeouts. `doctests: true` means observed; `doc_passed: false` means none passed.
+  `include_doctests: true`) without filters, `extra_args` or linker/codegen overrides. Require `ok` and `complete`.
+  Check counts, failures (`bin` + `test`) and timeouts. `doc_count: 0` means the doctest stage ran but found none.
+  `doctests: true` means doctests were observed; `doc_passed: false` means none passed.
 - Scope L4 by package, target and timeout. See `erythro docs --self` and `erythro verify --help` for Miri,
   sanitizers, mutants and harnesses (proptest, loom, kani). Only `passed` verifies the target, never `no_targets`.
   Preserve findings, seeds and counterexamples. Report install hints; ask before installing tools.

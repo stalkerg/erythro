@@ -120,7 +120,11 @@ impl CargoOutput {
     fn line(&mut self, line: &str) {
         match serde_json::from_str::<CargoEvent>(line) {
             Ok(CargoEvent::CompilerMessage { message }) => {
-                self.diagnostics.push(message.diagnostic())
+                // --all-targets can report the same diagnostic for a target and its test build.
+                let diagnostic = message.diagnostic();
+                if !self.diagnostics.contains(&diagnostic) {
+                    self.diagnostics.push(diagnostic);
+                }
             }
             Ok(CargoEvent::BuildFinished { success }) => self.finished = Some(success),
             Ok(CargoEvent::Other) => {}
@@ -227,11 +231,68 @@ mod tests {
         }
     }
 
+    fn type_error() -> serde_json::Value {
+        serde_json::json!({
+            "reason": "compiler-message",
+            "message": {
+                "message": "wrong type", "level": "error", "code": {"code": "E0308"},
+                "spans": [
+                    {"file_name": "b.rs", "line_start": 1, "line_end": 2,
+                     "column_start": 3, "column_end": 4, "label": "declared here"},
+                    {"file_name": "a.rs", "line_start": 5, "line_end": 6,
+                     "column_start": 7, "column_end": 8, "label": "expected u8", "is_primary": true}
+                ],
+                "children": [{
+                    "level": "help", "message": "try this",
+                    "spans": [{"file_name": "a.rs", "line_start": 5, "line_end": 6,
+                               "column_start": 7, "column_end": 8, "is_primary": true,
+                               "suggested_replacement": "42"}]
+                }]
+            }
+        })
+    }
+
+    #[test]
+    fn deduplicates_identical_diagnostics_across_targets() {
+        let mut output = CargoOutput::default();
+        let mut message = type_error();
+        let line = message.to_string();
+        output.line(&line);
+        output.line(&line);
+        assert_eq!(output.diagnostics.len(), 1);
+
+        message["profile"] = serde_json::json!({"test": true});
+        output.line(&message.to_string());
+        assert_eq!(output.diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn preserves_distinct_spans_and_fixes_in_first_seen_order() {
+        let message = type_error();
+        let line = message.to_string();
+        for (path, value) in [
+            ("/spans/1/column_start", 6.into()),
+            ("/spans/1/label", "expected u16".into()),
+            ("/spans/0/label", "defined here".into()),
+            ("/children/0/spans/0/suggested_replacement", "43".into()),
+        ] {
+            let mut other = message.clone();
+            *other["message"].pointer_mut(path).unwrap() = value;
+            let mut output = CargoOutput::default();
+            output.line(&line);
+            let first = output.diagnostics[0].clone();
+            output.line(&other.to_string());
+            output.line(&line);
+            assert_eq!(output.diagnostics.len(), 2, "{path}");
+            assert_eq!(output.diagnostics[0], first, "{path}");
+        }
+    }
+
     #[test]
     fn parses_secondary_spans_and_child_suggestions() {
         let mut output = CargoOutput::default();
         output.line(r#"{"reason":"compiler-artifact","target":{}}"#);
-        output.line(r#"{"reason":"compiler-message","message":{"message":"wrong type","level":"error","code":{"code":"E0308"},"spans":[{"file_name":"b.rs","line_start":1,"line_end":2,"column_start":3,"column_end":4,"label":"declared here"},{"file_name":"a.rs","line_start":5,"line_end":6,"column_start":7,"column_end":8,"is_primary":true}],"children":[{"level":"help","message":"try this","spans":[{"file_name":"a.rs","line_start":5,"line_end":6,"column_start":7,"column_end":8,"is_primary":true,"suggested_replacement":"42"}]}]}}"#);
+        output.line(&type_error().to_string());
         let result = output.result(log(101), false, 1);
         assert_eq!(result.status, DiagnosticStatus::Failed);
         assert!(result.build_error.is_none());

@@ -106,10 +106,10 @@ fn test_and_context_mapping() {
         rpc("context search Foo --include-deps=false").params["include_deps"],
         false
     );
-    assert_eq!(
-        rpc("context outline src/lib.rs").params["path"],
-        "src/lib.rs"
-    );
+    let outline = rpc("context outline src/lib.rs");
+    assert_eq!(outline.method, "context.outline");
+    assert_eq!(outline.params["path"], "src/lib.rs");
+    assert!(outline.params.get("file").is_none());
     assert!(Cli::try_parse_from(["erythro", "context", "symbol", "lib.rs", "0", "1"]).is_err());
 }
 
@@ -151,7 +151,12 @@ fn context_batch_shorthand_preserves_order_names_and_aliases() {
 
 #[test]
 fn context_batch_json_and_stdin_accept_structured_queries() {
-    let data = r#"[{"kind":"references","file":"my lib.rs","line":2,"col":9,"limit":3},{"kind":"search_api","query":"Foo","include_deps":false}]"#;
+    let data = r#"[
+        {"kind":"references","file":"my lib.rs","line":2,"col":9,"limit":3},
+        {"kind":"search_api","query":"Foo","include_deps":false},
+        {"kind":"outline","file":"a.rs"},
+        {"kind":"outline","path":"b.rs"}
+    ]"#;
     let cli =
         Cli::try_parse_from(["erythro", "context", "batch", "--json", data, "--pretty"]).unwrap();
     assert!(cli.pretty);
@@ -164,6 +169,8 @@ fn context_batch_json_and_stdin_accept_structured_queries() {
     assert_eq!(q[0]["col"], 9);
     assert_eq!(q[0]["limit"], 3);
     assert_eq!(q[1]["include_deps"], false);
+    assert_eq!(q[2], json!({"kind":"outline","path":"a.rs"}));
+    assert_eq!(q[3], json!({"kind":"outline","path":"b.rs"}));
     let Command::Context(Context::Batch(batch)) = parse("context batch --stdin").command else {
         panic!("expected batch");
     };
@@ -202,6 +209,9 @@ fn context_batch_requires_exactly_one_source_and_valid_read_only_lookups() {
         "refs:x outline:",
         "search:",
         "effects:",
+        r#"--json [{"kind":"outline","file":""}]"#,
+        r#"--json [{"kind":"outline","path":""}]"#,
+        r#"--json [{"kind":"outline","file":"a.rs","path":"b.rs"}]"#,
         r#"--json [{"kind":"symbol","symbol":"x","line":1}]"#,
         r#"--json [{"kind":"references","file":"a.rs","line":1,"col":0}]"#,
         r#"--json [{"kind":"rename","symbol":"x","new_name":"y"}]"#,

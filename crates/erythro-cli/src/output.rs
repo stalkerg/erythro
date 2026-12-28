@@ -1,5 +1,5 @@
 //! Agent JSON projections and optional human summaries of validated RPC results.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt::Write;
 
 use anyhow::{Context as _, Result, bail};
@@ -251,11 +251,9 @@ fn diagnostic(d: Diagnostic) -> Value {
         .as_ref()
         .map(|s| format!("{}:{}:{}", s.file, s.line_start, s.col_start))
         .or(d.file);
-    let label = d
-        .span
-        .as_ref()
-        .and_then(|s| s.label.as_ref())
-        .filter(|&label| label != &d.message);
+    let primary = d.span.as_ref().and_then(|s| s.label.as_deref());
+    let label = primary.filter(|&label| label != d.message);
+    let primary_label = primary.map(str::trim);
     let sev = match d.severity {
         DiagnosticSeverity::Error => "err",
         DiagnosticSeverity::Warning => "warn",
@@ -263,12 +261,28 @@ fn diagnostic(d: Diagnostic) -> Value {
         DiagnosticSeverity::Help => "help",
     };
     let mut seen = HashSet::new();
-    let rel: Vec<_> = d
-        .related_spans
-        .into_iter()
-        .map(|s| format!("{}:{}", s.file, s.line_start))
-        .filter(|at| seen.insert(at.clone()))
-        .collect();
+    let mut rel = Vec::new();
+    for s in &d.related_spans {
+        let label = s
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && *l != d.message && Some(*l) != primary_label);
+        // Compare full labels before shortening them. Unlabeled spans identify only a line.
+        let key = (&s.file, s.line_start, label.map(|l| (s.col_start, l)));
+        if seen.insert(key) {
+            rel.push(match label {
+                Some(l) => format!(
+                    "{}:{}:{} | {}",
+                    s.file,
+                    s.line_start,
+                    s.col_start,
+                    excerpt(l, 160)
+                ),
+                None => format!("{}:{}", s.file, s.line_start),
+            });
+        }
+    }
     let ctx = d.semantic_context.map(|c| {
         sparse(json!({
             "sym":c.enclosing_symbol, "types":c.involved_types, "sigs":c.conflicting_signatures,
@@ -344,9 +358,13 @@ fn diagnostics(r: DiagnosticsGetResponse) -> Value {
         ) {
             out["job"] = json!(r.job_id);
         }
+        if r.diagnostics.is_empty() {
+            return sparse(out);
+        }
         // Keep counts from the full result, not from a filtered or deduplicated view.
-        let mut seen = HashSet::new();
-        let mut diags = Vec::new();
+        let mut boilerplate = HashSet::new();
+        let mut indices = HashMap::<Value, usize>::new();
+        let mut diags = Vec::<Value>::new();
         for d in r.diagnostics {
             if d.severity == DiagnosticSeverity::Error
                 && let Some(code) = &d.code
@@ -355,11 +373,23 @@ fn diagnostics(r: DiagnosticsGetResponse) -> Value {
                 // visible error code. Keep notes with spans, fixes or context.
                 let msg =
                     format!("For more information about this error, try `rustc --explain {code}`.");
-                seen.insert(json!({"sev":"note", "msg":msg}));
+                boilerplate.insert(json!({"sev":"note", "msg":msg}));
             }
             let item = diagnostic(d);
-            if seen.insert(item.clone()) {
-                diags.push(item);
+            if item["sev"] == "note" && boilerplate.contains(&item) {
+                continue;
+            }
+            match indices.entry(item) {
+                Entry::Vacant(entry) => {
+                    let idx = diags.len();
+                    diags.push(entry.key().clone());
+                    entry.insert(idx);
+                }
+                Entry::Occupied(entry) => {
+                    let diag = &mut diags[*entry.get()];
+                    let count = diag["n"].as_u64().unwrap_or(1) + 1;
+                    diag["n"] = json!(count);
+                }
             }
         }
         out["diags"] = Value::Array(diags);
@@ -488,6 +518,8 @@ fn test_run(r: TestsRunResponse, ok: bool) -> Value {
         if !doc_passed {
             out["doc_passed"] = json!(false);
         }
+    } else if s.doc_count == Some(0) {
+        out["doc_count"] = json!(0);
     }
     out["failures"] = Value::Array(failures);
     sparse(out)
@@ -651,6 +683,9 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
             )?;
             if r.no_matches {
                 writeln!(text, "No tests matched filter")?;
+            }
+            if r.summary.doc_count == Some(0) {
+                writeln!(text, "Doctests: 0 observed")?;
             }
             if let Some(selection) = r.selection_reason {
                 writeln!(text, "Selection: {selection}")?;

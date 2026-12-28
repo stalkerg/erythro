@@ -142,6 +142,7 @@ async fn accelerators(
 
 struct Step {
     tests: Vec<TestCaseResult>,
+    doc_count: Option<usize>,
     error: Option<BuildErrorInfo>,
     log: BuildLogRecord,
     unsupported: bool,
@@ -150,6 +151,7 @@ struct Step {
 impl Step {
     fn merge_docs(&mut self, docs: Self) {
         self.tests.extend(docs.tests);
+        self.doc_count = docs.doc_count;
         self.error = docs.error;
         self.log.command.push('\n');
         self.log.command.push_str(&docs.log.command);
@@ -280,8 +282,15 @@ async fn run_step(
     }
     let error = (malformed || locked || (log.exit_code != Some(0) && !test_failure))
         .then(|| build_error(&log, locked));
+    // Count before merging. Failed cases count, but a build error or signal can leave partial output.
+    let doc_count = (stage == Stage::Doctest
+        && req.include_doctests
+        && error.is_none()
+        && log.exit_code.is_some())
+    .then_some(tests.len());
     Ok(Step {
         tests,
+        doc_count,
         error,
         log,
         unsupported,
@@ -360,6 +369,7 @@ pub(crate) async fn run_l3(
 
     let mut summary = TestSummary {
         duration_ms: job.elapsed_ms(),
+        doc_count: step.doc_count,
         ..Default::default()
     };
     for case in &step.tests {
