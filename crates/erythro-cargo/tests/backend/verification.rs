@@ -25,6 +25,93 @@ impl Sandbox {
 }
 
 #[tokio::test]
+async fn cargo_tools_and_hooks_do_not_inherit_daemon_secrets() -> Result<()> {
+    const SECRET: &str = "ERYTHRO_LEAK_TEST_SECRET";
+    let mut s = Sandbox::new()?;
+    if std::env::var_os("ERYTHRO_ENV_TEST_CHILD").is_none() {
+        // Spawn a fresh test process rather than mutate the parallel test runner's env.
+        for tool in ["cargo", "rustc", "rustup", "hook"] {
+            s.script(
+                tool,
+                r#"
+                test -n "$HOME" || exit 20
+                test -z "$RUSTC_WRAPPER$CARGO_BUILD_TARGET$ERYTHRO_ENV_TEST_CHILD" || exit 21
+                echo "$1:${ERYTHRO_LEAK_TEST_SECRET-unset}" >> events
+                case "$1" in
+                    locate-project) echo "$PWD/Cargo.toml" ;;
+                    -vV) printf 'rustc test\ncommit-hash: test\nhost: test-host\n' ;;
+                    --print) echo "$PWD" ;;
+                    check) echo '{"reason":"build-finished","success":true}' ;;
+                    run) echo 'host: test-host' ;;
+                    +nightly) echo 'test smoke ... ok' ;;
+                esac
+            "#,
+            )?;
+        }
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "verification::cargo_tools_and_hooks_do_not_inherit_daemon_secrets",
+            ])
+            .env("PATH", s.base.join("cargo/bin"))
+            .env("ERYTHRO_ENV_TEST_CHILD", "1")
+            .env(SECRET, "1")
+            .env("RUSTC_WRAPPER", "wrong-wrapper")
+            .env("CARGO_BUILD_TARGET", "wrong-target")
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return Ok(());
+    }
+
+    assert_eq!(std::env::var(SECRET)?, "1");
+    s.cargo.resolve_workspace_root(&s.root).await?;
+    s.cargo.resolve_toolchain(&s.root, &s.env).await?;
+    let mut check = s.check();
+    check.env.remove("PATH"); // Fall back to host PATH, not the whole host env.
+    let result = s.cargo.run_l2(check.clone(), no_cancel()).await?;
+    assert_eq!(result.status, DiagnosticStatus::Ok);
+    check.env.insert(SECRET.into(), "client".into());
+    s.cargo.run_l2(check, no_cancel()).await?;
+    let verify = s
+        .cargo
+        .run_l4(s.verify(VerifyKind::Sanitizer), no_cancel())
+        .await?;
+    assert_eq!(verify.status, VerifyStatus::Passed, "{:?}", verify.log);
+    let events = s.root.join("events");
+    assert_eq!(
+        fs::read_to_string(&events)?,
+        "locate-project:unset\n-vV:unset\n--print:unset\ncheck:unset\ncheck:client\nrun:unset\n+nightly:unset\n"
+    );
+
+    for (project, client, expected) in [
+        (false, false, "unset"),
+        (true, false, "project"),
+        (true, true, "client"),
+    ] {
+        fs::write(&events, "")?;
+        let mut cfg = "[test]\nsetup=['hook', 'setup']\nteardown=['hook', 'teardown']\n".to_owned();
+        if project {
+            cfg.push_str("[test.env]\nERYTHRO_LEAK_TEST_SECRET='project'\n");
+        }
+        fs::write(s.root.join(".erythro.toml"), cfg)?;
+        let mut req = s.tests();
+        if client {
+            req.env.insert(SECRET.into(), "client".into());
+        }
+        let run = s.cargo.run_l3(req, no_cancel()).await?;
+        assert!(run.build_error.is_none(), "{:?}", run.log);
+        assert_eq!(
+            fs::read_to_string(&events)?,
+            format!("setup:{expected}\ntest:{expected}\nteardown:{expected}\n")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn discovery_reuses_graph_but_scans_current_sources_and_member_dependencies() -> Result<()> {
     let s = Sandbox::new()?;
     let discover = |packages| s.cargo.discover_verifiers(&s.root, &s.env, packages);
@@ -243,6 +330,47 @@ async fn cargo_runs_only_discovered_harnesses_and_uses_separate_artifacts() -> R
     assert_eq!(one.summary.checked, 1);
     assert!(lane.join("proptest/debug").exists() && lane.join("loom/debug").exists());
     assert!(!s.root.join("target").exists() && !s.base.join("wrong-build").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn disabled_qualified_harness_cannot_be_certified_by_an_ordinary_test() -> Result<()> {
+    let s = Sandbox::new()?;
+    let tests = s.root.join("crates/core/tests");
+    fs::create_dir_all(&tests)?;
+    fs::write(
+        tests.join("modules.rs"),
+        r#"
+            #[cfg(any())]
+            mod prop { proptest! { fn roundtrip() {} } }
+            mod unit { #[test] fn roundtrip() {} }
+            mod otherprop { #[test] fn roundtrip() {} }
+            #[cfg(loom)]
+            mod tests { #[test] fn no_deadlock() {} }
+        "#,
+    )?;
+    let mut req = s.verify(VerifyKind::Harness);
+    req.params.packages = vec!["core".into()];
+    for target in [None, Some("roundtrip"), Some("prop::roundtrip")] {
+        req.params.target = target.map(str::to_owned);
+        let result = s.cargo.run_l4(req.clone(), no_cancel()).await?;
+        assert_eq!(result.status, VerifyStatus::NoTargets, "{:?}", result.log);
+        assert_eq!(result.summary.passed, 0);
+        assert!(result.log.command.ends_with("-- prop::roundtrip"));
+        // Libtest's own substring match accepts otherprop::roundtrip.
+        assert!(
+            result
+                .log
+                .stdout_tail
+                .contains("test otherprop::roundtrip ... ok")
+        );
+    }
+    req.params.target = Some("no_deadlock".into());
+    let loom = s.cargo.run_l4(req, no_cancel()).await?;
+    assert_eq!(loom.status, VerifyStatus::Passed, "{:?}", loom.log);
+    assert!(loom.log.command.ends_with("-- tests::no_deadlock"));
+    assert_eq!(loom.summary.passed, 1);
+    assert!(loom.findings.is_empty());
     Ok(())
 }
 

@@ -10,7 +10,7 @@ use erythro_protocol::{
 
 use crate::cache::Cache;
 use crate::index::{Entry, Index, join};
-use crate::metadata::{Graph, NO_SRC, Package, STD, normalize};
+use crate::metadata::{CrateSpec, Graph, NO_SRC, Package, normalize};
 use crate::parser::{Export, summary};
 
 const COMPACT_DOCS: usize = 2000;
@@ -24,7 +24,7 @@ fn clean(path: &str) -> &str {
 }
 
 pub fn is_std(path: &str) -> bool {
-    STD.contains(&split(clean(path)).0)
+    CrateSpec::parse(split(clean(path)).0).is_std()
 }
 
 // A batch observes one snapshot per package. In particular we do not stat all
@@ -88,8 +88,13 @@ fn resolve(
         // Follow the exact resolved dependency edge, including renamed and
         // version-disambiguated crates. A glob forwards the whole remaining path.
         let mut reexport = parent.unresolved.get(name).cloned();
+        let mut shadowed = reexport.is_some();
         for export in &parent.external {
-            if export.alias.as_deref().is_some_and(|alias| alias != name) {
+            if export
+                .alias
+                .as_deref()
+                .map_or(shadowed, |alias| alias != name)
+            {
                 continue;
             }
             let target = forward(graph, package, export);
@@ -99,13 +104,26 @@ fn resolve(
             if let Some((dep, prefix)) = target {
                 let suffix = if export.alias.is_some() { tail } else { rest };
                 let path = if suffix.is_empty() {
-                    prefix
+                    prefix.clone()
                 } else {
                     join(&prefix, suffix)
                 };
                 match resolve(cache, graph, dep, &path, depth + 1)? {
                     found @ Resolution::Found(..) => return Ok(found),
                     Resolution::Missing { reexport: nested } => reexport = reexport.or(nested),
+                }
+                // An explicit type hides the whole glob subtree, even when a
+                // method is missing. A derive macro (e.g. clap::Parser) need
+                // not resolve as a type, so it cannot hide the glob's trait.
+                if export.alias.is_some()
+                    && !tail.is_empty()
+                    && parent.external.last().is_some_and(|e| e.alias.is_none())
+                    && matches!(
+                        resolve(cache, graph, dep, &prefix, depth + 1)?,
+                        Resolution::Found(..)
+                    )
+                {
+                    shadowed = true;
                 }
             }
         }
@@ -248,11 +266,10 @@ pub fn item(
         note: None,
     };
     let (name, rest) = split(clean(path));
-    let Some(package) = graph.find(&normalize(name)) else {
-        result.suggestions = suggest(
-            &normalize(name),
-            graph.packages.iter().map(|p| p.name.clone()),
-        );
+    let spec = CrateSpec::parse(name);
+    let matches = graph.find(&spec);
+    let Some((package, alternatives)) = matches.split_first() else {
+        result.suggestions = suggest(&spec.name, graph.packages.iter().map(|p| p.name.clone()));
         result.note = Some("Crate not found in this workspace or its locked dependencies.".into());
         return Ok(result);
     };
@@ -260,12 +277,18 @@ pub fn item(
         result.note = Some(NO_SRC.into());
         return Ok(result);
     }
+    // Keep the qualifier or alias in child paths and suggestions, so these
+    // links resolve to the same package when used in another request.
+    let root = match spec.version {
+        Some(version) => format!("{}@{version}", spec.name),
+        None => spec.name,
+    };
     match resolve(cache, graph, package, rest, 0)? {
         Resolution::Found(index, key) => {
             let path = if rest.is_empty() {
-                package.name.clone()
+                root
             } else {
-                join(&package.name, rest)
+                join(&root, rest)
             };
             result.found = true;
             result.item = Some(card(package, path, &index, &index.entries[&key], max, full));
@@ -277,7 +300,7 @@ pub fn item(
                     "Item is re-exported from {target} (possibly macro-generated); try rust_context search_api"
                 ));
             }
-            let candidates = paths(&index, &package.name, "").flat_map(|(path, key)| {
+            let candidates = paths(&index, &root, "", None).flat_map(|(path, key)| {
                 let aliases = index
                     .entries
                     .get(key)
@@ -289,7 +312,28 @@ pub fn item(
                     .collect::<Vec<_>>();
                 std::iter::once(path).chain(aliases)
             });
-            result.suggestions = suggest(&join(&package.name, rest), candidates);
+            result.suggestions = suggest(&join(&root, rest), candidates);
+        }
+    }
+    if package.direct {
+        let mut others: Vec<_> = alternatives
+            .iter()
+            .filter(|p| p.direct && p.info.version != package.info.version)
+            .map(|p| format!("{}@{}", p.info.name, p.info.version))
+            .collect();
+        others.sort_unstable();
+        others.dedup();
+        if !others.is_empty() {
+            let note = result.note.get_or_insert_default();
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str(&format!(
+                "Multiple direct versions match {name}; using {}@{}. Other available versions: {}.",
+                package.info.name,
+                package.info.version,
+                others.join(", ")
+            ));
         }
     }
     Ok(result)
@@ -328,6 +372,7 @@ fn paths<'a>(
     index: &'a Index,
     root: &str,
     start: &'a str,
+    shadowed: Option<&'a HashSet<&'a str>>,
 ) -> impl Iterator<Item = (String, &'a str)> {
     let mut queue = VecDeque::from([(root.to_owned(), start)]);
     let mut visited = HashSet::new();
@@ -337,6 +382,9 @@ fn paths<'a>(
             && let Some(entry) = index.entries.get(key)
         {
             for (name, child) in &entry.children {
+                if key == start && shadowed.is_some_and(|names| names.contains(name.as_str())) {
+                    continue;
+                }
                 queue.push_back((join(&path, name), child.as_str()));
             }
         }
@@ -418,7 +466,7 @@ pub fn search(
     let mut cache = Lookup::new(cache);
     let index = cache.get(package)?;
     let mut best = BTreeMap::new();
-    for (path, key) in paths(&index, &package.name, "") {
+    for (path, key) in paths(&index, &package.name, "", None) {
         let Some(entry) = index.entries.get(key) else {
             continue;
         };
@@ -432,6 +480,10 @@ pub fn search(
         }
         // Avoid pulling in every transitive package during an unscoped search.
         // Explicit aliases can be checked by name before opening the target.
+        if entry.external.is_empty() {
+            continue;
+        }
+        let mut shadowed = HashSet::new();
         for export in &entry.external {
             let Some((dep, prefix)) = forward(graph, package, export) else {
                 continue;
@@ -449,7 +501,17 @@ pub fn search(
             }
             if let Resolution::Found(external, key) = resolve(&mut cache, graph, dep, &prefix, 1)? {
                 // A named export includes the item; a glob includes only its children.
-                for (p, k) in paths(&external, base, &key).skip(usize::from(alias.is_none())) {
+                let hidden = if let Some(name) = &export.alias {
+                    shadowed.insert(name.as_str());
+                    None
+                } else {
+                    shadowed.extend(entry.children.keys().map(String::as_str));
+                    shadowed.extend(entry.unresolved.keys().map(String::as_str));
+                    Some(&shadowed)
+                };
+                for (p, k) in
+                    paths(&external, base, &key, hidden).skip(usize::from(alias.is_none()))
+                {
                     if let Some(entry) = external.entries.get(k)
                         && let Some(candidate) = hit(package, terms, p.clone(), entry)
                     {

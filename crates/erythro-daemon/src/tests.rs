@@ -48,6 +48,7 @@ struct Mock {
     selections: Mutex<Vec<SelectionInput>>,
     test_complete: AtomicBool,
     test_no_matches: AtomicBool,
+    test_filtered: AtomicBool,
     test_summary: Mutex<TestSummary>,
     scans: Mutex<Vec<Vec<PathBuf>>>,
     hold: AtomicBool,
@@ -56,6 +57,7 @@ struct Mock {
     peak_jobs: AtomicUsize,
     cancelled: AtomicUsize,
     pss_samples: AtomicUsize,
+    pss_hold: watch::Sender<bool>,
     lsp_starts: AtomicUsize,
     lsp_stop: AtomicUsize,
     lsp_hold: watch::Sender<bool>,
@@ -85,6 +87,7 @@ impl Default for Mock {
             selections: Mutex::default(),
             test_complete: AtomicBool::new(true),
             test_no_matches: AtomicBool::new(false),
+            test_filtered: AtomicBool::new(false),
             test_summary: Mutex::new(TestSummary {
                 passed: 1,
                 ..Default::default()
@@ -96,6 +99,7 @@ impl Default for Mock {
             peak_jobs: AtomicUsize::default(),
             cancelled: AtomicUsize::default(),
             pss_samples: AtomicUsize::default(),
+            pss_hold: watch::Sender::new(false),
             lsp_starts: AtomicUsize::default(),
             lsp_stop: AtomicUsize::default(),
             lsp_hold: watch::Sender::new(false),
@@ -335,6 +339,7 @@ impl CargoBackend for Mock {
             backend: "mock-nextest".into(),
             complete: self.test_complete.load(SeqCst),
             no_matches: self.test_no_matches.load(SeqCst),
+            effective_filtered: self.test_filtered.load(SeqCst),
             selection_reason: Some("filter".into()),
             fallback_reason: None,
             summary: self.test_summary.lock().unwrap().clone(),
@@ -404,7 +409,7 @@ impl CargoBackend for Mock {
                 },
             )
         };
-        Ok(L4ExecutionResult {
+        let mut result = L4ExecutionResult {
             job_id: req.job_id.clone(),
             kind: req.params.kind,
             tool: tool.into(),
@@ -420,7 +425,21 @@ impl CargoBackend for Mock {
                 stdout_tail: "start\nfinish verification".into(),
                 stderr_tail: String::new(),
             },
-        })
+        };
+        if req.params.target.as_deref() == Some("failing_property") {
+            result.status = VerifyStatus::Failed;
+            result.summary.passed = 0;
+            result.summary.failed = 1;
+            result.log.exit_code = Some(1);
+            result.findings.push(VerifyFinding {
+                kind: "proptest".into(),
+                location: Some("src/lib.rs:7".into()),
+                summary: "roundtrip failed".into(),
+                counterexample: Some("value = 42".into()),
+                seed: Some("abc123".into()),
+            });
+        }
+        Ok(result)
     }
 
     async fn lane_disk_mb(&self, lane: &ArtifactLane) -> u64 {
@@ -436,6 +455,11 @@ impl CargoBackend for Mock {
     }
     async fn sample_total_pss_mb(&self) -> u64 {
         self.pss_samples.fetch_add(1, SeqCst);
+        self.pss_hold
+            .subscribe()
+            .wait_for(|held| !*held)
+            .await
+            .unwrap();
         11
     }
 }
@@ -1094,6 +1118,143 @@ fn prewarm_config() -> DaemonConfig {
 }
 
 #[tokio::test]
+async fn explicit_member_roots_are_rejected_before_trust_or_tool_execution() {
+    let mut fixture = Fixture::launch_with(prewarm_config()).await;
+    let c = &fixture.client;
+    let member = Fixture::client(&c.root, "crates/first", &c.socket);
+    fs::write(
+        c.root.join("Cargo.toml"),
+        "[ workspace ]\nmembers = ['crates/*', 'crates/first']\nexclude = ['crates/first']\n",
+    )
+    .unwrap();
+    fs::write(
+        member.root.join("Cargo.toml"),
+        "[package]\nname = 'first'\ndescription = '''\n[workspace]\n'''\n",
+    )
+    .unwrap();
+    // A nested .git directory and a literal member also listed in exclude
+    // must not turn a package into an independent workspace.
+    for method in [
+        "workspace.trust",
+        "workspace.status",
+        "diagnostics.get",
+        "docs.capabilities",
+    ] {
+        let err = member.rpc(method, json!({})).await.error.unwrap();
+        assert!(err.message.contains("Cargo workspace root"), "{err:?}");
+        assert!(
+            err.message
+                .contains(&format!("--root {}", c.root.display()))
+        );
+    }
+    let nested = member
+        .rpc("workspace.trust", json!({"root":member.root.join("src")}))
+        .await;
+    assert!(
+        nested
+            .error
+            .unwrap()
+            .message
+            .contains(&format!("--root {}", c.root.display()))
+    );
+    assert!(!fixture.config.trust_file.exists());
+    assert_eq!(
+        c.call("workspace.status", json!({})).await["trusted"],
+        false
+    );
+    assert_eq!(fixture.mock.tools.load(SeqCst), 0);
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
+    assert!(fixture.mock.scans.lock().unwrap().is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn explicit_package_workspace_is_checked_even_outside_the_ancestor_chain() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let parent = Fixture::client(&fixture.dir, "parent #1", &c.socket);
+    for text in [
+        "[package]\nname = 'first'\nworkspace = \"../parent #1\" # not an ancestor\n",
+        "package.name = 'first'\npackage.workspace = '../parent #1'\n",
+        "package = { name = 'first', authors = ['a', 'b'], workspace = '../parent #1' }\n",
+    ] {
+        fs::write(c.root.join("Cargo.toml"), text).unwrap();
+        let error = c.rpc("workspace.trust", json!({})).await.error.unwrap();
+        assert!(
+            error.message.contains(&parent.root.display().to_string()),
+            "{error:?}"
+        );
+    }
+    assert!(!fixture.config.trust_file.exists());
+    // Old grants can still be revoked without trusting the real workspace.
+    fs::create_dir_all(fixture.config.trust_file.parent().unwrap()).unwrap();
+    fs::write(&fixture.config.trust_file, json!([c.root]).to_string()).unwrap();
+    assert!(c.rpc("diagnostics.get", json!({})).await.error.is_some());
+    c.call("workspace.trust", json!({"trusted":false})).await;
+    let roots: Vec<PathBuf> =
+        serde_json::from_slice(&fs::read(&fixture.config.trust_file).unwrap()).unwrap();
+    assert!(roots.is_empty());
+    assert_eq!(fixture.mock.tools.load(SeqCst), 0);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn excluded_packages_and_nested_workspaces_can_be_trusted_independently() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let excluded = Fixture::client(&c.root, "crates/alone #1", &c.socket);
+    let nested = Fixture::client(&c.root, "nested", &c.socket);
+    fs::write(
+        c.root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\n 'other', # comment\n \"crates/alone #1\",\n]\n",
+    )
+    .unwrap();
+    fs::write(
+        excluded.root.join("Cargo.toml"),
+        "[package]\nname='alone'\n",
+    )
+    .unwrap();
+    for independent in [&excluded, &nested] {
+        independent.trust().await;
+        assert_eq!(independent.check(json!({})).await["status"], "ok");
+    }
+    assert_eq!(
+        c.call("workspace.status", json!({})).await["trusted"],
+        false
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn external_revocation_during_prewarm_stops_before_toolchain_resolution() {
+    let mut fixture = Fixture::launch_with(prewarm_config()).await;
+    let mock = &fixture.mock;
+    mock.pss_hold.send_replace(true);
+    fixture.client.trust().await;
+    eventually(|| mock.pss_samples.load(SeqCst) == 1).await;
+    fs::write(&fixture.config.trust_file, b"[]\n").unwrap();
+    mock.pss_hold.send_replace(false);
+    eventually(|| mock.lsp_stop.load(SeqCst) == 1).await;
+    assert_eq!(mock.tools.load(SeqCst), 0);
+    assert_eq!(mock.lsp_starts.load(SeqCst), 0);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn external_revocation_during_startup_reaps_the_late_worker_without_a_pull() {
+    let mut fixture = Fixture::launch_with(prewarm_config()).await;
+    let mock = &fixture.mock;
+    mock.lsp_hold.send_replace(true);
+    fixture.client.trust().await;
+    eventually(|| *mock.lsp_state.lock().unwrap() == SemanticState::Loading).await;
+    fs::write(&fixture.config.trust_file, b"[]\n").unwrap();
+    mock.lsp_hold.send_replace(false);
+    eventually(|| mock.lsp_stop.load(SeqCst) == 1).await;
+    assert_eq!(*mock.lsp_state.lock().unwrap(), SemanticState::Stopped);
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn prewarm_runs_in_background_only_on_trust_and_reopening_a_trusted_tree() {
     let mut fixture = Fixture::launch_with(prewarm_config()).await;
     let c = fixture.client.clone();
@@ -1438,6 +1599,75 @@ async fn speculative_checks_debounce_ignore_outputs_and_wait_for_git() {
             .iter()
             .any(|paths| paths.contains(&c.root.join("src/lib.rs")))
     );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn external_revocation_stops_speculation_and_drains_active_jobs_without_a_pull() {
+    let mut fixture = Fixture::launch(25).await;
+    let c = &fixture.client;
+    c.trust().await;
+    let mock = &fixture.mock;
+    mock.hold.store(true, SeqCst);
+    c.check(json!({"wait_ms":10})).await;
+    eventually(|| mock.active_jobs.load(SeqCst) > 0).await;
+    let tools = mock.tools.load(SeqCst);
+    fs::write(&fixture.config.trust_file, b"[]\n").unwrap();
+    c.edit("trigger speculative check");
+    eventually(|| mock.lsp_stop.load(SeqCst) == 1).await;
+    assert_eq!(mock.cancelled.load(SeqCst), 1);
+    assert_eq!(mock.active_jobs.load(SeqCst), 0);
+    assert_eq!(mock.tools.load(SeqCst), tools);
+    assert_eq!(mock.checks(), 1);
+    fixture.stop().await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn future_mtime_does_not_supersede_subsequent_checks() {
+    let mut fixture = Fixture::launch(25).await;
+    let c = &fixture.client;
+    c.trust().await;
+    let file = fs::File::open(c.root.join("src/lib.rs")).unwrap();
+    file.set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+        .unwrap();
+    // Wait for the FSEvents notification before starting the next check.
+    eventually(|| fixture.mock.checks() > 0).await;
+    c.idle().await;
+    assert_eq!(c.check(json!({"force_refresh":true})).await["status"], "ok");
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn deny_warnings_changes_the_compiler_flags_and_the_cached_spec() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    for command in ["check", "clippy"] {
+        let base = c.check(json!({"command":command})).await;
+        let params = json!({"command":command, "deny_warnings":true});
+        let strict = c.check(params.clone()).await;
+        assert_eq!(strict["from_cache"], false);
+        assert_ne!(base["check_spec_id"], strict["check_spec_id"]);
+        let mut spec = fixture
+            .mock
+            .checks
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .spec
+            .clone();
+        assert_eq!(spec.compiler_flags, ["-Dwarnings"]);
+        assert_eq!(strict["check_spec_id"], spec.id());
+        spec.compiler_flags.clear();
+        assert_eq!(base["check_spec_id"], spec.id());
+        assert_eq!(c.check(params).await["job_id"], strict["job_id"]);
+        assert_eq!(
+            c.check(json!({"command":command})).await["job_id"],
+            base["job_id"]
+        );
+    }
     fixture.stop().await;
 }
 
@@ -1896,6 +2126,50 @@ async fn revoking_trust_cancels_an_in_flight_verifier_and_clears_its_logs() {
 }
 
 #[tokio::test]
+async fn regression_file_writes_preserve_failed_verification_and_counterexamples() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let regression = c.root.join("proptest-regressions/lib.txt");
+    fs::create_dir_all(regression.parent().unwrap()).unwrap();
+    c.trust().await;
+    fixture.mock.hold.store(true, SeqCst);
+    let running = c.start(
+        "verify.run",
+        json!({"kind":"harness", "harness_kind":"proptest", "target":"failing_property"}),
+    );
+    eventually(|| fixture.mock.active_jobs.load(SeqCst) > 0).await;
+    fs::write(&regression, "abc123").unwrap();
+    // Ensure the watcher observed the new file, even though the mock digest
+    // covers only src/lib.rs. The failure must survive generation validation.
+    timeout(DEADLINE, async {
+        loop {
+            c.call("workspace.status", json!({})).await;
+            if fixture
+                .mock
+                .scans
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|paths| paths.contains(&regression))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.mock.permits.add_permits(1);
+    let result = running.await.unwrap().result.unwrap();
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["revision_id"], 1);
+    assert_eq!(result["summary"]["failed"], 1);
+    assert_eq!(result["findings"][0]["counterexample"], "value = 42");
+    assert_eq!(result["findings"][0]["seed"], "abc123");
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn edits_supersede_both_running_and_queued_verification() {
     let mut fixture = Fixture::launch(NO_SPECULATION).await;
     let c = &fixture.client;
@@ -2100,6 +2374,38 @@ async fn package_filtered_failed_and_incomplete_runs_do_not_retire_edits() {
     fixture.mock.test_complete.store(true, SeqCst);
     let fast = c.call("tests.run", json!({"mode":"affected"})).await;
     assert_eq!(fast["complete"], false);
+    assert_eq!(
+        fixture.mock.selections.lock().unwrap()[0].paths,
+        [PathBuf::from("src/lib.rs")]
+    );
+    c.call("tests.run", json!({"mode":"workspace"})).await;
+    c.call("tests.run", json!({"mode":"affected"})).await;
+    assert!(fixture.mock.selections.lock().unwrap()[1].paths.is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn backend_filtered_workspace_tests_do_not_retire_edits() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    c.trust().await;
+    fixture.mock.test_filtered.store(true, SeqCst);
+    let result = c
+        .call(
+            "tests.run",
+            json!({"mode":"workspace", "touched_paths":["src/lib.rs"]}),
+        )
+        .await;
+    assert_eq!(result["complete"], true);
+    assert_eq!(result["summary"]["passed"], 1);
+    assert!(
+        fixture.mock.tests.lock().unwrap()[0]
+            .spec
+            .extra_args
+            .is_empty()
+    );
+    fixture.mock.test_filtered.store(false, SeqCst);
+    c.call("tests.run", json!({"mode":"affected"})).await;
     assert_eq!(
         fixture.mock.selections.lock().unwrap()[0].paths,
         [PathBuf::from("src/lib.rs")]
@@ -2774,7 +3080,7 @@ async fn missing_symbols_suggest_only_nearby_workspace_items_and_never_guess() {
 }
 
 #[tokio::test]
-async fn symbol_paths_cannot_escape_the_workspace_even_during_sync() {
+async fn context_paths_cannot_escape_the_workspace_even_during_sync() {
     let mut fixture = Fixture::launch(NO_SPECULATION).await;
     let c = &fixture.client;
     let outside = fixture.dir.join("outside.rs");
@@ -2798,10 +3104,50 @@ async fn symbol_paths_cannot_escape_the_workspace_even_during_sync() {
                 .unwrap();
             assert!(error.message.contains(expected), "{error:?}");
         }
+        for method in [
+            "context.outline",
+            "context.symbol",
+            "context.references",
+            "context.implementations",
+            "context.expand_macro",
+            "context.rename",
+            "effects.inspect",
+        ] {
+            let params = json!({
+                "path":file, "file":file, "line":1, "col":4, "new_name":"renamed"
+            });
+            let error = c.rpc(method, params).await.error.unwrap();
+            assert!(error.message.contains(expected), "{method}: {error:?}");
+        }
     }
     assert!(fixture.mock.scans.lock().unwrap().is_empty());
     assert!(fixture.mock.sync.lock().unwrap().is_empty());
     assert!(fixture.mock.take_semantic_calls().is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn outline_references_and_effects_use_the_checked_path() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let alias = c.root.join("src/link.rs");
+    symlink("lib.rs", &alias).unwrap();
+    c.trust().await;
+    c.call("context.outline", json!({"path":alias})).await;
+    c.call(
+        "context.references",
+        json!({"file":alias, "line":1, "col":1}),
+    )
+    .await;
+    c.call("effects.inspect", json!({"file":alias})).await;
+    assert_eq!(
+        fixture.mock.take_semantic_calls(),
+        [
+            json!(["outline", "src/lib.rs"]),
+            json!(["references", "src/lib.rs", 1, 1, 51]),
+            json!(["effects", "src/lib.rs", null, null, null]),
+        ]
+    );
     fixture.stop().await;
 }
 
@@ -3412,6 +3758,34 @@ async fn an_explicit_pull_cancels_the_debounce_timer() {
     // A speculative default check has a different key, so a cache hit cannot
     // mask a missed cancellation here.
     assert_eq!(fixture.mock.checks(), 1);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn independent_trust_stores_serialize_grants_and_revocations_on_a_stable_lock() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let first = &fixture.client;
+    let second = Fixture::client(&fixture.dir, "second", &first.socket);
+    first.trust().await;
+    let file = &fixture.config.trust_file;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(file.with_extension("lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let update = |root: PathBuf, grant| {
+        let mut store = crate::trust::TrustStore::load(file.clone()).unwrap();
+        tokio::task::spawn_blocking(move || store.set_trusted(&root, grant))
+    };
+    let revoke = update(first.root.clone(), false);
+    let grant = update(second.root.clone(), true);
+    sleep(Duration::from_millis(30)).await;
+    assert!(!revoke.is_finished() && !grant.is_finished());
+    drop(lock);
+    revoke.await.unwrap().unwrap();
+    grant.await.unwrap().unwrap();
+    let roots: Vec<PathBuf> = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(roots, [second.root]);
     fixture.stop().await;
 }
 

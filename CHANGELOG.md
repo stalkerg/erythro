@@ -2,6 +2,26 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.6.0] - 2026-12-28
+
+### Added
+
+- **CI-equivalent Clippy & check verification (`--deny-warnings` & MCP target parity)**: added `--deny-warnings` to `erythro check` and `deny_warnings`, `target_kinds`, and `target_triple` to MCP `rust_check`, backed by a distinct `CheckSpecId` cache key and honest `scope_label` / `completeness` (`workspace:lib`, `workspace:bins`, `workspace:tests`).
+- **Multi-version `erythro docs` disambiguation (`crate@version::Item`)**: explicit dependency aliases now resolve before real crate names, `crate@version::Item` queries work across single and batch lookups, and ambiguous multi-version matches surface available versions in `notes`.
+- **Actionable compact error & timeout output**: compact JSON now preserves `job` on `timeout` (enabling immediate cancellation/logs), `fix_at` when a suggested fix span differs from the primary diagnostic span, and `bin` (`binary_id`) on failing tests without increasing green payload size.
+- **Honest `Effect Footprint` completeness flags**: added `MacroNotExpanded`, `UnresolvedCall`, and `BudgetExhausted` so unexpanded macros, unresolved calls, or budget caps never emit `ExactWithinWorkspace`.
+
+### Fixed
+
+- **Strict workspace trust & environment isolation**: explicit `--root` inside a parent Cargo workspace is rejected before granting trust (filesystem-only check, never spawning Cargo), `trusted.json` updates use inter-process `File::lock()`, `speculate`/`prewarm` re-verify external trust revocations, and Cargo/hooks/L4 child processes use `env_clear()` with a clean host baseline (preserving documented `host < [test.env] < client_env < lane/tool` precedence).
+- **Soundness of snapshots, L3 filtering & L4 verdicts**: `fs_sync` hashes deletion tombstones for missing `touched_paths` (e.g. deleted `include_str!` files), `.erythro.toml` `[test].extra_args` marks runs as `effective_filtered` / incomplete so dirty hints are never retired prematurely, L4 matches module-qualified harness paths, Loom ignores passing `... ok` test lines, and L4 findings/seeds are preserved even when harnesses write regression files (e.g. Proptest).
+- **Uniform LSP safety & macOS robustness**: unified UTF-8/UTF-16/UTF-32 position conversion across all LSP navigation/diagnostics/rename/effects methods, applied workspace path validation to all `context.*` RPCs, protected active in-flight LSP workers from normal LRU eviction, and clamped macOS `path_mutation_time` to `SystemTime::now()` against future-mtime clock skew.
+- **Offline & bounded `erythro-docs`**: `cargo metadata` now runs with `--locked --offline`, synchronous filesystem walks/parsing run on `spawn_blocking`, explicit `pub use` re-exports beat earlier glob re-exports, and in-memory/disk caches enforce bounded LRU + global parse concurrency limits.
+
+### Changed
+
+- **Leaner `SKILL.md`**: trimmed the embedded agent skill to 74 lines (~6.5 KB) while keeping all routing, `--deny-warnings`, `@version`, `truncated`, and `no_matches` rules intact.
+
 ## [0.5.2] - 2026-12-28
 
 ### Changed

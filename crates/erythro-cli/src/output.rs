@@ -166,6 +166,13 @@ fn sparse(mut object: Value) -> Value {
     object
 }
 
+fn fix_range(f: &SuggestedFix) -> String {
+    format!(
+        "{}:{}:{}-{}:{}",
+        f.file, f.line_start, f.col_start, f.line_end, f.col_end
+    )
+}
+
 fn diagnostic(d: Diagnostic) -> Value {
     let at = d
         .span
@@ -174,8 +181,9 @@ fn diagnostic(d: Diagnostic) -> Value {
         .or(d.file);
     let label = d
         .span
-        .and_then(|s| s.label)
-        .filter(|label| label != &d.message);
+        .as_ref()
+        .and_then(|s| s.label.as_ref())
+        .filter(|&label| label != &d.message);
     let sev = match d.severity {
         DiagnosticSeverity::Error => "err",
         DiagnosticSeverity::Warning => "warn",
@@ -201,6 +209,17 @@ fn diagnostic(d: Diagnostic) -> Value {
     if d.provisional {
         item["provisional"] = json!(true);
     }
+    if let Some(fix) = d.suggested_fixes.iter().find(|f| !f.replacement.is_empty())
+        && d.span.as_ref().is_none_or(|s| {
+            s.file != fix.file
+                || s.line_start != fix.line_start
+                || s.col_start != fix.col_start
+                || s.line_end != fix.line_end
+                || s.col_end != fix.col_end
+        })
+    {
+        item["fix_at"] = Value::String(fix_range(fix));
+    }
     match d.suggested_fixes.as_slice() {
         [] => {}
         [fix] if !fix.replacement.is_empty() => item["fix"] = json!(fix.replacement),
@@ -208,12 +227,7 @@ fn diagnostic(d: Diagnostic) -> Value {
             // Preserve locations for multi-part changes and empty replacements (deletions).
             let edits: Vec<_> = fixes
                 .iter()
-                .map(|f| {
-                    format!(
-                        "{}:{}:{}-{}:{} => {:?}",
-                        f.file, f.line_start, f.col_start, f.line_end, f.col_end, f.replacement
-                    )
-                })
+                .map(|f| format!("{} => {:?}", fix_range(f), f.replacement))
                 .collect();
             item["fix"] = json!(edits.join("; "));
         }
@@ -252,6 +266,12 @@ fn diagnostics(r: DiagnosticsGetResponse) -> Value {
     if let Some(error) = r.build_error {
         build_error(&mut out, error, r.job_id);
     } else {
+        if matches!(
+            r.status,
+            DiagnosticStatus::Timeout | DiagnosticStatus::BuildError | DiagnosticStatus::Superseded
+        ) {
+            out["job"] = json!(r.job_id);
+        }
         // Keep counts from the full result, not from a filtered or deduplicated view.
         let mut seen = HashSet::new();
         let mut diags = Vec::new();
@@ -379,7 +399,7 @@ fn test_run(r: TestsRunResponse, ok: bool) -> Value {
             doc_passed |= case.status == TestOutcome::Passed;
         }
         if matches!(case.status, TestOutcome::Failed | TestOutcome::TimedOut) {
-            let mut failure = json!({"test":case.name});
+            let mut failure = json!({"test":case.name, "bin":case.binary_id});
             if case.status == TestOutcome::TimedOut {
                 failure["timed_out"] = json!(true);
             }

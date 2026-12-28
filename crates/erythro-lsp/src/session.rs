@@ -3,16 +3,15 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use erythro_protocol::{Diagnostic, SemanticState};
+use erythro_protocol::SemanticState;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdout};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::framing::read_frame;
-use crate::mapping;
 use crate::uri::{file_path, file_uri};
 
 /// The optional acknowledgement is for notifications that must reach stdin before returning.
@@ -23,7 +22,8 @@ struct Document {
     version: i32,
     // A diagnostics push can create an entry without a corresponding didOpen.
     synced_digest: Option<String>,
-    published: watch::Sender<Option<Vec<Diagnostic>>>,
+    // Decode positions against the synced text on demand, not on the stdout reader.
+    published: watch::Sender<Option<Arc<[Value]>>>,
 }
 
 pub struct Session {
@@ -51,7 +51,7 @@ impl Session {
             "rootUri": uri,
             "workspaceFolders": [{"uri": uri, "name": name}],
             "capabilities": {
-                "general": {"positionEncodings": ["utf-32", "utf-16"]},
+                "general": {"positionEncodings": ["utf-32", "utf-16", "utf-8"]},
                 "window": {"workDoneProgress": true},
                 "workspace": {
                     "workspaceFolders": true,
@@ -111,7 +111,7 @@ impl Session {
             .is_some_and(|doc| doc.synced_digest.is_some())
     }
 
-    pub fn published(&self, path: &Path) -> Option<watch::Receiver<Option<Vec<Diagnostic>>>> {
+    pub fn published(&self, path: &Path) -> Option<watch::Receiver<Option<Arc<[Value]>>>> {
         self.documents
             .lock()
             .unwrap()
@@ -119,14 +119,14 @@ impl Session {
             .map(|doc| doc.published.subscribe())
     }
 
-    fn publish(&self, params: &Value) {
+    pub(super) fn publish(&self, mut params: Value) {
         let Some(path) = params["uri"].as_str().and_then(file_path) else {
             return;
         };
-        let Some(items) = params["diagnostics"].as_array() else {
+        let Value::Array(items) = params["diagnostics"].take() else {
             return;
         };
-        let diagnostics = mapping::diagnostics(&self.root, &path, items);
+        let diagnostics = Arc::from(items);
         let mut docs = self.documents.lock().unwrap();
         let doc = docs.entry(path).or_default();
         if doc.version != 0
@@ -192,7 +192,7 @@ impl Session {
         let mut reader = BufReader::new(stdout);
         let mut progress = Progress::default();
         loop {
-            let msg = read_frame(&mut reader).await?;
+            let mut msg = read_frame(&mut reader).await?;
             let Some(method) = msg["method"].as_str() else {
                 if let Some(id) = msg["id"].as_u64()
                     && let Some(tx) = self.pending.lock().unwrap().remove(&id)
@@ -237,7 +237,7 @@ impl Session {
                         self.check_message(message, params["type"] == 1);
                     }
                 }
-                "textDocument/publishDiagnostics" => self.publish(params),
+                "textDocument/publishDiagnostics" => self.publish(msg["params"].take()),
                 _ => {}
             }
         }
@@ -371,7 +371,7 @@ mod tests {
         let session = Session::new("/ws".into());
         let path = Path::new("/ws/generated.rs");
         let report = json!({"uri":"file:///ws/generated.rs", "diagnostics":[]});
-        session.publish(&report);
+        session.publish(report.clone());
         assert!(session.open_documents().is_empty());
 
         let source = " ".repeat(512 * 1024 + 1);
@@ -387,7 +387,7 @@ mod tests {
         );
 
         assert!(session.close(path));
-        session.publish(&report);
+        session.publish(report);
         assert!(session.open_documents().is_empty());
         assert!(!session.close(path));
     }
@@ -398,16 +398,14 @@ mod tests {
         let path = Path::new("/ws/a b.rs");
         let report = |version| json!({"uri":"file:///ws/a%20b.rs","version":version,"diagnostics":[{"code":1,"message":"error"}]});
         assert_eq!(session.update(path, "first".into()), Some(1));
-        session.publish(&report(1));
+        session.publish(report(1));
         let rx = session.published(path).unwrap();
         let items = rx.borrow().clone().unwrap();
-        assert!(items[0].provisional);
-        assert_eq!(items[0].file.as_deref(), Some("a b.rs"));
-        assert_eq!(items[0].code.as_deref(), Some("1"));
+        assert_eq!(items[0]["code"], 1);
         assert_eq!(session.update(path, "first".into()), None);
         assert!(rx.borrow().is_some());
         assert_eq!(session.update(path, "other".into()), Some(2));
-        session.publish(&report(1));
+        session.publish(report(1));
         assert!(rx.borrow().is_none());
     }
 }

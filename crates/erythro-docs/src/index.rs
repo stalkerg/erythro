@@ -2,7 +2,7 @@
 //! Keys are definition paths relative to the crate; exports point at keys rather
 //! than copying subtrees, so even a recursive re-export is finite.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use erythro_protocol::{BackendError, DocEntrySummary, DocItemKind as Kind};
@@ -348,6 +348,15 @@ impl Builder<'_> {
     }
 
     fn link(&mut self) {
+        // Reserve explicit names before propagating any glob. The explicit
+        // target may only resolve on a later pass (or in a different crate);
+        // copying a glob first would also leak it into downstream modules.
+        let mut explicit: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for (key, export) in &self.exports {
+            if let Some(alias) = &export.alias {
+                explicit.entry(key).or_default().insert(alias);
+            }
+        }
         // A glob can itself re-export another glob. Iterate to a fixed point
         // independent of declaration order, with a bound for pathological graphs.
         for _ in 0..32 {
@@ -365,7 +374,11 @@ impl Builder<'_> {
                 } else {
                     let names = self.index.entries[&target].children.clone();
                     let children = &mut self.index.entries.get_mut(key).unwrap().children;
+                    let reserved = explicit.get(key.as_str());
                     for (name, path) in names {
+                        if reserved.is_some_and(|set| set.contains(name.as_str())) {
+                            continue;
+                        }
                         if let std::collections::btree_map::Entry::Vacant(e) = children.entry(name)
                         {
                             e.insert(path);
@@ -378,6 +391,9 @@ impl Builder<'_> {
                 break;
             }
         }
+        // Lazy cross-crate lookups must try named exports before globs, too.
+        self.exports
+            .sort_by_key(|(_, export)| export.alias.is_none());
         for (key, export) in self.exports.drain(..) {
             if self.index.local(&key, &export.target).is_some() {
                 continue;

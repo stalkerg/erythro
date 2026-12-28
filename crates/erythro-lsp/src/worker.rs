@@ -20,6 +20,7 @@ use tokio::time::{sleep, timeout};
 use crate::framing::write_frame;
 use crate::mapping;
 use crate::session::{Outbound, Session};
+use crate::source::{PositionEncoding, Source};
 use crate::uri::file_uri;
 
 fn disconnected() -> BackendError {
@@ -135,7 +136,7 @@ pub struct LspWorker {
     outgoing: mpsc::Sender<Outbound>,
     sync_lock: AsyncMutex<()>,
     pull_diagnostics: bool,
-    pub encoding: mapping::PositionEncoding,
+    pub encoding: PositionEncoding,
     shutdown: watch::Sender<()>,
     supervisor: Mutex<Option<JoinHandle<io::Result<()>>>>,
 }
@@ -238,7 +239,7 @@ impl LspWorker {
             outgoing,
             sync_lock: AsyncMutex::new(()),
             pull_diagnostics: false,
-            encoding: mapping::PositionEncoding::Utf16,
+            encoding: PositionEncoding::Utf16,
             shutdown,
             supervisor: Mutex::new(Some(supervisor)),
         };
@@ -261,9 +262,11 @@ impl LspWorker {
         let provider = &result["capabilities"]["diagnosticProvider"];
         self.pull_diagnostics = provider.is_object() || provider == true;
         // LSP defaults to UTF-16 when the server omits positionEncoding.
-        if result["capabilities"]["positionEncoding"] == "utf-32" {
-            self.encoding = mapping::PositionEncoding::Utf32;
-        }
+        self.encoding = match result["capabilities"]["positionEncoding"].as_str() {
+            Some("utf-8") => PositionEncoding::Utf8,
+            Some("utf-32") => PositionEncoding::Utf32,
+            _ => PositionEncoding::Utf16,
+        };
         self.notify("initialized", json!({})).await
     }
 
@@ -399,25 +402,19 @@ impl LspWorker {
         .await
     }
 
-    pub async fn sync_file(&self, file: &Path) -> Result<String, BackendError> {
-        self.sync_source(file).await.map(|(uri, _)| uri)
-    }
-
-    pub async fn sync_source(&self, file: &Path) -> Result<(String, Arc<str>), BackendError> {
-        let (uri, text) = self
-            .sync_if_present(file)
+    pub async fn sync_source(&self, file: &Path) -> Result<(String, Source), BackendError> {
+        self.sync_if_present(file)
             .await?
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        Ok((uri, text.into()))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound).into())
     }
 
-    async fn sync_if_present(&self, file: &Path) -> Result<Option<(String, String)>, BackendError> {
+    async fn sync_if_present(&self, file: &Path) -> Result<Option<(String, Source)>, BackendError> {
         self.bounded(async {
             let _guard = self.sync_lock.lock().await;
             let path = self.root().join(file);
             let uri = file_uri(&path)?;
             let text = self.sync_document(&path, &uri, None).await?;
-            Ok(text.map(|text| (uri, text)))
+            Ok(text.map(|text| (uri, Source::new(text, self.encoding))))
         })
         .await
     }
@@ -531,7 +528,7 @@ impl LspWorker {
     }
 
     pub async fn diagnostics(&self, file: &Path) -> Result<Vec<Diagnostic>, BackendError> {
-        let Some((uri, _)) = self.sync_if_present(file).await? else {
+        let Some((uri, source)) = self.sync_if_present(file).await? else {
             return Ok(Vec::new());
         };
         let path = self.root().join(file);
@@ -547,38 +544,25 @@ impl LspWorker {
             match result {
                 Ok(report) => {
                     if let Some(items) = report["items"].as_array() {
-                        return Ok(mapping::diagnostics(self.root(), &path, items));
+                        return Ok(mapping::diagnostics(self.root(), &path, &source, items).await);
                     }
                 }
                 Err(err) if published.borrow().is_none() => return Err(err),
                 Err(_) => {}
             }
         }
-        self.bounded(async {
-            let report = published
-                .wait_for(Option::is_some)
-                .await
-                .map_err(|_| disconnected())?;
-            Ok(report.as_ref().unwrap().clone())
-        })
-        .await
+        let items = self
+            .bounded(async {
+                let report = published
+                    .wait_for(Option::is_some)
+                    .await
+                    .map_err(|_| disconnected())?;
+                Ok(report.as_ref().unwrap().clone())
+            })
+            .await?;
+        Ok(mapping::diagnostics(self.root(), &path, &source, &items).await)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_missing_prepare_method_allows_falling_back_to_rename() {
-        let prepare = |response| request_result("textDocument/prepareRename", response);
-        assert_eq!(prepare(json!({"error":{"code":-32601}})).unwrap(), None);
-        assert_eq!(prepare(json!({"result":null})).unwrap(), Some(Value::Null));
-        assert!(matches!(
-            prepare(json!({"error":{"code":-32602,"message":"No references found at position"}})),
-            Err(BackendError::Execution(_))
-        ));
-        assert!(prepare(json!({"error":{"code":-32603}})).is_err());
-        assert!(prepare(json!({})).is_err());
-    }
-}
+mod tests;

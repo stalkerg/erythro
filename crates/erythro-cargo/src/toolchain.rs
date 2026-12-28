@@ -5,7 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use erythro_protocol::{BackendError, CAPTURED_ENV_KEYS, CrateInfo, TargetInfo, ToolchainIdentity};
+use erythro_protocol::{BackendError, CrateInfo, TargetInfo, ToolchainIdentity};
 use serde::Deserialize;
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -14,13 +14,38 @@ use crate::{lanes::Lease, process::Job};
 
 type Env = BTreeMap<String, String>;
 
+// Only these host defaults may cross the daemon boundary. In particular, a
+// missing client PATH must not enable inheritance of the entire daemon env.
+const HOST_DEFAULTS: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "SHELL",
+    "TERM",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "SSH_AUTH_SOCK",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "PATH",
+];
+
 pub(crate) fn command(program: impl AsRef<OsStr>, root: &Path, env: &Env) -> Command {
     let mut cmd = Command::new(program);
-    // A client snapshot must not accidentally inherit a previous client's
-    // RUSTFLAGS, RUSTUP_TOOLCHAIN, build-script switches, etc. from the daemon.
-    if env.contains_key("PATH") {
-        for key in CAPTURED_ENV_KEYS {
-            cmd.env_remove(key);
+    cmd.env_clear();
+    for &key in HOST_DEFAULTS {
+        if !env.contains_key(key)
+            && let Some(value) = std::env::var_os(key)
+        {
+            cmd.env(key, value);
         }
     }
     cmd.current_dir(root)
@@ -66,10 +91,8 @@ pub(crate) async fn resolve_workspace_root(path: &Path) -> Result<PathBuf, Backe
     } else {
         canonical.parent().ok_or_else(missing)?
     };
-    let output = Command::new("cargo")
-        .current_dir(cwd)
+    let output = command("cargo", cwd, &Env::new())
         .args(["locate-project", "--workspace", "--message-format", "plain"])
-        .kill_on_drop(true)
         .output()
         .await?;
     if output.status.success() {

@@ -79,29 +79,36 @@ impl TrustStore {
     }
 
     pub fn set_trusted(&mut self, root: &Path, trusted: bool) -> Result<()> {
+        let parent = self.file.parent().context("invalid trust file path")?;
+        fs::create_dir_all(parent)?;
+        // Lock a stable sibling: rename replaces the allowlist inode. Closing
+        // the file releases the lock on every return path, including errors.
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(parent.join("trusted.lock"))?;
+        lock.lock()?;
         let canonical = root.canonicalize()?;
         ensure!(
             canonical == root && canonical.is_dir(),
             "workspace root changed"
         );
-        // Merge against the latest on-disk allowlist so concurrent updates never clobber each other.
+        // Never merge a write against the cached copy from before the lock.
         let current = stamp(&self.file);
-        if current != self.stamp {
-            self.roots = read_roots(&self.file)?;
-            self.stamp = current;
-        }
-        let mut next = self.roots.clone();
+        let mut next = read_roots(&self.file)?;
         let changed = if trusted {
             next.insert(canonical)
         } else {
             next.remove(&canonical)
         };
         if !changed {
+            self.roots = next;
+            self.stamp = current;
             return Ok(());
         }
 
-        let parent = self.file.parent().context("invalid trust file path")?;
-        fs::create_dir_all(parent)?;
         let nonce = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_nanos();

@@ -329,6 +329,8 @@ pub(crate) async fn run_l3(
         }
     };
     let mut cfg = config::load(&req.root).await?;
+    // Project arguments can silently narrow even an explicit workspace run.
+    let configured_args = !cfg.extra_args.is_empty();
     apply_defaults(&mut req, &mut cfg)?;
     let mut lease = Lease::acquire(config, &req.lane).await?;
     accelerators(&mut req, &mut job, &mut lease).await?;
@@ -382,9 +384,15 @@ pub(crate) async fn run_l3(
         .into(),
         complete: step.error.is_none()
             && !no_matches
+            && !configured_args
             && req.spec.target_args.is_empty()
             && (req.mode != TestRunMode::Affected || (req.spec.workspace && req.filter.is_none())),
         no_matches,
+        effective_filtered: req.mode != TestRunMode::Workspace
+            || req.filter.is_some()
+            || !req.spec.packages.is_empty()
+            || !req.spec.target_args.is_empty()
+            || !req.spec.extra_args.is_empty(),
         selection_reason: Some(selection),
         fallback_reason,
         summary,

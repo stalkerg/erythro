@@ -129,6 +129,9 @@ struct Check {
     /// Run clippy rather than cargo check.
     #[arg(long)]
     clippy: bool,
+    /// Fail on compiler or Clippy warnings (CI-equivalent -D warnings).
+    #[arg(long)]
+    deny_warnings: bool,
     #[arg(long, conflicts_with = "packages")]
     workspace: bool,
     #[arg(long, group = "targets")]
@@ -173,6 +176,7 @@ impl Check {
             } else {
                 CheckCommand::Check
             }),
+            deny_warnings: self.deny_warnings,
             workspace: self.workspace.then_some(true),
             packages: build.packages,
             features: build.features,
@@ -397,7 +401,7 @@ impl Verify {
     .requires("search")
     .conflicts_with_all(["paths", "show_self", "rust", "crates"])))]
 struct Docs {
-    /// Rust paths to look up together (up to 32). Use "erythro" or "self" alone for capabilities.
+    /// Up to 32 Rust paths. Use crate@version::Item to disambiguate locked versions, or "erythro" or "self" alone for capabilities.
     #[arg(value_name = "PATH")]
     paths: Vec<String>,
     /// Show erythro and active Rust/workspace capabilities (default).
@@ -1106,6 +1110,16 @@ mod tests {
     }
 
     #[test]
+    fn deny_warnings_is_opt_in_for_check_and_clippy() {
+        for (args, command) in [("check", "check"), ("check --clippy", "clippy")] {
+            assert_eq!(rpc(args).params["deny_warnings"], false);
+            let req = rpc(&format!("{args} --deny-warnings"));
+            assert_eq!(req.params["command"], command);
+            assert_eq!(req.params["deny_warnings"], true);
+        }
+    }
+
+    #[test]
     fn check_maps_spec_and_rejects_ambiguous_targets() {
         assert_eq!(rpc("check").params["retry_superseded"], false);
         assert_eq!(
@@ -1462,6 +1476,10 @@ mod tests {
         let req = rpc("docs tokio::sync::watch");
         assert_eq!(req.method, "docs.item");
         assert_eq!(req.params["path"], "tokio::sync::watch");
+        assert_eq!(
+            rpc("docs tokio@1.55.0::sync").params["path"],
+            "tokio@1.55.0::sync"
+        );
         assert!(req.params["max_children"].is_null());
         assert_eq!(req.params["include_full_docs"], false);
         for args in [

@@ -220,6 +220,8 @@ pub struct DiagnosticsGetParams {
     pub retry_superseded: bool,
     #[serde(default)]
     pub lockfile_mode: Option<LockfileMode>,
+    #[serde(default)]
+    pub deny_warnings: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

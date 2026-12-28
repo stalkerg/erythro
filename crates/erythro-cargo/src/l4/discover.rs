@@ -55,7 +55,7 @@ pub(super) fn scan(
                 result.harnesses.push(DiscoveredHarness {
                     kind,
                     package: krate.name.clone(),
-                    name: name.into(),
+                    name,
                     file: relative.to_string(),
                     line,
                 });
@@ -71,7 +71,8 @@ pub(super) fn scan(
 }
 
 #[derive(Default)]
-struct Scope {
+struct Scope<'a> {
+    module: Option<&'a str>,
     function: Option<usize>,
     cfg_loom: bool,
     proptest: bool,
@@ -84,7 +85,16 @@ struct Attributes {
     test: bool,
 }
 
-fn inspect(source: &str, build: bool, mut found: impl FnMut(HarnessKind, &str, u32)) -> bool {
+fn qualified(scopes: &[Scope<'_>], name: &str) -> String {
+    scopes
+        .iter()
+        .filter_map(|scope| scope.module)
+        .chain([name])
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+fn inspect(source: &str, build: bool, mut found: impl FnMut(HarnessKind, String, u32)) -> bool {
     let (words, lines): (Vec<_>, Vec<_>) = tokens(source).unzip();
     let mut scopes = Vec::<Scope>::new();
     let mut attrs = Attributes::default();
@@ -120,11 +130,15 @@ fn inspect(source: &str, build: bool, mut found: impl FnMut(HarnessKind, &str, u
                     attrs.kind
                 };
                 if let Some(kind) = kind {
-                    harnesses.insert(i + 1, kind);
+                    harnesses.insert(i + 1, (kind, qualified(&scopes, name)));
                 }
             }
             ["{", ..] => {
                 scopes.push(Scope {
+                    module: match &words[..i] {
+                        [.., "mod", name] | [.., "mod", "r", "#", name] => Some(name),
+                        _ => None,
+                    },
                     function: function.take(),
                     cfg_loom: in_loom || attrs.cfg_loom,
                     proptest: words[..i].ends_with(&["proptest", "!"]),
@@ -140,14 +154,16 @@ fn inspect(source: &str, build: bool, mut found: impl FnMut(HarnessKind, &str, u
             }
             ["loom", "::", "model", "(", ..] => {
                 if let Some(index) = scopes.iter().rev().find_map(|s| s.function) {
-                    harnesses.entry(index).or_insert(HarnessKind::Loom);
+                    harnesses
+                        .entry(index)
+                        .or_insert_with(|| (HarnessKind::Loom, qualified(&scopes, words[index])));
                 }
             }
             _ => {}
         }
     }
-    for (index, kind) in harnesses {
-        found(kind, words[index], lines[index]);
+    for (index, (kind, name)) in harnesses {
+        found(kind, name, lines[index]);
     }
     ffi
 }
@@ -172,7 +188,7 @@ fn check() { if ok() { loom :: model (|| {}); } loom::model(|| {}); }
 #[kani::unwind(3)] pub fn prove() {}"###;
         let mut harnesses = vec![];
         let ffi = inspect(source, false, |kind, name, line| {
-            harnesses.push((kind, name.to_owned(), line));
+            harnesses.push((kind, name, line));
         });
         use HarnessKind::*;
         assert!(!ffi);
@@ -183,8 +199,37 @@ fn check() { if ok() { loom :: model (|| {}); } loom::model(|| {}); }
                 (Proptest, "second".into(), 6),
                 (Proptest, "third".into(), 7),
                 (Loom, "check".into(), 8),
-                (Loom, "race".into(), 9),
+                (Loom, "tests::race".into(), 9),
                 (Kani, "prove".into(), 12),
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_modules_qualify_all_harness_forms_without_leaking_to_siblings() {
+        let source = r#"
+            pub mod outer {
+                mod prop {
+                    proptest! { fn roundtrip(x in 0..5) {} }
+                    #[proptest] fn direct() {}
+                }
+                mod concurrent { fn nested() { if ready() { loom::model(|| {}); } } }
+                #[kani::proof] fn theorem() {}
+            }
+            #[cfg(loom)] mod other { #[test] fn roundtrip() {} }
+            #[kani::proof] fn top_level() {}
+        "#;
+        let mut names = vec![];
+        inspect(source, false, |_, name, _| names.push(name));
+        assert_eq!(
+            names,
+            [
+                "outer::prop::roundtrip",
+                "outer::prop::direct",
+                "outer::concurrent::nested",
+                "outer::theorem",
+                "other::roundtrip",
+                "top_level",
             ]
         );
     }

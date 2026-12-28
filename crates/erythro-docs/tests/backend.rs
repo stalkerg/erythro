@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use common::{Temp, toolchain};
 use erythro_docs::{DocsBackendConfig, RealDocsBackend};
@@ -20,6 +21,166 @@ fn backend(base: &Temp) -> RealDocsBackend {
     RealDocsBackend::new(DocsBackendConfig {
         cache_dir: base.0.join("cache"),
     })
+}
+
+// Exercise real resolve.nodes[].deps with no external registry or network.
+fn multi_version_workspace(tmp: &Temp, ambiguous: bool) -> PathBuf {
+    let write_crate = |dir: &str, name: &str, version: &str, manifest: &str, lib: &str| {
+        let path = tmp.0.join(dir);
+        fs::create_dir_all(path.join("src")).unwrap();
+        fs::write(
+            path.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='{version}'\nedition='2024'\n{manifest}"),
+        )
+        .unwrap();
+        fs::write(path.join("src/lib.rs"), lib).unwrap();
+    };
+    write_crate(
+        "rand08",
+        "rand",
+        "0.8.5",
+        "",
+        "pub struct Rng; impl Rng { pub fn old_only() {} }",
+    );
+    write_crate(
+        "rand09",
+        "rand",
+        "0.9.1",
+        "",
+        "pub trait Rng { fn random(&self); }",
+    );
+    write_crate(
+        "client",
+        "client",
+        "1.0.0",
+        r#"[workspace]
+members = ["other"]
+[dependencies]
+rand = { path = "../rand09", version = "0.9" }
+rand_08 = { path = "../rand08", package = "rand", version = "0.8" }
+"#,
+        "pub use rand_08::*; pub use rand::Rng;",
+    );
+    // This member's real name must not shadow the resolved alias above.
+    let manifest = if ambiguous {
+        "[dependencies]\nrand = { path = '../../rand08', version = '0.8' }"
+    } else {
+        ""
+    };
+    write_crate(
+        "client/other",
+        "rand_08",
+        "1.0.0",
+        manifest,
+        "pub struct Decoy;",
+    );
+    let root = tmp.0.join("client");
+    let out = Command::new(env!("CARGO"))
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(&root)
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    root
+}
+
+#[tokio::test]
+async fn resolved_aliases_version_selectors_and_search_keep_distinct_locked_packages() {
+    let tmp = Temp::new();
+    let root = multi_version_workspace(&tmp, false);
+    let docs = backend(&tmp);
+    let tc = toolchain();
+    let env = BTreeMap::new();
+    let get = |path| docs.get_item(&root, &env, &tc, path, 60, false);
+    let search = |term, scope| docs.search(&root, &env, &tc, term, scope, true, false, 10);
+    let cases = [
+        ("rand::Rng", "0.9.1", Kind::Trait),
+        ("rand_08::Rng", "0.8.5", Kind::Struct),
+        ("rand@0.8::Rng", "0.8.5", Kind::Struct),
+        ("rand@0.9.1::Rng", "0.9.1", Kind::Trait),
+        ("rand@0.8", "0.8.5", Kind::Crate),
+    ];
+    let paths = cases.map(|(path, _, _)| path.to_owned());
+    let batch = docs
+        .get_items(&root, &env, &tc, &paths, 60, false)
+        .await
+        .unwrap();
+    assert_eq!(batch.items.len(), cases.len());
+    for ((path, version, kind), entry) in cases.into_iter().zip(batch.items) {
+        let single = get(path).await.unwrap();
+        assert_eq!(single.item, entry.item, "{path}");
+        assert_eq!(single.note, entry.note, "{path}");
+        let item = entry.item.unwrap();
+        assert_eq!(item.path, path);
+        assert_eq!(item.crate_name, "rand");
+        assert_eq!(item.crate_version, version);
+        assert_eq!(item.kind, kind);
+        if kind == Kind::Crate {
+            assert_eq!(item.children[0].path, "rand@0.8::Rng");
+        }
+    }
+    for miss in ["rand@0.8.50::Rng", "rand@0.80::Rng", "rand@::Rng"] {
+        assert!(!get(miss).await.unwrap().found, "{miss}");
+    }
+    let hits = search("rand::Rng", None).await.unwrap().hits;
+    let versions: Vec<_> = hits
+        .iter()
+        .filter(|h| h.path == "rand::Rng")
+        .map(|h| h.crate_version.as_str())
+        .collect();
+    assert_eq!(versions, ["0.8.5", "0.9.1"]);
+    let hits = search("Rng", Some("rand@0.8")).await.unwrap().hits;
+    assert_eq!(hits[0].crate_version, "0.8.5");
+    assert!(hits.iter().all(|hit| hit.crate_version == "0.8.5"));
+
+    // An explicit external export also hides the glob's methods in search.
+    let item = get("client::Rng").await.unwrap().item.unwrap();
+    assert_eq!(item.kind, Kind::Trait);
+    assert!(!get("client::Rng::old_only").await.unwrap().found);
+    let hits = search("Rng", Some("client")).await.unwrap().hits;
+    assert_eq!(hits[0].kind, Kind::Trait);
+    assert!(!hits.iter().any(|hit| hit.path.ends_with("::old_only")));
+}
+
+#[tokio::test]
+async fn same_edge_name_in_two_members_explains_ambiguity_in_single_and_batch_results() {
+    let tmp = Temp::new();
+    let root = multi_version_workspace(&tmp, true);
+    let docs = backend(&tmp);
+    let tc = toolchain();
+    let env = BTreeMap::new();
+    let paths = ["rand::Rng", "rand::Missing", "rand@0.9::Rng"].map(str::to_owned);
+    let batch = docs
+        .get_items(&root, &env, &tc, &paths, 60, false)
+        .await
+        .unwrap();
+    for entry in &batch.items[..2] {
+        let single = docs
+            .get_item(&root, &env, &tc, &entry.path, 60, false)
+            .await
+            .unwrap();
+        assert_eq!(single.note, entry.note);
+        let note = single.note.unwrap();
+        assert!(
+            note.contains("rand@0.8.5") && note.contains("rand@0.9.1"),
+            "{note}"
+        );
+    }
+    assert!(batch.items[0].found);
+    assert!(!batch.items[1].found);
+    assert!(batch.items[2].note.is_none());
+    assert_eq!(batch.items[2].item.as_ref().unwrap().crate_version, "0.9.1");
+    let hits = docs
+        .search(&root, &env, &tc, "Rng", Some("rand"), true, false, 10)
+        .await
+        .unwrap()
+        .hits;
+    assert_eq!(hits.iter().filter(|h| h.path == "rand::Rng").count(), 2);
 }
 
 #[tokio::test]

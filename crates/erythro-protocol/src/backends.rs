@@ -46,6 +46,7 @@ pub struct L3ExecutionResult {
     pub backend: String,
     pub complete: bool,
     pub no_matches: bool,
+    pub effective_filtered: bool,
     pub selection_reason: Option<String>,
     pub fallback_reason: Option<String>,
     pub summary: TestSummary,

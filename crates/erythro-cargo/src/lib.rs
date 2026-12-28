@@ -89,6 +89,7 @@ fn config_file_digest(path: &Path) -> Option<String> {
 fn toolchain_cache_key(root: &Path, env: &BTreeMap<String, String>) -> ToolchainCacheKey {
     let mut relevant = BTreeMap::new();
     for key in [
+        "HOME",
         "PATH",
         "RUSTUP_TOOLCHAIN",
         "RUSTUP_HOME",
@@ -110,18 +111,15 @@ fn toolchain_cache_key(root: &Path, env: &BTreeMap<String, String>) -> Toolchain
             }
         }
     }
-    // Also track rustup's global settings.toml (default toolchain + directory overrides).
+    // Track the settings visible to the child, not the daemon's RUSTUP_HOME.
     let rustup_home = env
         .get("RUSTUP_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os("RUSTUP_HOME")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| {
-            std::env::var_os("HOME")
+            env.get("HOME")
+                .map(std::ffi::OsString::from)
+                .or_else(|| std::env::var_os("HOME"))
                 .filter(|s| !s.is_empty())
                 .map(|home| PathBuf::from(home).join(".rustup"))
         });
@@ -385,6 +383,12 @@ mod tests {
         .unwrap();
         let with_settings = toolchain_cache_key(&project, &env);
         assert_ne!(updated_parent, with_settings);
+
+        // Without an explicit RUSTUP_HOME, rustup uses the child's HOME.
+        let home = BTreeMap::from([("HOME".into(), dir.display().to_string())]);
+        let before = toolchain_cache_key(&project, &home);
+        fs::rename(&rustup, dir.join(".rustup")).unwrap();
+        assert_ne!(before, toolchain_cache_key(&project, &home));
 
         let _ = fs::remove_dir_all(dir);
     }

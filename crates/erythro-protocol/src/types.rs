@@ -154,7 +154,12 @@ impl CheckSpec {
 
     pub fn scope_label(&self) -> String {
         if self.workspace && self.packages.is_empty() && self.target_args.is_empty() {
-            "workspace".to_string()
+            match self.target_kinds {
+                TargetKindScope::Default | TargetKindScope::AllTargets => "workspace".to_string(),
+                TargetKindScope::Lib => "workspace:lib".to_string(),
+                TargetKindScope::Bins => "workspace:bins".to_string(),
+                TargetKindScope::Tests => "workspace:tests".to_string(),
+            }
         } else if !self.packages.is_empty() {
             format!("packages:{}", self.packages.join(","))
         } else {
@@ -163,7 +168,14 @@ impl CheckSpec {
     }
 
     pub fn completeness(&self) -> Completeness {
-        if self.workspace && self.packages.is_empty() && self.target_args.is_empty() {
+        if self.workspace
+            && self.packages.is_empty()
+            && self.target_args.is_empty()
+            && matches!(
+                self.target_kinds,
+                TargetKindScope::Default | TargetKindScope::AllTargets
+            )
+        {
             Completeness::Workspace
         } else {
             Completeness::PartialPackage
@@ -413,6 +425,9 @@ pub enum EffectCompleteness {
     DynamicDispatch,
     UnlistedDep,
     DropNotTracked,
+    MacroNotExpanded,
+    UnresolvedCall,
+    BudgetExhausted,
 }
 
 /// Concrete source site explaining an inferred effect or local `unsafe` block.

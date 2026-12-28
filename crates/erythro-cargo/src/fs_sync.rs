@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use erythro_protocol::{RevisionId, WorkspaceSnapshot};
@@ -36,8 +36,39 @@ fn git_index_locked(root: &Path) -> io::Result<bool> {
     dir.join("index.lock").try_exists()
 }
 
-fn files(root: &Path, touched: &[PathBuf]) -> io::Result<BTreeSet<PathBuf>> {
-    let mut paths = BTreeSet::new();
+// The leaf (and possibly its parents) no longer exists. Resolve surviving
+// symlinks before processing ".." so a hint cannot escape the workspace.
+fn missing_relative(root: &Path, path: &Path) -> Option<PathBuf> {
+    let mut resolved = root.to_owned();
+    for part in path.strip_prefix(root).ok()?.components() {
+        match part {
+            Component::Normal(name) => {
+                resolved.push(name);
+                if resolved.is_symlink() {
+                    resolved = resolved.canonicalize().ok()?;
+                    if !resolved.starts_with(root) {
+                        return None;
+                    }
+                }
+            }
+            Component::ParentDir if resolved != root => {
+                resolved.pop();
+            }
+            _ => return None,
+        }
+    }
+    let relative = resolved.strip_prefix(root).ok()?;
+    (!relative.as_os_str().is_empty()).then(|| relative.to_owned())
+}
+
+#[derive(Default)]
+struct Inputs {
+    files: BTreeSet<PathBuf>,
+    tombstones: BTreeSet<PathBuf>,
+}
+
+fn files(root: &Path, touched: &[PathBuf]) -> io::Result<Inputs> {
+    let mut inputs = Inputs::default();
     let entries = WalkDir::new(root).into_iter().filter_entry(|e| {
         e.depth() == 0 || !matches!(e.file_name().to_str(), Some("target" | ".git" | ".erythro"))
     });
@@ -59,27 +90,33 @@ fn files(root: &Path, touched: &[PathBuf]) -> io::Result<BTreeSet<PathBuf>> {
                     .canonicalize()
                     .is_ok_and(|p| p.starts_with(root) && p.is_file()))
         {
-            paths.insert(relative.to_owned());
+            inputs.files.insert(relative.to_owned());
         }
     }
     for path in touched {
-        let path = match root.join(path).canonicalize() {
+        let path = root.join(path);
+        let path = match path.canonicalize() {
             Ok(path) => path,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(relative) = missing_relative(root, &path) {
+                    inputs.tombstones.insert(relative);
+                }
+                continue;
+            }
             Err(e) => return Err(e),
         };
         if let Ok(relative) = path.strip_prefix(root)
             && path.is_file()
         {
-            paths.insert(relative.to_owned());
+            inputs.files.insert(relative.to_owned());
         }
     }
-    Ok(paths)
+    Ok(inputs)
 }
 
-fn digest(root: &Path, files: &BTreeSet<PathBuf>) -> io::Result<String> {
+fn digest(root: &Path, inputs: &Inputs) -> io::Result<String> {
     let mut hash = blake3::Hasher::new();
-    for relative in files {
+    for relative in &inputs.files {
         let path = root.join(relative);
         let name = relative.as_os_str().as_encoded_bytes();
         // Length-prefix both fields to distinguish adjacent variable-length records.
@@ -101,6 +138,14 @@ fn digest(root: &Path, files: &BTreeSet<PathBuf>) -> io::Result<String> {
             hash.update(&modified.to_le_bytes());
         }
     }
+    // A first hint may arrive only after deletion. Distinguish that state
+    // from both an unobserved file and a present file with empty content.
+    for relative in &inputs.tombstones {
+        let name = relative.as_os_str().as_encoded_bytes();
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name);
+        hash.update(b"T");
+    }
     Ok(hash.finalize().to_hex().to_string())
 }
 
@@ -111,13 +156,13 @@ pub(crate) fn scan_snapshot(
     prev_digest: Option<&str>,
 ) -> io::Result<WorkspaceSnapshot> {
     let root = root.canonicalize()?;
-    let paths = files(&root, touched)?;
-    let content_digest = digest(&root, &paths)?;
+    let inputs = files(&root, touched)?;
+    let content_digest = digest(&root, &inputs)?;
     let changed = prev_digest != Some(&content_digest);
     Ok(WorkspaceSnapshot {
         revision_id: prev_revision + u64::from(changed),
         content_digest,
-        file_count: paths.len(),
+        file_count: inputs.files.len(),
         git_index_locked: git_index_locked(&root)?,
     })
 }
@@ -125,6 +170,35 @@ pub(crate) fn scan_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tombstones_are_deduplicated_relative_records_and_never_escape_root() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .canonicalize()
+            .unwrap();
+        let scan = |paths: &[PathBuf]| scan_snapshot(&root, paths, 0, None).unwrap();
+        let clean = scan(&[]);
+        assert_eq!(
+            scan(&[
+                "../gone.sql".into(),
+                root.join("src/../../gone.sql"),
+                root.parent().unwrap().join("gone.sql"),
+            ]),
+            clean
+        );
+        let missing = scan(&["gone/a".into(), "gone/b".into()]);
+        assert_eq!(missing.file_count, clean.file_count);
+        assert_ne!(missing.content_digest, clean.content_digest);
+        assert_ne!(missing, scan(&["gone/a".into(), "gone/c".into()]));
+        assert_eq!(
+            missing,
+            scan(&[
+                root.join("gone/b"),
+                "./gone/../gone/a".into(),
+                "gone/b".into(),
+            ])
+        );
+    }
 
     #[test]
     fn snapshot_order_and_duplicate_hints_do_not_change_revision() {

@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use erythro_protocol::{
-    BuildLogsParams, CheckCommand, DiagnosticsGetParams, RpcRequest, RpcResponse, TestsRunParams,
-    VerifyDiscoverParams, VerifyKind, VerifyRunParams,
+    BuildLogsParams, CheckCommand, DiagnosticsGetParams, RpcRequest, RpcResponse, TargetKindScope,
+    TestsRunParams, VerifyDiscoverParams, VerifyKind, VerifyRunParams,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -42,8 +42,11 @@ static TOOLS: LazyLock<[Value; 7]> = LazyLock::new(|| {
             "Check or lint the workspace or packages. Pass touched_paths after edits. Only authoritative L2 is final.",
             json!({
                 "command":{"type":"string","enum":["check","clippy"]},
-                "packages":strings,"all_targets":flag,"features":strings,
-                "all_features":flag,"no_default_features":flag,"touched_paths":strings,
+                "deny_warnings":{"type":"boolean","default":false,"description":"Fail on compiler or Clippy warnings (CI-equivalent -D warnings)."},
+                "packages":strings,"all_targets":flag,
+                "target_kinds":{"type":"string","enum":["default","lib","bins","tests","all_targets"],"description":"Select Cargo targets. all_targets: true is shorthand for target_kinds: \"all_targets\"."},
+                "target_triple":{"type":"string","description":"Explicit target triple (--target); omit to use Cargo's default."},
+                "features":strings,"all_features":flag,"no_default_features":flag,"touched_paths":strings,
                 "min_level":{"type":"string","enum":["L2","L1"]},"wait_ms":number,
                 "severity":{"type":"string","enum":["error","warning","note","help"]},
                 "limit":number,"diff_from_revision":number,"force_refresh":flag,
@@ -108,7 +111,7 @@ static TOOLS: LazyLock<[Value; 7]> = LazyLock::new(|| {
             "Discover erythro capabilities, active Rust toolchain/edition features, stdlib docs, workspace docs, and exact Cargo.lock dependency APIs & doc comments.",
             json!({
                 "action":{"type":"string","enum":["capabilities","crates","item","items","search"]},
-                "path":{"type":"string","description":"One Rust path for item, e.g. tokio::sync::watch::Sender."},
+                "path":{"type":"string","description":"One Rust path, e.g. tokio::sync::watch::Sender. Use crate@version::Item to disambiguate locked versions."},
                 "paths":{"type":"array","items":string,"minItems":1,"maxItems":crate::MAX_DOC_PATHS,"description":"Batch Rust paths in one request with action items (also accepted for item instead of path)."},
                 "query":{"type":"string","description":"Required for search: match names, signatures and doc comments."},
                 "crate_name":{"type":"string","description":"Restrict search to one crate."},
@@ -179,6 +182,11 @@ fn tool_request(
                     None | Some(CheckCommand::Check | CheckCommand::Clippy)
                 ),
                 "expected command check or clippy"
+            );
+            ensure!(
+                !p.all_targets
+                    || matches!(p.target_kinds, None | Some(TargetKindScope::AllTargets)),
+                "all_targets: true conflicts with target_kinds other than \"all_targets\""
             );
             p.ctx = ctx;
             request("diagnostics.get", p)
@@ -397,9 +405,17 @@ mod tests {
                 "rust_docs",
             ]
         );
-        let retry = &tools[1]["inputSchema"]["properties"]["retry_superseded"];
-        assert_eq!(retry["type"], "boolean");
-        assert_eq!(retry["default"], true);
+        let check = &tools[1]["inputSchema"]["properties"];
+        assert_eq!(check["retry_superseded"]["type"], "boolean");
+        assert_eq!(check["retry_superseded"]["default"], true);
+        assert_eq!(check["deny_warnings"]["type"], "boolean");
+        assert_eq!(check["deny_warnings"]["default"], false);
+        assert_eq!(check["target_kinds"]["type"], "string");
+        assert_eq!(
+            check["target_kinds"]["enum"],
+            json!(["default", "lib", "bins", "tests", "all_targets"])
+        );
+        assert_eq!(check["target_triple"]["type"], "string");
         let test = &tools[2]["inputSchema"]["properties"];
         assert_eq!(
             test["linker"]["enum"],
@@ -459,6 +475,53 @@ mod tests {
             assert_eq!(tool["inputSchema"]["properties"]["root"]["type"], "string");
             assert_eq!(tool["inputSchema"]["properties"]["full"]["type"], "boolean");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        }
+    }
+
+    #[test]
+    fn check_forwards_warning_policy_and_cargo_targets() {
+        let (req, _) = tool_request("rust_check", json!({}), None).unwrap();
+        assert_eq!(req.params["deny_warnings"], false);
+        assert!(req.params["target_kinds"].is_null());
+        assert!(req.params["target_triple"].is_null());
+        for kind in ["default", "lib", "bins", "tests", "all_targets"] {
+            let args = json!({
+                "command":"clippy", "deny_warnings":true,
+                "target_kinds":kind, "target_triple":"wasm32-unknown-unknown"
+            });
+            let (req, _) = tool_request("rust_check", args, None).unwrap();
+            assert_eq!(req.method, "diagnostics.get");
+            assert_eq!(req.params["command"], "clippy");
+            assert_eq!(req.params["deny_warnings"], true);
+            assert_eq!(req.params["target_kinds"], kind);
+            assert_eq!(req.params["target_triple"], "wasm32-unknown-unknown");
+        }
+        for bad in [
+            json!({"deny_warnings":"true"}),
+            json!({"target_kinds":"examples"}),
+            json!({"target_triple":42}),
+        ] {
+            assert!(tool_request("rust_check", bad, None).is_err());
+        }
+    }
+
+    #[test]
+    fn check_accepts_all_targets_alias_but_rejects_conflicting_scopes() {
+        for args in [
+            json!({"all_targets":true}),
+            json!({"all_targets":true,"target_kinds":"all_targets"}),
+            json!({"all_targets":false,"target_kinds":"tests"}),
+        ] {
+            let (req, _) = tool_request("rust_check", args.clone(), None).unwrap();
+            assert_eq!(req.params["all_targets"], args["all_targets"]);
+            assert_eq!(req.params["target_kinds"], args["target_kinds"]);
+        }
+        for kind in ["default", "lib", "bins", "tests"] {
+            let args = json!({"all_targets":true,"target_kinds":kind});
+            let error = tool_request("rust_check", args, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("all_targets") && error.contains("target_kinds"));
         }
     }
 
@@ -882,7 +945,7 @@ mod tests {
     #[test]
     fn docs_paths_batch_for_both_item_actions_including_singleton_arrays() {
         for action in ["items", "item"] {
-            for paths in [json!(["pkg::A"]), json!(["pkg::B", "pkg::A"])] {
+            for paths in [json!(["pkg::A"]), json!(["pkg@1.0.0::B", "pkg@2.0.0::A"])] {
                 let (req, full) = tool_request(
                     "rust_docs",
                     json!({

@@ -3,7 +3,7 @@
 use erythro_protocol::{VerifyFinding, VerifySummary};
 use serde_json::Value;
 
-use super::Tool;
+use super::{Tool, harness_matches};
 use crate::process::append_tail;
 
 pub(super) const MAX_FINDINGS: usize = 32;
@@ -142,6 +142,9 @@ pub(super) struct Output {
 impl Output {
     pub fn line(&mut self, tool: Tool, line: &str, filters: &[String]) {
         let line = line.trim();
+        let case = line
+            .strip_prefix("test ")
+            .and_then(|s| s.rsplit_once(" ... "));
         match tool {
             Tool::Mutants => {
                 if let Some((status, name)) = line.split_once(char::is_whitespace) {
@@ -154,22 +157,22 @@ impl Output {
                 return;
             }
             Tool::Proptest => self.proptest(line),
-            Tool::Loom => self.loom(line),
+            Tool::Loom => {
+                // A libtest name (e.g. tests::no_deadlock) is not diagnostic text.
+                if case.is_none() {
+                    self.loom(line);
+                }
+            }
             Tool::Miri | Tool::Asan | Tool::Tsan => self.runtime_error(tool, line),
         }
         // Prefer per-case results so that an unrelated test whose name merely
         // contains a disabled harness name cannot certify that harness.
-        if let Some((name, status)) = line
-            .strip_prefix("test ")
-            .and_then(|s| s.rsplit_once(" ... "))
-        {
+        let filtered_harness = matches!(tool, Tool::Proptest | Tool::Loom) && !filters.is_empty();
+        if let Some((name, status)) = case {
             self.saw_case = true;
-            if matches!(tool, Tool::Proptest | Tool::Loom)
-                && !filters.is_empty()
-                && !filters
-                    .iter()
-                    .any(|f| name == f || name.rsplit("::").next() == Some(f.as_str()))
+            if filtered_harness
                 && status == "ok"
+                && !filters.iter().any(|f| harness_matches(name, f))
             {
                 return;
             }
@@ -193,7 +196,8 @@ impl Output {
                 let n = n as usize;
                 let s = &mut self.report.summary;
                 match what {
-                    "passed" => s.passed = s.passed.saturating_add(n),
+                    // Counts alone cannot prove which harness ran.
+                    "passed" if !filtered_harness => s.passed = s.passed.saturating_add(n),
                     "failed" => s.failed = s.failed.saturating_add(n),
                     "ignored" => s.skipped = s.skipped.saturating_add(n),
                     _ => {}
@@ -272,6 +276,8 @@ impl Output {
     }
 
     fn loom(&mut self, line: &str) {
+        let diagnostic = line.strip_prefix("error: ").unwrap_or(line);
+        let diagnostic = diagnostic.strip_prefix("loom: ").unwrap_or(diagnostic);
         if line.contains("panicked at") {
             self.panic = Some(compact(line, 300));
         } else if !line.is_empty()
@@ -280,7 +286,12 @@ impl Output {
             let mut f = finding("loom", line);
             f.location = location(&panic);
             self.report.push(f);
-        } else if line.contains("deadlock") || line.contains("Causality violation") {
+        } else if diagnostic
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| word.trim_end_matches([';', ':', ',']) == "deadlock")
+            || diagnostic.starts_with("Causality violation")
+        {
             self.report.push(finding("loom", line));
         }
     }
@@ -304,6 +315,11 @@ impl Output {
     }
 
     pub fn finish(mut self, tool: Tool) -> Report {
+        if tool == Tool::Loom
+            && let Some(panic) = self.panic.take()
+        {
+            self.report.push(finding("loom", &panic));
+        }
         if let Some(last) = self.report.findings.last_mut()
             && tool == Tool::Kani
         {
@@ -458,6 +474,60 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 filtered out",
                 .passed,
             1
         );
+    }
+
+    #[test]
+    fn loom_status_lines_are_not_deadlock_diagnostics() {
+        let passed = parse(
+            Tool::Loom,
+            "Compiling deadlock v1.0.0
+test tests::no_deadlock ... ok
+test deadlock ... ok
+test tests::deadlock ... ignored, checks deadlock
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 filtered out",
+        );
+        assert!(passed.findings.is_empty());
+        assert_eq!(passed.summary.passed, 2);
+        assert_eq!(passed.summary.skipped, 1);
+        assert_eq!(passed.summary.failed, 0);
+        for diagnostic in [
+            "test tests::no_deadlock ... FAILED",
+            "thread 'worker' panicked at src/lib.rs:2:1: deadlock!",
+            "deadlock; threads = [blocked, blocked]",
+            "error: loom: deadlock detected",
+            "Causality violation: Concurrent write accesses",
+        ] {
+            let failed = parse(Tool::Loom, diagnostic);
+            assert_eq!(failed.summary.failed, 1, "{diagnostic}");
+            assert_eq!(failed.findings.len(), 1, "{diagnostic}");
+        }
+    }
+
+    #[test]
+    fn qualified_harnesses_require_a_full_path_or_a_segment_aligned_suffix() {
+        for tool in [Tool::Proptest, Tool::Loom] {
+            for (name, expected) in [
+                ("prop::roundtrip", 1),
+                ("nested::prop::roundtrip", 1),
+                ("unit::roundtrip", 0),
+                ("roundtrip", 0),
+                ("notprop::roundtrip", 0),
+                ("prop::roundtrip_more", 0),
+            ] {
+                let mut out = Output::default();
+                let filters = ["prop::roundtrip".into()];
+                out.line(tool, &format!("test {name} ... ok"), &filters);
+                out.line(tool, "test result: ok. 1 passed; 0 failed;", &filters);
+                assert_eq!(out.finish(tool).summary.passed, expected, "{name}");
+            }
+            let mut out = Output::default();
+            out.line(
+                tool,
+                "test result: ok. 1 passed; 0 failed;",
+                &["prop::roundtrip".into()],
+            );
+            assert_eq!(out.finish(tool).summary.passed, 0);
+        }
     }
 
     #[test]

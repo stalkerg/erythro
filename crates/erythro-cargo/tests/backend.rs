@@ -279,6 +279,7 @@ async fn affected_l3_fallback_tests_every_member_not_only_cargo_defaults() -> Re
         result.selection_reason.as_deref(),
         Some("fallback_full_workspace")
     );
+    assert!(result.effective_filtered);
     assert!(result.log.command.contains("--workspace"));
     assert!(!result.log.command.contains(" -p "));
     assert_eq!(result.summary.passed, 12, "{:?}", result.log);
@@ -413,6 +414,70 @@ async fn barrier_tracks_data_touched_paths_and_relative_worktree_gitdir() -> Res
 }
 
 #[tokio::test]
+async fn first_hint_after_include_str_deletion_invalidates_the_snapshot() -> Result<()> {
+    let s = Sandbox::new()?;
+    let src = s.root.join("crates/core/src");
+    let schema = src.join("schema.sql");
+    fs::write(&schema, "SELECT 1;")?;
+    fs::write(
+        src.join("lib.rs"),
+        r#"pub const SCHEMA: &str = include_str!("schema.sql");"#,
+    )?;
+    let mut check = s.check();
+    check.spec.packages = vec!["core".into()];
+    let before = s.cargo.scan_snapshot(&s.root, &[], 0, None).await?;
+    let green = s.cargo.run_l2(check.clone(), no_cancel()).await?;
+    assert_eq!(green.status, DiagnosticStatus::Ok, "{:?}", green.log);
+
+    fs::remove_file(&schema)?;
+    let deleted = s
+        .cargo
+        .scan_snapshot(
+            &s.root,
+            std::slice::from_ref(&schema),
+            before.revision_id,
+            Some(&before.content_digest),
+        )
+        .await?;
+    assert_ne!(deleted.content_digest, before.content_digest);
+    assert_eq!(deleted.revision_id, before.revision_id + 1);
+    let failed = s.cargo.run_l2(check, no_cancel()).await?;
+    assert_eq!(failed.status, DiagnosticStatus::Failed, "{:?}", failed.log);
+    assert!(
+        failed
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("schema.sql"))
+    );
+
+    std::os::unix::fs::symlink(&src, s.root.join("alias"))?;
+    std::os::unix::fs::symlink(&s.base, s.root.join("outside"))?;
+    let hints = ["alias/schema.sql".into(), "outside/schema.sql".into()];
+    let same = s
+        .cargo
+        .scan_snapshot(
+            &s.root,
+            &hints,
+            deleted.revision_id,
+            Some(&deleted.content_digest),
+        )
+        .await?;
+    assert_eq!(same, deleted);
+    fs::write(schema, "")?;
+    let restored = s
+        .cargo
+        .scan_snapshot(
+            &s.root,
+            &hints,
+            deleted.revision_id,
+            Some(&deleted.content_digest),
+        )
+        .await?;
+    assert_ne!(restored.content_digest, deleted.content_digest);
+    Ok(())
+}
+
+#[tokio::test]
 async fn locked_check_and_clippy_do_not_substitute_for_one_another() -> Result<()> {
     let s = Sandbox::new()?;
     let mut req = s.check();
@@ -450,6 +515,112 @@ async fn locked_check_and_clippy_do_not_substitute_for_one_another() -> Result<(
         lib.diagnostics
             .iter()
             .any(|d| d.code.as_deref() == Some("E0425"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn deny_warnings_fails_l2_with_compiler_diagnostics_and_keeps_client_flags() -> Result<()> {
+    let s = Sandbox::new()?;
+    fs::write(
+        s.root.join("crates/core/src/lib.rs"),
+        r#"
+        #[cfg(not(from_client))]
+        compile_error!("client flags were lost");
+        pub fn identity(n: u32) -> u32 {
+            let unused = 1;
+            n + 0
+        }
+        "#,
+    )?;
+    for (command, lint) in [
+        (CheckCommand::Clippy, "clippy::identity_op"),
+        (CheckCommand::Check, "unused_variables"),
+    ] {
+        let mut req = s.check();
+        req.spec.command = command;
+        req.spec.packages = vec!["core".into()];
+        req.env.insert(
+            "RUSTFLAGS".into(),
+            "--cfg from_client --check-cfg=cfg(from_client)".into(),
+        );
+        let permissive = s.cargo.run_l2(req.clone(), no_cancel()).await?;
+        assert_eq!(
+            permissive.status,
+            DiagnosticStatus::Ok,
+            "{:?}",
+            permissive.log
+        );
+        assert!(
+            permissive.diagnostics.iter().any(|d| {
+                d.severity == DiagnosticSeverity::Warning && d.code.as_deref() == Some(lint)
+            }),
+            "{:?}",
+            permissive.diagnostics
+        );
+
+        req.spec.compiler_flags.push("-Dwarnings".into());
+        let strict = s.cargo.run_l2(req, no_cancel()).await?;
+        assert_eq!(strict.status, DiagnosticStatus::Failed, "{:?}", strict.log);
+        assert!(strict.build_error.is_none());
+        assert_ne!(strict.log.exit_code, Some(0));
+        assert_eq!(
+            strict.log.command.ends_with(" -- -D warnings"),
+            command == CheckCommand::Clippy
+        );
+        assert!(
+            strict.diagnostics.iter().any(|d| {
+                d.severity == DiagnosticSeverity::Error && d.code.as_deref() == Some(lint)
+            }),
+            "{:?}",
+            strict.diagnostics
+        );
+        assert!(
+            !strict
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("client flags were lost"))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn deny_warnings_extends_encoded_flags_or_clippy_arguments_once() -> Result<()> {
+    let mut s = Sandbox::new()?;
+    s.script(
+        "cargo",
+        r#"
+        printf '%s\n' "$CARGO_ENCODED_RUSTFLAGS" "$RUSTFLAGS"
+        echo '{"reason":"build-finished","success":true}'
+    "#,
+    )?;
+    let mut req = s.check();
+    req.env
+        .insert("CARGO_ENCODED_RUSTFLAGS".into(), "--cfg\x1fclient".into());
+    req.env.insert("RUSTFLAGS".into(), "--cfg shadowed".into());
+    req.spec.compiler_flags.push("-Dwarnings".into());
+    let check = s.cargo.run_l2(req.clone(), no_cancel()).await?;
+    assert!(
+        check
+            .log
+            .stdout_tail
+            .starts_with("--cfg\x1fclient\x1f-D\x1fwarnings\n")
+    );
+    req.spec.command = CheckCommand::Clippy;
+    req.spec.extra_args = vec!["-W".into(), "clippy::pedantic".into()];
+    let clippy = s.cargo.run_l2(req, no_cancel()).await?;
+    assert!(
+        clippy
+            .log
+            .stdout_tail
+            .starts_with("--cfg\x1fclient\n--cfg shadowed\n")
+    );
+    assert!(
+        clippy
+            .log
+            .command
+            .ends_with(" -- -W clippy::pedantic -D warnings")
     );
     Ok(())
 }
@@ -638,12 +809,14 @@ async fn filter_then_workspace_with_doctests() -> Result<()> {
     req.filter = Some("Invoice".into());
     let docs = s.cargo.run_l3(req.clone(), no_cancel()).await?;
     assert!(docs.complete && !docs.no_matches, "{:?}", docs.log);
+    assert!(docs.effective_filtered);
     assert_eq!(docs.summary.passed, 1, "{:?}", docs.log);
     assert!(docs.tests[0].binary_id.starts_with("doctest:"));
 
     req.filter = None;
     let result = s.cargo.run_l3(req, no_cancel()).await?;
     assert!(result.complete && !result.no_matches, "{:?}", result.log);
+    assert!(!result.effective_filtered);
     assert_eq!(result.summary.passed, 16, "{:?}", result.log);
     assert_eq!(
         result
@@ -655,6 +828,25 @@ async fn filter_then_workspace_with_doctests() -> Result<()> {
     );
     assert_eq!(result.log.command.matches("--doc").count(), 1);
     assert!(result.log.stdout_tail.len() <= 16384 && result.log.stderr_tail.len() <= 16384);
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_request_selectors_independently_mark_the_run_filtered() -> Result<()> {
+    let mut s = Sandbox::new()?;
+    s.script("cargo", "exit 0")?;
+    for (packages, targets, extra) in [
+        (vec!["core".into()], vec![], vec![]),
+        (vec![], vec!["--lib".into()], vec![]),
+        (vec![], vec![], vec!["--ignored".into()]),
+    ] {
+        let mut req = s.tests();
+        req.spec.packages = packages;
+        req.spec.target_args = targets;
+        req.spec.extra_args = extra;
+        let result = s.cargo.run_l3(req, no_cancel()).await?;
+        assert!(result.effective_filtered, "{:?}", result.log);
+    }
     Ok(())
 }
 

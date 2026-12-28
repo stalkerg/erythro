@@ -86,8 +86,23 @@ an unfamiliar workspace. Once authorized:
 erythro trust
 erythro overview --pretty
 erythro check --wait-ms 120000 --pretty
-erythro check --clippy --all-targets --wait-ms 120000
+erythro check --clippy --deny-warnings --all-targets --wait-ms 120000
 ```
+
+**Match CI's warning policy.** `--deny-warnings` makes compiler and Clippy
+warnings fail the check. The last command above matches
+`cargo clippy --workspace --all-targets --locked -- -D warnings`.
+Without `--clippy`, the flag adds `-D warnings` to the compiler flags for
+this check. It is off by default. To run the same Clippy check via MCP,
+call `rust_check` with `deny_warnings: true`:
+
+```json
+{"command":"clippy","deny_warnings":true,"target_kinds":"all_targets","wait_ms":120000}
+```
+
+Match CI's features and target as well. MCP `target_triple` corresponds to
+`--target`. Use `target_kinds` to select `default`, `lib`, `bins`, `tests` or
+`all_targets`. The shorthand `all_targets: true` conflicts with any other kind.
 
 The first workspace request starts the daemon automatically. A trusted
 worktree gets a watcher; after edits settle, it starts a locked workspace
@@ -179,6 +194,11 @@ erythro docs --search "channel" --crate tokio --limit 5
 erythro docs std::sync::OnceLock --full
 ```
 
+If `Cargo.lock` contains multiple versions of a crate, run `erythro docs --crates`
+to find the exact version, then use `crate@version::Item`. For example, if
+Tokio 1.55.0 is locked, use `erythro docs tokio@1.55.0::sync::watch::Sender`.
+The same syntax works in MCP `rust_docs` with `path` or batched `paths`.
+
 Pass up to 32 paths in one command instead of a shell loop. The batch returns
 one `rev` and an ordered `items` array. Check each entry's `found`: a miss can
 include suggestions alongside successful lookups. Use `--full` for unabridged
@@ -191,7 +211,10 @@ Standard library docs need `rust-src` for the active toolchain. Check
 **Interpret the result, not just the diagnostics list.** L1 is provisional.
 For a final workspace check require `status: "ok"`, `level: "L2"`,
 `auth: true`, `errors: 0`, `scope: "workspace"`, and no `req_rev`, `comp` or
-`err`. Use `--full` for the raw protocol response including spans and job IDs.
+`err`. Checks restricted to `--lib`, `--bins` or `--tests` are partial.
+If the first nonempty replacement in `fix` differs in location or extent
+from the primary span, `fix_at` gives its range. Use `--full` for all spans,
+fixes and job IDs.
 
 **Overlapping edits.** If files change during a check, `--retry-superseded`
 lets the daemon retry once against the new revision within the original
@@ -204,7 +227,8 @@ individual Cargo targets before building. For example, editing only
 edits can't be narrowed to specific targets, erythro uses the affected
 packages or falls back to the workspace. A pruned run is partial:
 `complete: false`, `ok: false`, nonzero exit even if every selected test
-passed. Inspect `sel`, `fallback`, counts and failures. Do not chain this
+passed. Inspect `sel`, `fallback`, counts and failures. Use `bin` to tell
+identically named tests apart in different binaries. Do not chain this
 exploratory step with `&&` as if it were a final pass. Before committing:
 
 ```sh
@@ -235,7 +259,7 @@ setup = ["./scripts/test-db", "start-and-migrate"]
 teardown = ["./scripts/test-db", "stop"]
 test_threads = 1
 nextest_profile = "ci"
-extra_args = ["--nocapture"]
+# extra_args = ["--nocapture"]  # Nonempty project arguments make runs partial.
 
 [test.env]
 APP_ENV = "test"
@@ -263,7 +287,9 @@ erythro test --test-threads 1 --no-hooks -- --skip slow
 
 The equivalent `rust_test` arguments are
 `{"test_threads":1,"no_hooks":true,"extra_args":["--skip","slow"]}`.
-Remove such filters for final verification.
+For final verification, remove filters and leave `[test].extra_args` empty.
+Project arguments can filter a run, so erythro treats a nonempty list as
+partial even in workspace mode.
 
 ## 4. Connect an MCP client
 
@@ -504,7 +530,7 @@ MCP configuration.
 | `superseded` on a cold build | A `build.rs` that generates sources inside the tree may change inputs mid-run. Try `erythro check --retry-superseded` (already enabled for MCP checks). If it persists, inspect the generator or concurrent edits instead of looping. Never count a superseded result as a pass. |
 | `lockfile_out_of_date` | The locked build needs a lockfile change. Ask for approval, update and review `Cargo.lock` deliberately, then rerun the locked check. Do not silently use `--unlocked`. |
 | `degraded` LSP or missing navigation | Check `erythro doctor` and `erythro overview`. Match rust-analyzer and proc macros to the worktree toolchain, fix build-script errors, then retry navigation. Use L2 for the build verdict. |
-| `timeout` on first check | Inspect `erythro status` and pull again with a longer `--wait-ms`. For tests and L4 use `--timeout-ms`; configure a longer client-side MCP timeout too. |
+| `timeout` on first check | The job may still be running. Use `job` with `erythro logs --job-id ID` or `erythro cancel --job-id ID` (MCP: `rust_logs` with `job_id`). To wait longer, increase `--wait-ms` for checks, `--timeout-ms` for tests and L4, and the MCP client timeout. |
 | `no_targets` | No matching verification ran. Check the package, filter and `verify discover` output before drawing conclusions. |
 | `daemon_unavailable` | Check `erythro doctor --pretty`, the socket path and the client's `PATH`. If no daemon is running, run `erythro daemon start` in a terminal to see startup errors. |
 | Disk or memory pressure | Inspect `erythro status --pretty` for disk and proportional set size (PSS), or `erythro status` for lane details. Reduce concurrent worktrees or jobs and use a disk-backed cache. |

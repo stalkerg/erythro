@@ -19,12 +19,25 @@ use erythro_protocol::{
     DocsCratesResponse, DocsItemResponse, DocsItemsResponse, DocsSearchResponse, ToolchainIdentity,
 };
 use tokio::process::Command;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::{JoinError, JoinSet, spawn_blocking};
 
 use cache::Cache;
-use metadata::{Catalog, Graph, INSTALL, NO_SRC, STD, normalize, std_src};
+use metadata::{Catalog, CrateSpec, Graph, INSTALL, NO_SRC, std_src};
 
 type Env = BTreeMap<String, String>;
+
+// Every query worker can cold-load dependencies, including through re-exports.
+// Move the permit into the blocking job so cancellation cannot free it early.
+const PARSE_LIMIT: usize = 8;
+static PARSE_SLOTS: Semaphore = Semaphore::const_new(PARSE_LIMIT);
+
+async fn parse_permit() -> SemaphorePermit<'static> {
+    PARSE_SLOTS
+        .acquire()
+        .await
+        .expect("parse semaphore is never closed")
+}
 
 /// Configuration for `RealDocsBackend`.
 #[derive(Debug, Clone)]
@@ -176,7 +189,9 @@ impl DocsBackend for RealDocsBackend {
             self.graph(root, env, toolchain).await?
         };
         let cache = self.cache.clone();
+        let permit = parse_permit().await;
         spawn_blocking(move || {
+            let _permit = permit;
             query::item(
                 &mut query::Lookup::new(&cache),
                 &graph,
@@ -215,7 +230,9 @@ impl DocsBackend for RealDocsBackend {
         };
         let paths = paths.to_vec();
         let cache = self.cache.clone();
+        let permit = parse_permit().await;
         spawn_blocking(move || {
+            let _permit = permit;
             query::items(
                 &cache,
                 &workspace,
@@ -250,21 +267,25 @@ impl DocsBackend for RealDocsBackend {
         if terms.is_empty() || limit == 0 {
             return Ok(result);
         }
-        let scope = crate_name.map(normalize);
+        let scope = crate_name.map(CrateSpec::parse);
         let mut graphs = Vec::new();
-        if !scope.as_deref().is_some_and(|s| STD.contains(&s)) {
+        if !scope.as_ref().is_some_and(CrateSpec::is_std) {
             graphs.push(self.graph(root, env, toolchain).await?);
         }
-        if scope.as_deref().map_or(include_std, |s| STD.contains(&s)) {
-            if std_src(&toolchain.sysroot, scope.as_deref().unwrap_or("std")).is_file() {
+        if scope.as_ref().map_or(include_std, CrateSpec::is_std) {
+            let name = scope.as_ref().map_or("std", |s| s.name.as_str());
+            if tokio::fs::metadata(std_src(&toolchain.sysroot, name))
+                .await
+                .is_ok_and(|m| m.is_file())
+            {
                 graphs.push(Arc::new(Graph::stdlib(toolchain)));
             } else {
                 result.note = Some(NO_SRC.into());
             }
         }
 
-        // Limit simultaneous cold parses. A broad search visits workspace and
-        // direct packages, not the entire transitive dependency graph.
+        // A broad search visits workspace and direct packages, not the
+        // entire transitive dependency graph.
         let mut jobs = JoinSet::new();
         let mut ranked = Vec::new();
         let mut skipped = Vec::new();
@@ -280,19 +301,21 @@ impl DocsBackend for RealDocsBackend {
             Ok(())
         };
         for graph in graphs {
-            let selected = scope.as_ref().and_then(|s| graph.find(s));
+            let selected = scope.as_ref().map(|s| graph.find(s));
             for (i, p) in graph.packages.iter().enumerate() {
-                if scope.is_some() {
-                    if selected.is_none_or(|s| s.id != p.id) {
+                if let Some(selected) = &selected {
+                    if !selected.iter().any(|s| s.id == p.id) {
                         continue;
                     }
                 } else if p.info.origin == DocOrigin::Dependency && !(include_deps && p.direct) {
                     continue;
                 }
-                if p.info.origin == DocOrigin::Stdlib && !p.src.is_file() {
+                if p.info.origin == DocOrigin::Stdlib
+                    && !tokio::fs::metadata(&p.src).await.is_ok_and(|m| m.is_file())
+                {
                     continue;
                 }
-                if jobs.len() >= 8
+                if jobs.len() >= PARSE_LIMIT
                     && let Some(job) = jobs.join_next().await
                 {
                     collect(job.map_err(worker_error)?)?;
@@ -301,7 +324,9 @@ impl DocsBackend for RealDocsBackend {
                 let terms = terms.clone();
                 let cache = self.cache.clone();
                 let scoped = scope.is_some();
+                let permit = parse_permit().await;
                 jobs.spawn_blocking(move || {
+                    let _permit = permit;
                     let package = &graph.packages[i];
                     (
                         package.name.clone(),
@@ -328,13 +353,20 @@ impl DocsBackend for RealDocsBackend {
             a.cmp(b)
                 .then(x.path.len().cmp(&y.path.len()))
                 .then(x.path.cmp(&y.path))
+                .then(x.crate_name.cmp(&y.crate_name))
                 .then(x.crate_version.cmp(&y.crate_version))
         });
         let mut seen = HashSet::new();
         result.hits = ranked
             .into_iter()
             .map(|(_, hit)| hit)
-            .filter(|hit| seen.insert(hit.path.clone()))
+            .filter(|hit| {
+                seen.insert((
+                    hit.crate_name.clone(),
+                    hit.crate_version.clone(),
+                    hit.path.clone(),
+                ))
+            })
             .take(limit)
             .collect();
         Ok(result)
@@ -349,7 +381,7 @@ impl DocsBackend for RealDocsBackend {
                 .iter()
                 .any(|p| p.ends_with("Cargo.toml") || p.ends_with("Cargo.lock"))
         {
-            self.catalog.invalidate(&root).await;
+            self.catalog.invalidate(&root);
         }
         let cache = self.cache.clone();
         let changed_paths = changed_paths.to_owned();

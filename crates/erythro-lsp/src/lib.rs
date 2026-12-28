@@ -19,6 +19,7 @@ use erythro_protocol::*;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock};
 
+use source::Source;
 use worker::LspWorker;
 
 /// Configuration for `RustAnalyzerBackend`.
@@ -99,20 +100,34 @@ impl RustAnalyzerBackend {
         file: &Path,
         line: u32,
         col: u32,
-    ) -> Result<(Arc<LspWorker>, Value, Arc<str>), BackendError> {
+    ) -> Result<(Arc<LspWorker>, Value, Source), BackendError> {
         if line == 0 || col == 0 {
             return Err(BackendError::Execution(
                 "line and column must be one-based".into(),
             ));
         }
         let worker = self.ready(id, root).await?;
-        let (uri, text) = worker.sync_source(file).await?;
-        let params = source::params(&uri, (line, col));
-        Ok((worker, params, text))
+        let (uri, source) = worker.sync_source(file).await?;
+        let position = source
+            .to_lsp((line, col))
+            .ok_or_else(|| BackendError::Execution("position outside source".into()))?;
+        Ok((worker, position.params(&uri), source))
     }
 
     /// Called under `lifecycle`. Evict stopped sessions first, then the least recently used.
     async fn victims(&self, idle_secs: u64, max_workers: usize) -> Vec<Arc<LspWorker>> {
+        self.select_victims(idle_secs, max_workers, max_workers == 0)
+            .await
+    }
+
+    // Admission can also leave zero slots (max_workers = 1). Only an explicit
+    // emergency reap may interrupt requests holding a running worker.
+    async fn select_victims(
+        &self,
+        idle_secs: u64,
+        capacity: usize,
+        force: bool,
+    ) -> Vec<Arc<LspWorker>> {
         let mut workers = self.workers.write().await;
         let mut ordered: Vec<_> = workers
             .iter()
@@ -128,9 +143,10 @@ impl RustAnalyzerBackend {
         let mut victims = Vec::new();
         for (running, last_used, id) in ordered {
             if !running
-                || workers.len() > max_workers
-                || (last_used.elapsed() >= Duration::from_secs(idle_secs)
-                    && Arc::strong_count(&workers[&id]) == 1)
+                || force
+                || (Arc::strong_count(&workers[&id]) == 1
+                    && (workers.len() > capacity
+                        || last_used.elapsed() >= Duration::from_secs(idle_secs)))
             {
                 victims.push(workers.remove(&id).unwrap());
             }
@@ -177,10 +193,19 @@ impl SemanticBackend for RustAnalyzerBackend {
             worker.stop().await?;
         }
         for worker in self
-            .victims(self.config.idle_timeout_secs, self.config.max_workers - 1)
+            .select_victims(
+                self.config.idle_timeout_secs,
+                self.config.max_workers - 1,
+                false,
+            )
             .await
         {
             worker.stop().await?;
+        }
+        if self.workers.read().await.len() >= self.config.max_workers {
+            return Err(BackendError::SemanticUnavailable(
+                "all semantic workers are busy".into(),
+            ));
         }
         let worker = LspWorker::start(
             root,
@@ -274,11 +299,12 @@ impl SemanticBackend for RustAnalyzerBackend {
         file: &Path,
     ) -> Result<Vec<SymbolItem>, BackendError> {
         let worker = self.ready(worktree_id, root).await?;
-        let uri = worker.sync_file(file).await?;
+        let (uri, source) = worker.sync_source(file).await?;
         let result = worker.document_symbols(&uri).await?;
         Ok(mapping::outline(
             &uri::display_path(worker.root(), file),
             &result,
+            &source,
         ))
     }
 
@@ -319,12 +345,16 @@ impl SemanticBackend for RustAnalyzerBackend {
                     json!({"query":format!("{prefix}{query}")}),
                 )
                 .await?;
-            symbols.extend(mapping::workspace_symbols(
-                worker.root(),
-                &result,
-                include_deps,
-                limit - symbols.len(),
-            ));
+            symbols.extend(
+                mapping::workspace_symbols(
+                    worker.root(),
+                    &result,
+                    include_deps,
+                    limit - symbols.len(),
+                    worker.encoding,
+                )
+                .await,
+            );
         }
         Ok(symbols)
     }
@@ -337,7 +367,7 @@ impl SemanticBackend for RustAnalyzerBackend {
         line: u32,
         col: u32,
     ) -> Result<ContextSymbolResponse, BackendError> {
-        let (worker, params, _) = self.at_position(worktree_id, root, file, line, col).await?;
+        let (worker, params, source) = self.at_position(worktree_id, root, file, line, col).await?;
         let (hover, definition, references) = tokio::try_join!(
             worker.request("textDocument/hover", params.clone()),
             worker.request("textDocument/definition", params.clone()),
@@ -349,7 +379,7 @@ impl SemanticBackend for RustAnalyzerBackend {
             resolved: None,
             signature,
             docs,
-            definition: mapping::locations(worker.root(), &definition, 1)
+            definition: mapping::locations(worker.root(), &definition, 1, file, &source)
                 .await
                 .pop(),
             callers_count: references.as_array().map_or(0, Vec::len),
@@ -365,9 +395,9 @@ impl SemanticBackend for RustAnalyzerBackend {
         col: u32,
         limit: usize,
     ) -> Result<Vec<LocationItem>, BackendError> {
-        let (worker, params, _) = self.at_position(worktree_id, root, file, line, col).await?;
+        let (worker, params, source) = self.at_position(worktree_id, root, file, line, col).await?;
         let result = find_references(&worker, params).await?;
-        Ok(mapping::locations(worker.root(), &result, limit).await)
+        Ok(mapping::locations(worker.root(), &result, limit, file, &source).await)
     }
 
     async fn implementations(
@@ -379,11 +409,11 @@ impl SemanticBackend for RustAnalyzerBackend {
         col: u32,
         limit: usize,
     ) -> Result<Vec<LocationItem>, BackendError> {
-        let (worker, params, _) = self.at_position(worktree_id, root, file, line, col).await?;
+        let (worker, params, source) = self.at_position(worktree_id, root, file, line, col).await?;
         let result = worker
             .request("textDocument/implementation", params)
             .await?;
-        Ok(mapping::locations(worker.root(), &result, limit).await)
+        Ok(mapping::locations(worker.root(), &result, limit, file, &source).await)
     }
 
     async fn expand_macro(
@@ -420,20 +450,18 @@ impl SemanticBackend for RustAnalyzerBackend {
         {
             return Err(BackendError::Execution("invalid rename target".into()));
         }
-        let (worker, mut params, text) =
+        let (worker, mut params, source) =
             self.at_position(worktree_id, root, file, line, col).await?;
-        let encoding = worker.encoding;
-        params["position"]["character"] = json!(encoding.rename_column(&text, (line, col))? - 1);
         let old_name = match worker
             .optional_request("textDocument/prepareRename", params.clone())
             .await?
         {
-            Some(result) => mapping::prepared_name(&result, &text, encoding)?,
+            Some(result) => mapping::prepared_name(&result, &source)?,
             None => None,
         };
         params["newName"] = json!(new_name);
         let result = worker.request("textDocument/rename", params).await?;
-        let edits = mapping::workspace_edits(worker.root(), &result, encoding).await?;
+        let edits = mapping::workspace_edits(worker.root(), &result, worker.encoding).await?;
         let files_changed = edits.chunk_by(|a, b| a.file == b.file).count();
         Ok(ContextRenameResponse {
             revision_id: 0,

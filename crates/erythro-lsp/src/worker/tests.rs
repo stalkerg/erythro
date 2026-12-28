@@ -1,0 +1,253 @@
+use super::*;
+use crate::{LspBackendConfig, RustAnalyzerBackend};
+use erythro_protocol::{EffectCompleteness, EffectTag, SemanticBackend};
+
+fn mock_worker(root: &Path) -> (LspWorker, mpsc::Receiver<Outbound>) {
+    let session = Arc::new(Session::new(root.to_owned()));
+    session.state.send_replace(SemanticState::Ready);
+    let (outgoing, rx) = mpsc::channel(16);
+    let worker = LspWorker {
+        session,
+        cargo: "cargo".into(),
+        env: BTreeMap::new(),
+        identity: String::new(),
+        last_used: Mutex::new(Instant::now()),
+        timeout_ms: 5000,
+        seq: AtomicU64::new(1),
+        outgoing,
+        sync_lock: AsyncMutex::new(()),
+        pull_diagnostics: false,
+        encoding: PositionEncoding::Utf16,
+        shutdown: watch::Sender::new(()),
+        supervisor: Mutex::new(None),
+    };
+    (worker, rx)
+}
+
+#[tokio::test]
+async fn lru_skips_in_flight_workers_but_emergency_reaping_does_not() {
+    let backend = RustAnalyzerBackend::new(LspBackendConfig {
+        max_workers: 1,
+        ..Default::default()
+    });
+    let active = Arc::new(mock_worker(Path::new("/active")).0);
+    let idle = Arc::new(mock_worker(Path::new("/idle")).0);
+    backend
+        .workers
+        .write()
+        .await
+        .extend([("active".into(), active.clone()), ("idle".into(), idle)]);
+    assert_eq!(Arc::strong_count(&active), 2);
+    let victims = backend.victims(600, 1).await;
+    assert_eq!(victims.len(), 1);
+    assert_eq!(victims[0].root(), Path::new("/idle"));
+    assert!(backend.victims(0, 1).await.is_empty());
+    // Reserving the sole slot for another worktree is not an emergency.
+    let toolchain = ToolchainIdentity {
+        rustc_path: "rustc".into(),
+        cargo_path: "cargo".into(),
+        rust_analyzer_path: Some("unused-analyzer".into()),
+        clippy_path: None,
+        nextest_path: None,
+        rustc_version: String::new(),
+        commit_hash: String::new(),
+        host: String::new(),
+        sysroot: PathBuf::new(),
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let admission = backend
+        .ensure_started("new", root, &toolchain, &BTreeMap::new())
+        .await;
+    assert!(matches!(
+        admission,
+        Err(BackendError::SemanticUnavailable(_))
+    ));
+    let victims = backend.victims(600, 0).await;
+    assert_eq!(victims.len(), 1);
+    assert!(Arc::ptr_eq(&victims[0], &active));
+}
+
+async fn serve_positions(
+    session: Arc<Session>,
+    mut rx: mpsc::Receiver<Outbound>,
+    uri: &str,
+    encoding: &str,
+    extra: u32,
+) {
+    // Each prefix contains one crab. These wire offsets are independent
+    // of the production codec and differ for all three encodings.
+    let range = |line: u32, start: u32, len: u32| {
+        json!({
+            "start": {"line":line,"character":start + extra},
+            "end": {"line":line,"character":start + extra + len}
+        })
+    };
+    let entry = range(2, 11, 5);
+    let call = range(3, 12, 6);
+    let helper = range(6, 11, 6);
+    let diagnostic = json!({
+        "message":"test", "code":1, "range":entry,
+        "relatedInformation":[{"location":{"uri":uri,"range":call},"message":"call"}]
+    });
+    let mut called = false;
+    while let Some((message, ack)) = rx.recv().await {
+        let method = message["method"].as_str().unwrap();
+        let params = &message["params"];
+        if method == "textDocument/didOpen" && encoding == "utf-16" {
+            session.publish(json!({"uri":uri,"version":1,"diagnostics":[diagnostic]}));
+        }
+        if let Some(ack) = ack {
+            ack.send(()).unwrap();
+        }
+        let Some(id) = message["id"].as_u64() else {
+            continue;
+        };
+        let reply = session.pending.lock().unwrap().remove(&id).unwrap();
+        let result = match method {
+            "initialize" => {
+                assert!(
+                    params["capabilities"]["general"]["positionEncodings"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|e| e == encoding)
+                );
+                json!({"capabilities":{
+                    "positionEncoding":encoding, "diagnosticProvider":encoding != "utf-16"
+                }})
+            }
+            "textDocument/documentSymbol" => json!([
+                {"name":"entry", "kind":12, "selectionRange":entry,
+                 "range":{"start":range(2,8,0)["start"],"end":{"line":4,"character":1}}},
+                {"name":"helper", "kind":12, "selectionRange":helper,
+                 "range":{"start":range(6,8,0)["start"],"end":{"line":8,"character":1}}}
+            ]),
+            "workspace/symbol" => json!([{
+                "name":"entry", "kind":12, "location":{"uri":uri,"range":entry}
+            }]),
+            "textDocument/diagnostic" => json!({"items":[diagnostic]}),
+            "textDocument/definition" if params["position"] == call["start"] => {
+                if called {
+                    let response = match encoding {
+                        "utf-8" => json!({"result":[]}),
+                        "utf-16" => json!({"error":{"code":-32603,"message":"failed"}}),
+                        _ => json!({"result":{"uri":uri,"range":call}}),
+                    };
+                    reply.send(response).unwrap();
+                    continue;
+                }
+                called = true;
+                json!({"uri":uri,"range":helper})
+            }
+            _ => {
+                assert_eq!(params["position"], entry["start"], "{method} {encoding}");
+                match method {
+                    "textDocument/hover" => json!({"contents":"entry"}),
+                    "textDocument/definition" => {
+                        json!({"targetUri":uri,"targetSelectionRange":entry})
+                    }
+                    "textDocument/references" | "textDocument/implementation" => {
+                        json!([{"uri":uri,"range":call}])
+                    }
+                    "rust-analyzer/expandMacro" => json!({"name":"entry"}),
+                    "textDocument/prepareRename" => entry.clone(),
+                    "textDocument/rename" => {
+                        json!({"changes":{(uri):[{"range":entry,"newText":"new"}]}})
+                    }
+                    _ => panic!("unexpected request: {method}"),
+                }
+            }
+        };
+        reply.send(json!({"result":result})).unwrap();
+    }
+}
+
+async fn check_positions(mut worker: LspWorker, root: &Path, file: &Path) -> anyhow::Result<()> {
+    worker
+        .initialize(worker.session.initialize_params()?)
+        .await?;
+    let backend = RustAnalyzerBackend::new(Default::default());
+    let id = "test";
+    backend
+        .workers
+        .write()
+        .await
+        .insert(id.into(), Arc::new(worker));
+    let outline = backend.outline(id, root, file).await?;
+    assert_eq!((outline[0].line, outline[0].col), (3, 12));
+    let hits = backend.search_api(id, root, "entry", false, 1).await?;
+    assert_eq!((hits[0].line, hits[0].col), (3, 12));
+    let info = backend.symbol_info(id, root, file, 3, 12).await?;
+    assert_eq!(info.definition.unwrap().col, 12);
+    for items in [
+        backend.references(id, root, file, 3, 12, 1).await?,
+        backend.implementations(id, root, file, 3, 12, 1).await?,
+    ] {
+        assert_eq!((items[0].line, items[0].col), (4, 13));
+        assert_eq!(items[0].preview.as_deref(), Some("/* 🦀 */ helper();"));
+    }
+    backend.expand_macro(id, root, file, 3, 12).await?;
+    let diagnostics = backend.file_diagnostics(id, root, &[file.into()]).await?;
+    let diagnostic = &diagnostics[0];
+    assert!(diagnostic.provisional);
+    assert_eq!(diagnostic.code.as_deref(), Some("1"));
+    let span = diagnostic.span.as_ref().unwrap();
+    assert_eq!((span.col_start, span.col_end), (12, 17));
+    let related = &diagnostic.related_spans[0];
+    assert_eq!((related.col_start, related.col_end), (13, 19));
+    let rename = backend.rename(id, root, file, 3, 12, "new").await?;
+    assert_eq!(rename.old_name.as_deref(), Some("entry"));
+    assert_eq!(
+        (rename.edits[0].col_start, rename.edits[0].col_end),
+        (12, 17)
+    );
+    let effects = backend
+        .inspect_effects(id, root, file, Some(3), Some(12), None)
+        .await?;
+    assert_eq!(effects.effects, [EffectTag::Stdio]);
+    assert!(
+        effects
+            .completeness_flags
+            .contains(&EffectCompleteness::ExactWithinWorkspace)
+    );
+    let incomplete = backend
+        .inspect_effects(id, root, file, None, None, Some("entry"))
+        .await?;
+    assert_eq!(
+        incomplete.completeness_flags,
+        [
+            EffectCompleteness::DropNotTracked,
+            EffectCompleteness::UnresolvedCall
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn negotiated_positions_across_backend_methods() -> anyhow::Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()?;
+    let file = Path::new("crates/erythro-lsp/tests/fixtures/positions.rs");
+    let uri = file_uri(&root.join(file))?;
+    for (encoding, extra) in [("utf-8", 3), ("utf-16", 1), ("utf-32", 0)] {
+        let (worker, rx) = mock_worker(&root);
+        let server = serve_positions(worker.session.clone(), rx, &uri, encoding, extra);
+        let ((), result) = tokio::join!(server, check_positions(worker, &root, file));
+        result?;
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_missing_prepare_method_allows_falling_back_to_rename() {
+    let prepare = |response| request_result("textDocument/prepareRename", response);
+    assert_eq!(prepare(json!({"error":{"code":-32601}})).unwrap(), None);
+    assert_eq!(prepare(json!({"result":null})).unwrap(), Some(Value::Null));
+    assert!(matches!(
+        prepare(json!({"error":{"code":-32602,"message":"No references found at position"}})),
+        Err(BackendError::Execution(_))
+    ));
+    assert!(prepare(json!({"error":{"code":-32603}})).is_err());
+    assert!(prepare(json!({})).is_err());
+}

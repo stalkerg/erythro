@@ -8,8 +8,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use erythro_protocol::{
-    BackendError, BuildLogRecord, DiscoveredHarness, HarnessKind, L4ExecutionResult, L4RunRequest,
-    LanePurpose, SanitizerKind, VerifyDiscoverResponse, VerifyKind, VerifyStatus, VerifySummary,
+    BackendError, BuildLogRecord, HarnessKind, L4ExecutionResult, L4RunRequest, LanePurpose,
+    SanitizerKind, VerifyDiscoverResponse, VerifyKind, VerifyStatus, VerifySummary,
 };
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -83,6 +83,22 @@ struct Run {
     req: L4RunRequest,
     job: Job,
     result: L4ExecutionResult,
+}
+
+fn harness_matches(name: &str, filter: &str) -> bool {
+    name.strip_suffix(filter)
+        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with("::"))
+}
+
+// An out-of-line module may add a prefix unknown to lexical discovery.
+// Always pass the more specific path to both libtest and the output parser.
+fn harness_filter<'a>(discovered: &'a str, target: Option<&'a str>) -> Option<&'a str> {
+    match target {
+        None => Some(discovered),
+        Some(t) if harness_matches(discovered, t) => Some(discovered),
+        Some(t) if harness_matches(t, discovered) => Some(t),
+        _ => None,
+    }
 }
 
 impl Run {
@@ -170,18 +186,17 @@ impl Run {
         }
         let lane = Lease::acquire(&backend.config, &self.req.lane).await?;
         let target = self.req.params.target.clone();
-        let matches = |h: &DiscoveredHarness| {
-            target
-                .as_deref()
-                .is_none_or(|t| t.rsplit("::").next() == Some(&h.name))
-        };
         let mut discovered = None;
         let tool = if let Some(tool) = requested {
             tool
         } else {
             let metadata = lane.isolate("discover").await?;
             let harnesses = self.discover(backend, &metadata).await?.harnesses;
-            let Some(first) = harnesses.iter().find(|h| matches(h)) else {
+            let Some(first) = harnesses
+                .iter()
+                .filter(|h| harness_filter(&h.name, target.as_deref()).is_some())
+                .min_by_key(|h| target.as_ref().is_some_and(|t| t != &h.name))
+            else {
                 return Ok(());
             };
             let tool = Tool::from(first.kind);
@@ -223,7 +238,7 @@ impl Run {
                     .await?;
             }
             Tool::Mutants => self.mutants(&lease).await?,
-            Tool::Kani if target.is_some() => {
+            Tool::Kani if target.is_some() && requested.is_some() => {
                 self.test(&lease, tool, &packages, &filters, None).await?;
             }
             Tool::Proptest | Tool::Loom | Tool::Kani => {
@@ -235,11 +250,10 @@ impl Run {
                 // another workspace member cannot satisfy this selection.
                 let mut groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
                 for h in harnesses {
-                    if Tool::from(h.kind) == tool && matches(&h) {
-                        groups
-                            .entry(h.package)
-                            .or_default()
-                            .insert(target.clone().unwrap_or(h.name));
+                    if Tool::from(h.kind) == tool
+                        && let Some(name) = harness_filter(&h.name, target.as_deref())
+                    {
+                        groups.entry(h.package).or_default().insert(name.to_owned());
                     }
                 }
                 for (package, names) in groups {

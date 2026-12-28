@@ -19,15 +19,15 @@ pub(super) struct Ambiguous {
 pub(super) async fn workspace_file(root: &Path, file: &Path) -> Result<PathBuf> {
     ensure!(
         !file.components().any(|part| part == Component::ParentDir),
-        "symbol path traversal: {}",
+        "workspace path traversal: {}",
         file.display()
     );
     let path = tokio::fs::canonicalize(root.join(file))
         .await
-        .with_context(|| format!("cannot resolve symbol file: {}", file.display()))?;
+        .with_context(|| format!("cannot resolve workspace file: {}", file.display()))?;
     let relative = path
         .strip_prefix(root)
-        .with_context(|| format!("symbol file outside workspace: {}", file.display()))?;
+        .with_context(|| format!("file outside workspace: {}", file.display()))?;
     ensure!(
         tokio::fs::metadata(&path).await?.is_file(),
         "not a regular file: {}",

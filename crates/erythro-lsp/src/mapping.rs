@@ -1,7 +1,7 @@
 //! Translate LSP payloads to compact, one-based protocol values.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use erythro_protocol::{
     BackendError, Diagnostic, DiagnosticSeverity, LocationItem, SourceSpan, SymbolItem,
@@ -9,68 +9,22 @@ use erythro_protocol::{
 };
 use serde_json::Value;
 
-use crate::source::Point;
+use crate::source::{LspPosition, Point, PositionEncoding, Source};
 use crate::uri::{display_path, file_path};
 
-pub fn position(pos: &Value) -> Option<(u32, u32)> {
-    let one_based = |v: &Value| u32::try_from(v.as_u64()?).ok()?.checked_add(1);
-    Some((one_based(&pos["line"])?, one_based(&pos["character"])?))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PositionEncoding {
-    Utf16,
-    Utf32,
+pub fn position(pos: &Value, source: Option<&Source>) -> Option<Point> {
+    LspPosition::parse(pos)?.point(source)
 }
 
 fn invalid_range() -> BackendError {
     BackendError::Execution("invalid rename range".into())
 }
 
-impl PositionEncoding {
-    // Take a prefix ending at a one-based column, never splitting a surrogate pair.
-    fn prefix(self, line: &str, col: u32) -> Result<&str, BackendError> {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let mut remaining = col.checked_sub(1).ok_or_else(invalid_range)?;
-        let mut bytes = 0;
-        for c in line.chars() {
-            if remaining == 0 {
-                break;
-            }
-            let width = match self {
-                Self::Utf16 => c.len_utf16() as u32,
-                Self::Utf32 => 1,
-            };
-            remaining = remaining.checked_sub(width).ok_or_else(invalid_range)?;
-            bytes += c.len_utf8();
-        }
-        (remaining == 0)
-            .then_some(&line[..bytes])
-            .ok_or_else(invalid_range)
-    }
-
-    pub fn rename_column(self, text: &str, (line, col): Point) -> Result<u32, BackendError> {
-        if self == Self::Utf32 {
-            return Ok(col);
-        }
-        let line = text
-            .split('\n')
-            .nth(line as usize - 1)
-            .ok_or_else(invalid_range)?;
-        let prefix = Self::Utf32.prefix(line, col)?;
-        u32::try_from(prefix.encode_utf16().count() + 1).map_err(|_| invalid_range())
-    }
-}
-
 fn cannot_rename() -> BackendError {
     BackendError::Execution("symbol at position cannot be renamed".into())
 }
 
-pub fn prepared_name(
-    result: &Value,
-    text: &str,
-    encoding: PositionEncoding,
-) -> Result<Option<String>, BackendError> {
+pub fn prepared_name(result: &Value, source: &Source) -> Result<Option<String>, BackendError> {
     if result.is_null() {
         return Err(cannot_rename());
     }
@@ -81,16 +35,13 @@ pub fn prepared_name(
         return Ok(None);
     }
     let range = result.get("range").unwrap_or(result);
-    let offset = |pos: &Value| -> Result<usize, BackendError> {
-        let (line, col) = position(pos).ok_or_else(invalid_range)?;
-        let start = std::iter::once(0)
-            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
-            .nth(line as usize - 1)
-            .ok_or_else(invalid_range)?;
-        let line = text[start..].split('\n').next().unwrap();
-        Ok(start + encoding.prefix(line, col)?.len())
+    let offset = |pos: &Value| {
+        LspPosition::parse(pos)
+            .and_then(|pos| source.lsp_offset(pos))
+            .ok_or_else(invalid_range)
     };
-    let name = text
+    let name = source
+        .text
         .get(offset(&range["start"])?..offset(&range["end"])?)
         .ok_or_else(invalid_range)?;
     Ok(Some(name.to_owned()))
@@ -107,17 +58,9 @@ fn outside_workspace() -> BackendError {
 fn text_edit(
     file: &str,
     item: &Value,
-    utf16_lines: Option<&[&str]>,
+    source: Option<&Source>,
 ) -> Result<TextEditItem, BackendError> {
-    let point = |pos: &Value| -> Result<Point, BackendError> {
-        let (line, mut col) = position(pos).ok_or_else(invalid_range)?;
-        if let Some(lines) = utf16_lines {
-            let s = lines.get(line as usize - 1).ok_or_else(invalid_range)?;
-            let prefix = PositionEncoding::Utf16.prefix(s, col)?;
-            col = prefix.chars().count() as u32 + 1;
-        }
-        Ok((line, col))
-    };
+    let point = |pos: &Value| position(pos, source).ok_or_else(invalid_range);
     let (line_start, col_start) = point(&item["range"]["start"])?;
     let (line_end, col_end) = point(&item["range"]["end"])?;
     if (line_start, col_start) > (line_end, col_end) {
@@ -178,16 +121,16 @@ pub async fn workspace_edits(
         if !tokio::fs::metadata(&path).await?.is_file() {
             return Err(invalid_edit());
         }
-        // Our preferred UTF-32 encoding already counts Unicode scalars. Only
-        // UTF-16 servers need the document to translate their column offsets.
-        let text = if encoding == PositionEncoding::Utf16 {
-            Some(tokio::fs::read_to_string(&path).await?)
+        let source = if encoding != PositionEncoding::Utf32 {
+            Some(Source::new(
+                tokio::fs::read_to_string(&path).await?,
+                encoding,
+            ))
         } else {
             None
         };
-        let lines = text.as_ref().map(|s| s.split('\n').collect::<Vec<_>>());
         for item in items.as_array().ok_or_else(invalid_edit)? {
-            edits.push(text_edit(file, item, lines.as_deref())?);
+            edits.push(text_edit(file, item, source.as_ref())?);
         }
     }
     if edits.is_empty() {
@@ -206,9 +149,41 @@ pub async fn workspace_edits(
     Ok(edits)
 }
 
-fn span(file: String, range: &Value, label: Option<String>) -> Option<SourceSpan> {
-    let (line_start, col_start) = position(&range["start"])?;
-    let (line_end, col_end) = position(&range["end"])?;
+/// Read each secondary file at most once per result. Missing files still
+/// yield locations, with one-based wire offsets and no preview.
+#[derive(Default)]
+struct Sources(HashMap<PathBuf, Option<Source>>);
+
+impl Sources {
+    async fn get(&mut self, path: PathBuf, encoding: PositionEncoding) -> Option<&Source> {
+        use std::collections::hash_map::Entry;
+        match self.0.entry(path) {
+            Entry::Occupied(entry) => entry.into_mut().as_ref(),
+            Entry::Vacant(entry) => {
+                let text = if tokio::fs::metadata(entry.key())
+                    .await
+                    .is_ok_and(|m| m.is_file())
+                {
+                    tokio::fs::read_to_string(entry.key()).await.ok()
+                } else {
+                    None
+                };
+                entry
+                    .insert(text.map(|s| Source::new(s, encoding)))
+                    .as_ref()
+            }
+        }
+    }
+}
+
+fn span(
+    file: String,
+    range: &Value,
+    label: Option<String>,
+    source: Option<&Source>,
+) -> Option<SourceSpan> {
+    let (line_start, col_start) = position(&range["start"], source)?;
+    let (line_end, col_end) = position(&range["end"], source)?;
     Some(SourceSpan {
         file,
         line_start,
@@ -219,48 +194,65 @@ fn span(file: String, range: &Value, label: Option<String>) -> Option<SourceSpan
     })
 }
 
-pub fn diagnostics(root: &Path, path: &Path, items: &[Value]) -> Vec<Diagnostic> {
+pub async fn diagnostics(
+    root: &Path,
+    path: &Path,
+    source: &Source,
+    items: &[Value],
+) -> Vec<Diagnostic> {
     let file = display_path(root, path);
-    items
-        .iter()
-        .filter_map(|d| {
-            let severity = match d["severity"].as_u64() {
-                Some(2) => DiagnosticSeverity::Warning,
-                Some(3) => DiagnosticSeverity::Note,
-                Some(4) => DiagnosticSeverity::Help,
-                _ => DiagnosticSeverity::Error,
+    let mut sources = Sources::default();
+    let mut diagnostics = Vec::new();
+    for d in items {
+        let Some(message) = d["message"].as_str() else {
+            continue;
+        };
+        let severity = match d["severity"].as_u64() {
+            Some(2) => DiagnosticSeverity::Warning,
+            Some(3) => DiagnosticSeverity::Note,
+            Some(4) => DiagnosticSeverity::Help,
+            _ => DiagnosticSeverity::Error,
+        };
+        let mut related_spans = Vec::new();
+        for info in d["relatedInformation"].as_array().into_iter().flatten() {
+            let loc = &info["location"];
+            let Some(target) = loc["uri"].as_str().and_then(file_path) else {
+                continue;
             };
-            let related_spans = d["relatedInformation"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|info| {
-                    let loc = &info["location"];
-                    let path = file_path(loc["uri"].as_str()?)?;
-                    span(
-                        display_path(root, &path),
-                        &loc["range"],
-                        info["message"].as_str().map(str::to_owned),
-                    )
-                })
-                .collect();
-            Some(Diagnostic {
-                file: Some(file.clone()),
-                span: span(file.clone(), &d["range"], None),
-                code: match &d["code"] {
-                    Value::String(s) => Some(s.clone()),
-                    Value::Number(n) => Some(n.to_string()),
-                    _ => None,
-                },
-                severity,
-                message: d["message"].as_str()?.to_owned(),
-                provisional: true,
-                suggested_fixes: Vec::new(),
-                related_spans,
-                semantic_context: None,
-            })
-        })
-        .collect()
+            let file = display_path(root, &target);
+            let related = if target == path {
+                Some(source)
+            } else if source.encoding != PositionEncoding::Utf32 {
+                sources.get(target, source.encoding).await
+            } else {
+                None
+            };
+            if let Some(span) = span(
+                file,
+                &loc["range"],
+                info["message"].as_str().map(str::to_owned),
+                related,
+            ) {
+                related_spans.push(span);
+            }
+        }
+        diagnostics.push(Diagnostic {
+            file: Some(file.clone()),
+            span: span(file.clone(), &d["range"], None, Some(source)),
+            code: match &d["code"] {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            },
+            severity,
+            message: message.to_owned(),
+            provisional: true,
+            suggested_fixes: Vec::new(),
+            related_spans,
+            semantic_context: None,
+        });
+    }
+    diagnostics
 }
 
 pub fn symbol_kind(kind: u64) -> &'static str {
@@ -295,12 +287,17 @@ pub fn symbol_kind(kind: u64) -> &'static str {
     }
 }
 
-fn symbol(item: &Value, file: &str, container: Option<&str>) -> Option<SymbolItem> {
+fn symbol(
+    item: &Value,
+    file: &str,
+    container: Option<&str>,
+    source: Option<&Source>,
+) -> Option<SymbolItem> {
     let range = item
         .get("selectionRange")
         .or_else(|| item.get("range"))
         .unwrap_or(&item["location"]["range"]);
-    let (line, col) = position(&range["start"])?;
+    let (line, col) = position(&range["start"], source)?;
     Some(SymbolItem {
         name: item["name"].as_str()?.to_owned(),
         kind: symbol_kind(item["kind"].as_u64()?).to_owned(),
@@ -315,42 +312,64 @@ fn symbol(item: &Value, file: &str, container: Option<&str>) -> Option<SymbolIte
     })
 }
 
-pub fn outline(file: &str, result: &Value) -> Vec<SymbolItem> {
-    fn visit(file: &str, items: &Value, container: Option<&str>, out: &mut Vec<SymbolItem>) {
+pub fn outline(file: &str, result: &Value, source: &Source) -> Vec<SymbolItem> {
+    fn visit(
+        file: &str,
+        items: &Value,
+        container: Option<&str>,
+        source: &Source,
+        out: &mut Vec<SymbolItem>,
+    ) {
         for item in items.as_array().into_iter().flatten() {
-            if let Some(symbol) = symbol(item, file, container) {
+            if let Some(symbol) = symbol(item, file, container, Some(source)) {
                 out.push(symbol);
             }
-            visit(file, &item["children"], item["name"].as_str(), out);
+            visit(file, &item["children"], item["name"].as_str(), source, out);
         }
     }
     let mut out = Vec::new();
-    visit(file, result, None, &mut out);
+    visit(file, result, None, source, &mut out);
     out
 }
 
-pub fn workspace_symbols(
+pub async fn workspace_symbols(
     root: &Path,
     result: &Value,
     include_deps: bool,
     limit: usize,
+    encoding: PositionEncoding,
 ) -> Vec<SymbolItem> {
-    result
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let path = file_path(item["location"]["uri"].as_str()?)?;
-            if !include_deps && !path.starts_with(root) {
-                return None;
-            }
-            symbol(item, &display_path(root, &path), None)
-        })
-        .take(limit)
-        .collect()
+    let mut symbols = Vec::new();
+    let mut sources = Sources::default();
+    for item in result.as_array().into_iter().flatten() {
+        if symbols.len() == limit {
+            break;
+        }
+        let Some(path) = item["location"]["uri"].as_str().and_then(file_path) else {
+            continue;
+        };
+        if !include_deps && !path.starts_with(root) {
+            continue;
+        }
+        let file = display_path(root, &path);
+        let source = if encoding != PositionEncoding::Utf32 {
+            sources.get(path, encoding).await
+        } else {
+            None
+        };
+        if let Some(symbol) = symbol(item, &file, None, source) {
+            symbols.push(symbol);
+        }
+    }
+    symbols
 }
 
-fn location(root: &Path, loc: &Value) -> Option<LocationItem> {
+pub struct Target {
+    pub file: String,
+    pub position: LspPosition,
+}
+
+fn location(root: &Path, loc: &Value) -> Option<Target> {
     // Definition and implementation may return LocationLink instead of Location.
     let uri = loc.get("targetUri").unwrap_or(&loc["uri"]);
     let range = loc
@@ -358,17 +377,14 @@ fn location(root: &Path, loc: &Value) -> Option<LocationItem> {
         .or_else(|| loc.get("targetRange"))
         .unwrap_or(&loc["range"]);
     let path = file_path(uri.as_str()?)?;
-    let (line, col) = position(&range["start"])?;
-    Some(LocationItem {
+    Some(Target {
         file: display_path(root, &path),
-        line,
-        col,
-        preview: None,
+        position: LspPosition::parse(&range["start"])?,
     })
 }
 
 /// Resolve locations without opening their files (which can be outside the workspace).
-pub fn targets<'a>(root: &'a Path, result: &'a Value) -> impl Iterator<Item = LocationItem> + 'a {
+pub fn targets<'a>(root: &'a Path, result: &'a Value) -> impl Iterator<Item = Target> + 'a {
     result
         .as_array()
         .map(Vec::as_slice)
@@ -377,23 +393,34 @@ pub fn targets<'a>(root: &'a Path, result: &'a Value) -> impl Iterator<Item = Lo
         .filter_map(|loc| location(root, loc))
 }
 
-pub async fn locations(root: &Path, result: &Value, limit: usize) -> Vec<LocationItem> {
-    let mut locations: Vec<_> = targets(root, result).take(limit).collect();
-
-    // Keep server order, but read each referenced file only once.
-    let mut by_file = HashMap::<_, Vec<_>>::new();
-    for loc in &mut locations {
-        by_file.entry(root.join(&loc.file)).or_default().push(loc);
-    }
-    for (path, entries) in by_file {
-        if let Ok(source) = tokio::fs::read_to_string(path).await {
-            let lines: Vec<_> = source.lines().collect();
-            for entry in entries {
-                entry.preview = lines
-                    .get(entry.line as usize - 1)
-                    .map(|line| line.trim().to_owned());
-            }
-        }
+pub async fn locations(
+    root: &Path,
+    result: &Value,
+    limit: usize,
+    file: &Path,
+    source: &Source,
+) -> Vec<LocationItem> {
+    let mut locations = Vec::new();
+    let mut sources = Sources::default();
+    let synced = root.join(file);
+    for target in targets(root, result).take(limit) {
+        let path = root.join(&target.file);
+        let source = if path == synced {
+            Some(source)
+        } else {
+            sources.get(path, source.encoding).await
+        };
+        let Some((line, col)) = target.position.point(source) else {
+            continue;
+        };
+        locations.push(LocationItem {
+            file: target.file,
+            line,
+            col,
+            preview: source
+                .and_then(|s| s.line(target.position.line))
+                .map(|line| line.trim().to_owned()),
+        });
     }
     locations
 }
@@ -513,38 +540,64 @@ mod tests {
     }
 
     #[test]
-    fn rename_positions_round_trip_utf16_and_slice_the_synced_text() -> anyhow::Result<()> {
-        let source = "intro\r\n🦀 λfoo";
-        let lines = ["intro\r", "🦀 λfoo"];
-        let encoding = PositionEncoding::Utf16;
-        let item = edit(1, 4, 7);
-        let range = &item["range"];
-        assert_eq!(encoding.rename_column(source, (2, 4))?, 5);
-        let converted = text_edit("lib.rs", &item, Some(&lines))?;
-        assert_eq!((converted.line_start, converted.col_start), (2, 4));
-        assert_eq!((converted.line_end, converted.col_end), (2, 7));
-        assert_eq!(
-            prepared_name(range, source, encoding)?.as_deref(),
-            Some("foo")
-        );
-        assert_eq!(
-            prepared_name(
-                &json!({"range":range, "placeholder":"alias"}),
-                source,
-                encoding
-            )?
-            .as_deref(),
-            Some("alias")
-        );
-        assert_eq!(
-            prepared_name(&edit(1, 3, 6), source, PositionEncoding::Utf32)?.as_deref(),
-            Some("foo")
-        );
-        assert!(text_edit("lib.rs", &edit(1, 1, 7), Some(&lines)).is_err());
-        assert!(matches!(
-            prepared_name(&Value::Null, source, encoding),
-            Err(BackendError::Execution(s)) if s == "symbol at position cannot be renamed"
-        ));
+    fn positions_round_trip_and_slice_the_synced_text() -> anyhow::Result<()> {
+        for (encoding, start) in [
+            (PositionEncoding::Utf8, 7),
+            (PositionEncoding::Utf16, 4),
+            (PositionEncoding::Utf32, 3),
+        ] {
+            let source = Source::new("intro\r\n🦀 λfoo".into(), encoding);
+            let item = edit(1, start, start + 3);
+            let range = &item["range"];
+            assert_eq!(source.to_lsp((2, 4)), LspPosition::parse(&range["start"]));
+            let converted = text_edit("lib.rs", &item, Some(&source))?;
+            assert_eq!((converted.line_start, converted.col_start), (2, 4));
+            assert_eq!((converted.line_end, converted.col_end), (2, 7));
+            assert_eq!(prepared_name(range, &source)?.as_deref(), Some("foo"));
+            assert_eq!(
+                prepared_name(&json!({"range":range, "placeholder":"alias"}), &source)?.as_deref(),
+                Some("alias")
+            );
+            if encoding != PositionEncoding::Utf32 {
+                let split = edit(1, 1, start);
+                assert!(text_edit("lib.rs", &split, Some(&source)).is_err());
+                assert!(prepared_name(&split, &source).is_err());
+            }
+            assert!(matches!(
+                prepared_name(&Value::Null, &source),
+                Err(BackendError::Execution(s)) if s == "symbol at position cannot be renamed"
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn secondary_locations_and_related_spans_use_their_own_lines() -> anyhow::Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
+        let path = root.join("main.rs");
+        let target = file_uri(&root.join("tests/fixtures/positions.rs"))?;
+        let absent = file_uri(&root.join("absent.rs"))?;
+        let source = Source::new("fn main() {}\n".to_owned(), PositionEncoding::Utf16);
+        let range = &edit(2, 12, 17)["range"];
+        let refs = json!([
+            {"uri":target, "range":range},
+            {"uri":absent, "range":range},
+            {"uri":target, "range":edit(99,12,17)["range"]}
+        ]);
+        let hits = locations(&root, &refs, 3, &path, &source).await;
+        assert_eq!((hits[0].line, hits[0].col), (3, 12));
+        assert!(hits[0].preview.as_deref().unwrap().contains("entry"));
+        for hit in &hits[1..] {
+            assert_eq!(hit.col, 13);
+            assert!(hit.preview.is_none());
+        }
+        let items = [json!({
+            "message":"test", "range":edit(0,3,7)["range"],
+            "relatedInformation":[{"location":refs[0],"message":"declaration"}]
+        })];
+        let result = diagnostics(&root, &path, &source, &items).await;
+        let span = &result[0].related_spans[0];
+        assert_eq!((span.col_start, span.col_end), (12, 17));
         Ok(())
     }
 
@@ -631,16 +684,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn filters_dependencies_before_limiting_matches() {
+    #[tokio::test]
+    async fn filters_dependencies_before_limiting_matches() {
         let symbols = json!(["file:///ws-extra/dep.rs","file:///ws/src/lib.rs"].map(|uri| json!({
             "kind":23, "name":"Record", "location":{"uri":uri, "range":{"start":{"line":1,"character":2}}}
         })));
-        let local = workspace_symbols(Path::new("/ws"), &symbols, false, 1);
+        let local = workspace_symbols(
+            Path::new("/ws"),
+            &symbols,
+            false,
+            1,
+            PositionEncoding::Utf16,
+        )
+        .await;
         assert_eq!(local[0].file, "src/lib.rs");
         assert_eq!((local[0].line, local[0].col), (2, 3));
         assert_eq!(
-            workspace_symbols(Path::new("/ws"), &symbols, true, 1)[0].file,
+            workspace_symbols(Path::new("/ws"), &symbols, true, 1, PositionEncoding::Utf16).await
+                [0]
+            .file,
             "/ws-extra/dep.rs"
         );
     }

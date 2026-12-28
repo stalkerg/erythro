@@ -119,7 +119,10 @@ type Check = Arc<DiagnosticsGetResponse>;
 
 enum Outcome {
     Check(Check),
-    Tests(Box<TestsRunResponse>),
+    Tests {
+        response: Box<TestsRunResponse>,
+        effective_filtered: bool,
+    },
     Verify(Box<VerifyRunResponse>),
     Superseded,
     Error(String),
@@ -155,7 +158,7 @@ impl Job {
                 Outcome::Check(check) => return Ok((**check).clone()),
                 Outcome::Error(err) => bail!("{err}"),
                 Outcome::Superseded => DiagnosticStatus::Superseded,
-                Outcome::Tests(_) | Outcome::Verify(_) => unreachable!(),
+                Outcome::Tests { .. } | Outcome::Verify(_) => unreachable!(),
             },
             Err(_) => DiagnosticStatus::Timeout,
         };
@@ -196,8 +199,11 @@ impl Ticket {
         let Admission::Job(job) = self.0 else {
             unreachable!()
         };
-        let mut response = match job.wait().await.as_ref() {
-            Outcome::Tests(response) => (**response).clone(),
+        let (mut response, effective_filtered) = match job.wait().await.as_ref() {
+            Outcome::Tests {
+                response,
+                effective_filtered,
+            } => ((**response).clone(), *effective_filtered),
             Outcome::Superseded => {
                 bail!("test run superseded by workspace edits or a newer request")
             }
@@ -221,8 +227,9 @@ impl Ticket {
         }
         // Wait for optimistic validation and cancellation before retiring edits.
         // Even a completed workspace run may have been narrowed by opaque
-        // runner arguments (e.g. --skip). Keep affected-test hints in that case.
+        // runner arguments (e.g. --skip) from the client or project config.
         if full_workspace
+            && !effective_filtered
             && spec.extra_args.is_empty()
             && response.complete
             && !response.no_matches
@@ -258,7 +265,7 @@ impl Ticket {
                 Ok(response)
             }
             Outcome::Error(err) => bail!("{err}"),
-            Outcome::Check(_) | Outcome::Tests(_) => unreachable!(),
+            Outcome::Check(_) | Outcome::Tests { .. } => unreachable!(),
         }
     }
 }
@@ -478,6 +485,13 @@ impl Scheduler {
         let outcome = self.run_backend(job, lane, jobs, cancel).await?;
         let end = work.tree.scan(self.cargo.as_ref(), work.touched()).await?;
         if changed(&start, &end) || work.tree.changes.changed_since(marker) {
+            // A failing harness may itself write a regression file. Retain
+            // counterexamples at the requested revision, never a stale pass.
+            if let Outcome::Verify(result) = &outcome
+                && (result.status == VerifyStatus::Failed || !result.findings.is_empty())
+            {
+                return Ok(outcome);
+            }
             return Ok(Outcome::Superseded);
         }
         Ok(outcome)
@@ -527,7 +541,7 @@ impl Scheduler {
                         case.status != TestOutcome::Passed || case.binary_id.starts_with("doctest")
                     })
                     .collect();
-                Outcome::Tests(Box::new(TestsRunResponse {
+                let response = TestsRunResponse {
                     revision_id,
                     check_spec_id: job.key.check_spec_id.clone(),
                     backend: result.backend,
@@ -539,7 +553,11 @@ impl Scheduler {
                     tests: compact_tests,
                     build_error: result.build_error,
                     job_id: Some(job.id.clone()),
-                }))
+                };
+                Outcome::Tests {
+                    response: Box::new(response),
+                    effective_filtered: result.effective_filtered,
+                }
             }
             Task::Verify { params, .. } => {
                 let req = L4RunRequest {

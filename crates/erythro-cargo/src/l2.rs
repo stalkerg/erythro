@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use crate::CargoBackendConfig;
 use crate::lanes::Lease;
 use crate::process::{Job, Stage, build_error, cargo_command, lockfile_error};
+use crate::toolchain;
 
 #[derive(Deserialize)]
 #[serde(tag = "reason", rename_all = "kebab-case")]
@@ -167,7 +168,7 @@ impl CargoOutput {
 
 pub(crate) async fn run_l2(
     config: &CargoBackendConfig,
-    req: L2RunRequest,
+    mut req: L2RunRequest,
     cancel: watch::Receiver<bool>,
 ) -> Result<L2ExecutionResult, BackendError> {
     let stage = match req.spec.command {
@@ -179,6 +180,20 @@ pub(crate) async fn run_l2(
             ));
         }
     };
+    // This CheckSpec marker represents a lint policy, not a replacement for
+    // the client's rustflags. Clippy accepts lint arguments after Cargo's --.
+    let flags = &mut req.spec.compiler_flags;
+    if flags.iter().any(|flag| flag == "-Dwarnings") {
+        flags.retain(|flag| flag != "-Dwarnings");
+        let deny = ["-D".into(), "warnings".into()];
+        if stage == Stage::Clippy {
+            req.spec.extra_args.extend(deny);
+        } else {
+            flags.extend(deny);
+            toolchain::append_rustflags(&mut req.env, flags);
+            flags.clear();
+        }
+    }
     let mut job = Job::new(cancel, req.timeout_ms);
     let lease = Lease::acquire(config, &req.lane).await?;
     let mut cmd = cargo_command(stage, &req.spec, &req.env, req.jobs, &lease, false);

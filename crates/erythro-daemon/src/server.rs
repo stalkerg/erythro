@@ -20,7 +20,7 @@ use crate::scheduler::{
 use crate::transport;
 use crate::trust::TrustStore;
 use crate::watcher::Watching;
-use crate::workspace::{Workspace, discover_cargo_root, discover_root};
+use crate::workspace::{Workspace, discover_cargo_root, discover_root, verify_workspace_root};
 
 impl DaemonServer {
     /// Serve clients until a daemon.shutdown request.
@@ -101,6 +101,7 @@ impl Coordinator {
         root: PathBuf,
         ctx: &ClientContext,
     ) -> Result<Arc<Workspace>> {
+        verify_workspace_root(&root).await?;
         let tree = self.tree(root);
         let trusted = self.trust.lock().await.is_trusted(&tree.root);
         let has_session = tree.session.read().await.is_some();
@@ -111,14 +112,44 @@ impl Coordinator {
                 self.maybe_prewarm_semantic(&tree, ctx.clone());
             }
         } else if !trusted && has_session {
-            let mut session = tree.session.write().await;
-            if !self.trust.lock().await.is_trusted(&tree.root) && session.take().is_some() {
-                tree.changes.cancel_debounce();
-                self.scheduler.revoke(&tree.id).await;
-                self.server.lsp.stop_worktree(&tree.id).await?;
-            }
+            self.close_if_revoked(&tree).await?;
         }
         Ok(tree)
+    }
+
+    async fn stop_session(&self, tree: &Workspace, session: &mut Option<Watching>) -> Result<()> {
+        // Speculation runs on the watcher's own task. Dropping it before the
+        // last await would abort that task in the middle of revocation.
+        if let Some(_watching) = session.take() {
+            tree.changes.cancel_debounce();
+            self.scheduler.revoke(&tree.id).await;
+            self.server.lsp.stop_worktree(&tree.id).await?;
+        }
+        Ok(())
+    }
+
+    async fn close_if_revoked(&self, tree: &Workspace) -> Result<()> {
+        let mut session = tree.session.write().await;
+        // A concurrent grant may have won the write lease.
+        if !self.trust.lock().await.is_trusted(&tree.root) {
+            self.stop_session(tree, &mut session).await?;
+        }
+        Ok(())
+    }
+
+    async fn background_session<'a>(
+        &self,
+        tree: &'a Workspace,
+    ) -> Option<RwLockReadGuard<'a, Watching>> {
+        let session = trusted(tree).await.ok()?;
+        if self.trust.lock().await.is_trusted(&tree.root) {
+            return Some(session);
+        }
+        drop(session);
+        if let Err(error) = self.close_if_revoked(tree).await {
+            tracing::warn!(%error, "failed to stop revoked worktree");
+        }
+        None
     }
 
     fn maybe_prewarm_semantic(self: &Arc<Self>, tree: &Arc<Workspace>, ctx: ClientContext) {
@@ -135,11 +166,11 @@ impl Coordinator {
             // floor(3 * max / 4), without overflowing on large budgets.
             let threshold = config.max_pss_mb - config.max_pss_mb.div_ceil(4);
             // Do not probe tools if revocation began during a slow PSS sample.
-            let still_trusted = || tree.session.try_read().is_ok_and(|s| s.is_some());
-            if tree.session.read().await.is_none()
+            if daemon.background_session(&tree).await.is_none()
                 || lsp.state(&tree.id).await != SemanticState::Stopped
                 || cargo.sample_total_pss_mb().await >= threshold
-                || !still_trusted()
+                || verify_workspace_root(&tree.root).await.is_err()
+                || daemon.background_session(&tree).await.is_none()
             {
                 return;
             }
@@ -150,14 +181,16 @@ impl Coordinator {
                     return;
                 }
             };
+            // Explicit queries acquire session before semantic. Never wait for
+            // a session lease in reverse order, or hold one across startup.
+            if lsp.state(&tree.id).await != SemanticState::Stopped
+                || daemon.background_session(&tree).await.is_none()
+            {
+                return;
+            }
             let Ok(semantic) = tree.semantic.try_lock() else {
                 return;
             };
-            // Explicit queries acquire session before semantic. Never wait for
-            // a session lease in reverse order, or hold one across startup.
-            if lsp.state(&tree.id).await != SemanticState::Stopped || !still_trusted() {
-                return;
-            }
             if let Err(error) = lsp
                 .ensure_started(&tree.id, &tree.root, &toolchain, &ctx.env)
                 .await
@@ -165,10 +198,15 @@ impl Coordinator {
                 tracing::debug!(%error, "semantic prewarm failed");
             }
             drop(semantic);
-            if tree.session.read().await.is_none()
-                && let Err(error) = lsp.stop_worktree(&tree.id).await
-            {
-                tracing::warn!(%error, "failed to stop revoked semantic worker");
+            if tree.session.read().await.is_none() {
+                // An explicit revocation may have stopped the worker before
+                // ensure_started finished publishing it.
+                if let Err(error) = lsp.stop_worktree(&tree.id).await {
+                    tracing::warn!(%error, "failed to stop revoked semantic worker");
+                }
+            } else {
+                // An external revocation during startup still needs cleanup.
+                drop(daemon.background_session(&tree).await);
             }
         });
     }
@@ -201,7 +239,12 @@ impl Coordinator {
     }
 
     async fn trust(self: &Arc<Self>, p: WorkspaceTrustParams) -> Result<WorkspaceTrustResponse> {
-        let tree = self.tree(discover_root(&p.ctx).await?);
+        let root = discover_root(&p.ctx).await?;
+        // Revocation must still work for old, now-invalid member grants.
+        if p.trusted {
+            verify_workspace_root(&root).await?;
+        }
+        let tree = self.tree(root);
         let mut session = tree.session.write().await;
         // Register first so a watcher error cannot leave a silent persistent
         // grant. Speculation cannot acquire its read lease until commit.
@@ -220,10 +263,8 @@ impl Coordinator {
                 *session = watching;
             }
             self.maybe_prewarm_semantic(&tree, p.ctx);
-        } else if session.take().is_some() {
-            tree.changes.cancel_debounce();
-            self.scheduler.revoke(&tree.id).await;
-            self.server.lsp.stop_worktree(&tree.id).await?;
+        } else {
+            self.stop_session(&tree, &mut session).await?;
         }
         Ok(WorkspaceTrustResponse {
             worktree_id: tree.id.clone(),
@@ -233,8 +274,7 @@ impl Coordinator {
     }
 
     async fn speculate(&self, tree: &Arc<Workspace>, ticket: u64) -> Result<()> {
-        let session = tree.session.read().await;
-        let Some(watch) = &*session else {
+        let Some(watch) = self.background_session(tree).await else {
             return Ok(());
         };
         if !tree.changes.is_current(ticket) {
@@ -244,15 +284,22 @@ impl Coordinator {
             ctx: watch.client.lock().unwrap().clone(),
             ..Default::default()
         };
+        // The package may have joined another workspace since the grant.
+        verify_workspace_root(&tree.root).await?;
         let snapshot = tree.scan(self.server.cargo.as_ref(), &[]).await?;
-        if snapshot.git_index_locked {
+        drop(watch);
+        if snapshot.git_index_locked || !tree.changes.is_current(ticket) {
             return Ok(());
         }
+        let Some(session) = self.background_session(tree).await else {
+            return Ok(());
+        };
         let toolchain = self
             .server
             .cargo
             .resolve_toolchain(&tree.root, &params.ctx.env)
             .await?;
+        drop(session);
         let work = Work {
             tree: tree.clone(),
             snapshot,
@@ -263,7 +310,9 @@ impl Coordinator {
             },
         };
         // Explicit pulls cancel even a timer which fired during preparation.
-        if tree.changes.is_current(ticket) {
+        if let Some(_session) = self.background_session(tree).await
+            && tree.changes.is_current(ticket)
+        {
             self.scheduler.submit(work, Priority::Speculative)?;
         }
         Ok(())
@@ -376,7 +425,10 @@ impl Coordinator {
             .cargo
             .resolve_toolchain(&tree.root, &p.ctx.env)
             .await?;
-        let spec = tree.check_spec(p, toolchain.id());
+        let mut spec = tree.check_spec(p, toolchain.id());
+        if p.deny_warnings {
+            spec.compiler_flags.push("-Dwarnings".into());
+        }
         if local {
             let lsp = &self.server.lsp;
             let changed = tree.sync_semantic(lsp.as_ref(), &toolchain, &p.ctx).await?;
@@ -712,9 +764,7 @@ impl Coordinator {
         let cargo = &self.server.cargo;
         let lsp = &self.server.lsp;
         let checked;
-        let paths = if let [file] = paths
-            && name.is_some()
-        {
+        let paths = if let [file] = paths {
             checked = resolve::workspace_file(&tree.root, file).await?;
             std::slice::from_ref(&checked)
         } else {
@@ -737,9 +787,9 @@ impl Coordinator {
             )
         };
         Ok(match &query {
-            Query::Outline(p) => to_value(ContextOutlineResponse {
+            Query::Outline(_) => to_value(ContextOutlineResponse {
                 revision_id,
-                items: lsp.outline(id, root, &p.path).await?,
+                items: lsp.outline(id, root, &paths[0]).await?,
             })?,
             Query::Search(p) => to_value(ContextSearchApiResponse {
                 revision_id,
@@ -807,7 +857,7 @@ impl Coordinator {
                 to_value(result)?
             }
             Query::Effects(p) => {
-                let mut result = if let Some(file) = &p.file {
+                let mut result = if let Some(file) = paths.first() {
                     lsp.inspect_effects(id, root, file, p.line, p.col, p.symbol.as_deref())
                         .await?
                 } else if let Some(name) = name {

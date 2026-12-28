@@ -8,7 +8,7 @@ use erythro_protocol::{
 };
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::source::{Document, Documents, Item, Point, params, tokens};
+use crate::source::{Document, Documents, Item, Point, tokens};
 use crate::{LspWorker, find_references, mapping, uri::file_uri};
 
 const BUDGET: Duration = Duration::from_millis(200);
@@ -86,19 +86,19 @@ async fn enrich(
         }) {
             add_definition(ctx, &file, item);
         }
-        for point in probe_points(&file.text, span) {
+        for point in probe_points(&file.source.text, span) {
             if seen.contains(&(&span.file, point)) {
                 continue;
             }
             seen.push((&span.file, point));
-            probe(worker, docs, &file.uri, point, ctx).await;
+            probe(worker, docs, &file, point, ctx).await;
         }
     }
 
     if let Some(item) = enclosing
         && let Ok(Ok(refs)) = timeout(
             PROBE,
-            find_references(worker, params(&doc.uri, item.name_at)),
+            find_references(worker, item.name_at.params(&doc.uri)),
         )
         .await
     {
@@ -162,11 +162,14 @@ fn probe_points(source: &str, span: &SourceSpan) -> Vec<Point> {
 async fn probe(
     worker: &LspWorker,
     docs: &mut Documents,
-    uri: &str,
+    file: &Document,
     at: Point,
     ctx: &mut DiagnosticSemanticContext,
 ) {
-    let request = |method| timeout(PROBE, worker.request(method, params(uri, at)));
+    let Some(position) = file.source.to_lsp(at) else {
+        return;
+    };
+    let request = |method| timeout(PROBE, worker.request(method, position.params(&file.uri)));
     let (hover, definition, ty) = tokio::join!(
         request("textDocument/hover"),
         request("textDocument/definition"),
@@ -182,20 +185,14 @@ async fn probe(
                     && let Ok(uri) = file_uri(path)
                     && let Ok(Ok(reply)) = timeout(
                         PROBE,
-                        worker.request(
-                            "textDocument/hover",
-                            params(&uri, (target.line, target.col)),
-                        ),
+                        worker.request("textDocument/hover", target.position.params(&uri)),
                     )
                     .await
                 {
                     add_hover(ctx, &reply);
                 }
             } else if let Ok(doc) = docs.get(worker, path).await
-                && let Some(item) = doc
-                    .items
-                    .iter()
-                    .find(|i| i.name_at == (target.line, target.col))
+                && let Some(item) = doc.items.iter().find(|i| i.name_at == target.position)
             {
                 add_definition(ctx, &doc, item);
             }

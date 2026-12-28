@@ -55,6 +55,26 @@ fn compact_green_payloads_fit_in_120_bytes() {
 }
 
 #[test]
+fn compact_checks_expose_job_handles_without_build_error_details() {
+    let mut raw = clean_check();
+    for status in ["timeout", "build_error", "superseded"] {
+        raw["status"] = json!(status);
+        raw["job_id"] = json!("check-7");
+        let out = compact("diagnostics.get", raw.clone()).unwrap();
+        assert_eq!(out["job"], "check-7", "{status}");
+        raw["job_id"] = Value::Null;
+        let out = compact("diagnostics.get", raw.clone()).unwrap();
+        assert!(out.get("job").is_none(), "{status}");
+    }
+    raw["job_id"] = json!("check-7");
+    for status in ["ok", "failed", "untrusted_workspace"] {
+        raw["status"] = json!(status);
+        let out = compact("diagnostics.get", raw.clone()).unwrap();
+        assert!(out.get("job").is_none(), "{status}");
+    }
+}
+
+#[test]
 fn no_hidden_failures_in_empty_diffs_or_nonfinal_checks() {
     let mut raw = clean_check();
     raw["scope"] = json!("packages:core");
@@ -119,6 +139,68 @@ fn compact_diagnostics_retain_fixes_context_and_provisional_markers() {
             "ctx":{"sym":"send","types":["Packet"],"sigs":["fn send(x: Packet)"],"await":[4],"callers":0}
         }, {"sev":"warn","msg":"unused"}, {"sev":"note","msg":"a useful note"}])
     );
+}
+
+#[test]
+fn compact_fix_range_compares_the_file_and_both_endpoints() {
+    let mut raw = clean_check();
+    raw["status"] = json!("failed");
+    raw["summary"] = json!({"errors":1,"warnings":0,"total_before_limit":1});
+    let span = json!({"file":"a.rs","line_start":3,"col_start":5,"line_end":4,"col_end":6});
+    let mut fix = span.clone();
+    fix["replacement"] = json!("&x");
+    raw["diagnostics"] = json!([{
+        "span":span, "severity":"error", "message":"moved", "suggested_fixes":[fix]
+    }]);
+    let out = compact("diagnostics.get", raw.clone()).unwrap();
+    assert!(out["diags"][0].get("fix_at").is_none());
+    for (field, value, expected) in [
+        ("file", json!("b.rs"), "b.rs:3:5-4:6"),
+        ("line_start", json!(2), "a.rs:2:5-4:6"),
+        ("col_start", json!(1), "a.rs:3:1-4:6"),
+        ("line_end", json!(5), "a.rs:3:5-5:6"),
+        ("col_end", json!(7), "a.rs:3:5-4:7"),
+    ] {
+        let mut changed = raw.clone();
+        changed["diagnostics"][0]["suggested_fixes"][0][field] = value;
+        let out = compact("diagnostics.get", changed).unwrap();
+        let diag = &out["diags"][0];
+        assert_eq!(diag["at"], "a.rs:3:5");
+        assert_eq!(diag["fix"], "&x");
+        assert_eq!(diag["fix_at"], expected);
+    }
+    raw["diagnostics"][0]["span"] = Value::Null;
+    let out = compact("diagnostics.get", raw).unwrap();
+    assert_eq!(out["diags"][0]["fix_at"], "a.rs:3:5-4:6");
+}
+
+#[test]
+fn multipart_fixes_keep_all_edits_but_locate_only_the_first_nonempty_replacement() {
+    let span = json!({"file":"a.rs","line_start":3,"col_start":5,"line_end":3,"col_end":6});
+    let mut delete = span.clone();
+    delete["replacement"] = json!("");
+    let mut same = span.clone();
+    same["replacement"] = json!("x");
+    let mut other = same.clone();
+    other["line_start"] = json!(1);
+    let mut raw = clean_check();
+    raw["status"] = json!("failed");
+    raw["summary"] = json!({"errors":3,"warnings":0,"total_before_limit":3});
+    raw["diagnostics"] = json!([
+        {"span":span,"severity":"error","message":"delete","suggested_fixes":[delete]},
+        {"span":span,"severity":"error","message":"move","suggested_fixes":[delete,other]},
+        {"span":span,"severity":"error","message":"replace","suggested_fixes":[same,other]}
+    ]);
+    let out = compact("diagnostics.get", raw).unwrap();
+    let diags = &out["diags"];
+    assert_eq!(diags[0]["fix"], r#"a.rs:3:5-3:6 => """#);
+    assert!(diags[0].get("fix_at").is_none());
+    assert_eq!(
+        diags[1]["fix"],
+        r#"a.rs:3:5-3:6 => ""; a.rs:1:5-3:6 => "x""#
+    );
+    assert_eq!(diags[1]["fix_at"], "a.rs:1:5-3:6");
+    assert!(diags[2].get("fix_at").is_none());
 }
 
 #[test]
@@ -203,17 +285,44 @@ fn tests_distinguish_affected_timeouts_and_skipped_doctests() {
     assert_eq!(v["timed_out"], 1);
     assert_eq!(v["skipped"], 1);
     assert_eq!(v["failures"][0]["test"], "fail");
+    assert_eq!(v["failures"][0]["bin"], "lib");
     assert_eq!(
         v["failures"][0]["tail"].as_str().unwrap().chars().count(),
         350
     );
-    assert_eq!(v["failures"][1], json!({"test":"slow","timed_out":true}));
+    assert_eq!(
+        v["failures"][1],
+        json!({"test":"slow","bin":"lib","timed_out":true})
+    );
     assert_eq!(v["doctests"], true);
     assert_eq!(v["doc_passed"], false);
     raw["tests"][2]["status"] = json!("passed");
     let v = compact("tests.run", raw).unwrap();
     assert_eq!(v["doctests"], true);
     assert!(v.get("doc_passed").is_none());
+}
+
+#[test]
+fn compact_failures_distinguish_same_named_tests_and_omit_empty_binary_ids() {
+    let mut raw = passing_tests();
+    raw["summary"]["failed"] = json!(2);
+    raw["summary"]["timed_out"] = json!(1);
+    raw["tests"] = json!([
+        {"binary_id":"api","name":"smoke","status":"failed","duration_ms":1},
+        {"binary_id":"db","name":"smoke","status":"timed_out","duration_ms":100},
+        {"binary_id":"","name":"other","status":"failed","duration_ms":2},
+        {"binary_id":"cli","name":"smoke","status":"passed","duration_ms":1}
+    ]);
+    let out = compact("tests.run", raw).unwrap();
+    assert_eq!(out["ok"], false);
+    assert_eq!(
+        out["failures"],
+        json!([
+            {"test":"smoke","bin":"api"},
+            {"test":"smoke","bin":"db","timed_out":true},
+            {"test":"other"}
+        ])
+    );
 }
 
 #[test]

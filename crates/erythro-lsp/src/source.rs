@@ -1,4 +1,4 @@
-//! One-based source ranges shared by effect inspection and diagnostic enrichment.
+//! One-based scalar source ranges and the negotiated LSP position codec.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -11,29 +11,152 @@ use crate::{LspWorker, mapping};
 
 pub type Point = (u32, u32);
 
-pub fn params(uri: &str, (line, col): Point) -> Value {
-    json!({"textDocument":{"uri":uri}, "position":{"line":line-1, "character":col-1}})
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionEncoding {
+    Utf8,
+    Utf16,
+    Utf32,
+}
+
+impl PositionEncoding {
+    // Reject offsets inside a UTF-8 sequence or UTF-16 surrogate pair.
+    fn prefix(self, line: &str, mut units: u32) -> Option<&str> {
+        if self == Self::Utf8 {
+            return line.get(..units as usize);
+        }
+        let mut bytes = 0;
+        for c in line.chars() {
+            if units == 0 {
+                break;
+            }
+            let width = if self == Self::Utf16 {
+                c.len_utf16()
+            } else {
+                1
+            };
+            units = units.checked_sub(width as u32)?;
+            bytes += c.len_utf8();
+        }
+        (units == 0).then_some(&line[..bytes])
+    }
+
+    fn to_lsp_character(self, line: &str, col: u32) -> Option<u32> {
+        let scalars = col.checked_sub(1)?;
+        let prefix = Self::Utf32.prefix(line, scalars)?;
+        match self {
+            Self::Utf8 => u32::try_from(prefix.len()).ok(),
+            Self::Utf16 => u32::try_from(prefix.encode_utf16().count()).ok(),
+            Self::Utf32 => Some(scalars),
+        }
+    }
+
+    fn scalar_column(self, line: &str, character: u32) -> Option<u32> {
+        if self == Self::Utf32 {
+            return character.checked_add(1);
+        }
+        let prefix = self.prefix(line, character)?;
+        u32::try_from(prefix.chars().count()).ok()?.checked_add(1)
+    }
+}
+
+/// Keep server-to-server positions in wire units, including definition targets
+/// that we must not open (e.g. dependencies during effect inspection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LspPosition {
+    pub line: u32,
+    pub character: u32,
+}
+
+impl LspPosition {
+    pub fn parse(pos: &Value) -> Option<Self> {
+        Some(Self {
+            line: u32::try_from(pos["line"].as_u64()?).ok()?,
+            character: u32::try_from(pos["character"].as_u64()?).ok()?,
+        })
+    }
+
+    pub fn point(self, source: Option<&Source>) -> Option<Point> {
+        let col = if let Some(source) = source
+            && let Some(line) = source.line(self.line)
+        {
+            source.encoding.scalar_column(line, self.character)?
+        } else {
+            // A navigation result can outlive its file or line.
+            self.character.checked_add(1)?
+        };
+        Some((self.line.checked_add(1)?, col))
+    }
+
+    pub fn params(self, uri: &str) -> Value {
+        json!({"textDocument":{"uri":uri}, "position":{"line":self.line, "character":self.character}})
+    }
+}
+
+/// Index a snapshot once, rather than rescanning it for every symbol or edit.
+pub struct Source {
+    pub text: String,
+    pub encoding: PositionEncoding,
+    starts: Vec<usize>,
+}
+
+impl Source {
+    pub fn new(text: String, encoding: PositionEncoding) -> Self {
+        let starts = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        Self {
+            text,
+            encoding,
+            starts,
+        }
+    }
+
+    pub fn line(&self, line: u32) -> Option<&str> {
+        let index = line as usize;
+        let start = *self.starts.get(index)?;
+        let end = self
+            .starts
+            .get(index + 1)
+            .map_or(self.text.len(), |i| i - 1);
+        let line = &self.text[start..end];
+        Some(line.strip_suffix('\r').unwrap_or(line))
+    }
+
+    pub fn to_lsp(&self, (line, col): Point) -> Option<LspPosition> {
+        let line = line.checked_sub(1)?;
+        let character = self.encoding.to_lsp_character(self.line(line)?, col)?;
+        Some(LspPosition { line, character })
+    }
+
+    fn offset(&self, line: u32, units: u32, encoding: PositionEncoding) -> Option<usize> {
+        let prefix = encoding.prefix(self.line(line)?, units)?;
+        Some(self.starts[line as usize] + prefix.len())
+    }
+
+    pub fn lsp_offset(&self, pos: LspPosition) -> Option<usize> {
+        self.offset(pos.line, pos.character, self.encoding)
+    }
 }
 
 #[derive(Debug)]
 pub struct Item {
     pub kind: &'static str,
     pub name: String,
-    pub name_at: Point,
+    pub name_at: LspPosition,
     pub start: Point,
     pub end: Point,
 }
 
 impl Item {
-    fn collect(items: &Value, out: &mut Vec<Self>) {
+    fn collect(items: &Value, source: &Source, out: &mut Vec<Self>) {
         for item in items.as_array().into_iter().flatten() {
             let range = &item["range"];
             if let (Some(name), Some(kind), Some(start), Some(end), Some(name_at)) = (
                 item["name"].as_str(),
                 item["kind"].as_u64(),
-                mapping::position(&range["start"]),
-                mapping::position(&range["end"]),
-                mapping::position(&item["selectionRange"]["start"]),
+                mapping::position(&range["start"], Some(source)),
+                mapping::position(&range["end"], Some(source)),
+                LspPosition::parse(&item["selectionRange"]["start"]),
             ) {
                 out.push(Self {
                     kind: mapping::symbol_kind(kind),
@@ -43,7 +166,7 @@ impl Item {
                     end,
                 });
             }
-            Self::collect(&item["children"], out);
+            Self::collect(&item["children"], source, out);
         }
     }
 
@@ -58,7 +181,7 @@ impl Item {
 
 pub struct Document {
     pub uri: String,
-    pub text: Arc<str>,
+    pub source: Source,
     pub items: Vec<Item>,
 }
 
@@ -71,24 +194,11 @@ impl Document {
     }
 
     pub fn body(&self, item: &Item) -> Option<&str> {
-        // We negotiate UTF-32 with RA. Columns count characters, not bytes.
         let offset = |(line, col): Point| {
-            let start = if line == 1 {
-                0
-            } else {
-                self.text.match_indices('\n').nth(line as usize - 2)?.0 + 1
-            };
-            let line = self.text[start..].split('\n').next()?;
-            Some(
-                start
-                    + line
-                        .chars()
-                        .take(col as usize - 1)
-                        .map(char::len_utf8)
-                        .sum::<usize>(),
-            )
+            self.source
+                .offset(line - 1, col - 1, PositionEncoding::Utf32)
         };
-        self.text.get(offset(item.start)?..offset(item.end)?)
+        self.source.text.get(offset(item.start)?..offset(item.end)?)
     }
 }
 
@@ -129,10 +239,10 @@ impl Documents {
             ));
         }
         self.remaining -= meta.len();
-        let (uri, text) = worker.sync_source(&path).await?;
+        let (uri, source) = worker.sync_source(&path).await?;
         let mut items = vec![];
-        Item::collect(&worker.document_symbols(&uri).await?, &mut items);
-        let doc = Arc::new(Document { uri, text, items });
+        Item::collect(&worker.document_symbols(&uri).await?, &source, &mut items);
+        let doc = Arc::new(Document { uri, source, items });
         self.files.insert(path, doc.clone());
         Ok(doc)
     }

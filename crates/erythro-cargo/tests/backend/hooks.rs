@@ -100,6 +100,27 @@ fn request(s: &Sandbox) -> L3RunRequest {
 }
 
 #[tokio::test]
+async fn project_skip_cannot_certify_an_unfiltered_workspace_pass() -> Result<()> {
+    let s = Sandbox::new()?;
+    fs::write(
+        s.root.join(".erythro.toml"),
+        r#"[test]
+        extra_args = ["--skip", "slow"]"#,
+    )?;
+    fs::write(
+        s.root.join("crates/leaf-a/tests/skipped.rs"),
+        r#"#[test] fn slow() { panic!("should have been skipped"); }"#,
+    )?;
+    let result = s.cargo.run_l3(s.tests(), no_cancel()).await?;
+    assert!(result.build_error.is_none(), "{:?}", result.log);
+    assert_eq!(result.log.exit_code, Some(0));
+    assert!(result.log.command.contains("--skip slow"));
+    assert!(result.summary.passed > 0 && result.summary.failed == 0);
+    assert!(result.effective_filtered && !result.complete);
+    Ok(())
+}
+
+#[tokio::test]
 async fn real_runners_merge_arguments_env_and_wrap_the_entire_suite_once() -> Result<()> {
     let mut s = project()?;
     let events = s.root.join("events");
@@ -120,7 +141,10 @@ async fn real_runners_merge_arguments_env_and_wrap_the_entire_suite_once() -> Re
         let result = s.cargo.run_l3(req, no_cancel()).await?;
         let log = &result.log;
         assert_eq!(result.backend, runner, "{log:?}");
-        assert!(result.complete && result.build_error.is_none(), "{log:?}");
+        assert!(
+            result.effective_filtered && !result.complete && result.build_error.is_none(),
+            "{log:?}"
+        );
         assert_eq!(result.summary.passed, 2, "{log:?}");
         assert_eq!(result.summary.failed, 0);
         assert_eq!(fs::read_to_string(&events)?, "setup\ntest\ndoc\nteardown\n");
@@ -179,7 +203,8 @@ async fn no_hooks_keeps_project_defaults_and_teardown_errors_are_not_green() -> 
     req.no_hooks = true;
     let skipped = s.cargo.run_l3(req, no_cancel()).await?;
     assert_eq!(skipped.summary.passed, 1, "{:?}", skipped.log);
-    assert!(skipped.complete && skipped.log.command.contains("--test-threads 3"));
+    assert!(skipped.effective_filtered && !skipped.complete);
+    assert!(skipped.log.command.contains("--test-threads 3"));
     assert_eq!(fs::read_to_string(&events)?, "test\n");
     fs::remove_file(&events)?;
 

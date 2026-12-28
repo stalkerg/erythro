@@ -242,7 +242,8 @@ fn path_mutation_time(path: &Path) -> Option<SystemTime> {
     let ctime_secs = u64::try_from(meta.ctime()).ok()?;
     let ctime_nsec = u32::try_from(meta.ctime_nsec()).ok()?;
     let ctime = SystemTime::UNIX_EPOCH + Duration::new(ctime_secs, ctime_nsec);
-    Some(modified.max(ctime))
+    // A future mtime must not invalidate every subsequent scan.
+    Some(modified.max(ctime).min(SystemTime::now()))
 }
 
 #[cfg(not(target_os = "macos"))]

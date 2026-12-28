@@ -1,8 +1,7 @@
 //! Per-file workspace reuse and disposable, atomic on-disk crate indices.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::hash::Hash;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +17,11 @@ use crate::parser::{self, Module};
 
 const MAX_FILE: u64 = 2 * 1024 * 1024;
 const MAX_INDEX: u64 = 64 * 1024 * 1024;
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
+const DIGEST_LEN: usize = 24;
+const MAX_DISK_ENTRIES: usize = 256;
+const MAX_DEPENDENCIES: usize = 64;
+pub const MAX_WORKSPACES: usize = 8;
 
 struct ParsedFile {
     hash: blake3::Hash,
@@ -60,10 +63,16 @@ impl Files {
         if !self.exists(path) {
             return None;
         }
-        let path = path.canonicalize().ok()?;
-        if !path.starts_with(&self.base) || path.extension()? != "rs" {
+        let canonical = path.canonicalize().ok()?;
+        if !canonical.starts_with(&self.base) || canonical.extension()? != "rs" {
             return None;
         }
+        // Retain and invalidate parsed files by canonical path even when a
+        // module declaration followed a symlink or a relative #[path].
+        if canonical != path {
+            self.inputs.insert(canonical.clone(), self.inputs[path]);
+        }
+        let path = canonical;
         let bytes = read(&path, MAX_FILE.min(MAX_INDEX - self.bytes))?;
         self.bytes += bytes.len() as u64;
         let hash = blake3::hash(&bytes);
@@ -106,6 +115,9 @@ impl Workspace {
         self.files.bytes = 0;
         self.index = None;
         let index = Arc::new(Index::build(package, &mut self.files)?);
+        self.files
+            .parsed
+            .retain(|path, _| self.files.inputs.contains_key(path));
         self.index = Some(index.clone());
         Ok(index)
     }
@@ -124,22 +136,53 @@ impl Workspace {
     }
 }
 
-type Slots<K, T> = Mutex<HashMap<K, Arc<Mutex<T>>>>;
+/// Small, bounded LRU shared by the catalog and both index caches. Keep the
+/// lock only for bookkeeping; an evicted slot stays alive for in-flight users.
+#[derive(Default)]
+pub struct Slots<K, T, const CAPACITY: usize> {
+    entries: Mutex<VecDeque<(K, Arc<T>)>>,
+}
+
+impl<K: Eq, T: Default, const CAPACITY: usize> Slots<K, T, CAPACITY> {
+    pub fn slot(&self, key: K) -> Arc<T> {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let value = entries
+            .iter()
+            .position(|(k, _)| *k == key)
+            .and_then(|i| entries.remove(i))
+            .map(|(_, slot)| slot)
+            .unwrap_or_default();
+        entries.push_back((key, value.clone()));
+        if entries.len() > CAPACITY {
+            let evicted = entries.pop_front();
+            drop(entries);
+            drop(evicted);
+        }
+        value
+    }
+
+    fn peek(&self, key: &K) -> Option<Arc<T>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, value)| value.clone())
+    }
+
+    pub fn remove(&self, key: &K) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(k, _)| k != key);
+    }
+}
 
 #[derive(Default)]
 pub struct Cache {
     dir: PathBuf,
-    workspaces: Slots<(PathBuf, PathBuf), Workspace>,
-    dependencies: Slots<PathBuf, Option<Arc<Index>>>,
-}
-
-fn slot<K: Eq + Hash, T: Default>(slots: &Slots<K, T>, key: K) -> Arc<Mutex<T>> {
-    slots
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(key)
-        .or_default()
-        .clone()
+    workspaces: Slots<(PathBuf, PathBuf), Mutex<Workspace>, MAX_WORKSPACES>,
+    dependencies: Slots<PathBuf, Mutex<Option<Arc<Index>>>, MAX_DEPENDENCIES>,
 }
 
 impl Cache {
@@ -150,23 +193,17 @@ impl Cache {
         }
     }
 
-    fn workspace(&self, package: &Package) -> Arc<Mutex<Workspace>> {
-        slot(
-            &self.workspaces,
-            (package.base.clone(), package.src.clone()),
-        )
-    }
-
     pub fn get(&self, package: &Package) -> Result<Arc<Index>, BackendError> {
         if package.info.origin == DocOrigin::Workspace {
             return self
-                .workspace(package)
+                .workspaces
+                .slot((package.base.clone(), package.src.clone()))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .index(package);
         }
         let path = self.disk_path(package);
-        let slot = slot(&self.dependencies, path.clone());
+        let slot = self.dependencies.slot(path.clone());
         let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(index) = cached.as_ref() {
             return Ok(index.clone());
@@ -196,11 +233,18 @@ impl Cache {
     pub fn info(&self, package: &Package) -> DocCrateInfo {
         let mut info = package.info.clone();
         if info.origin == DocOrigin::Workspace {
-            let slot = self.workspace(package);
-            let cached = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(index) = &cached.index
-                && cached.files.inputs.get(&package.src) == Some(&stamp(&package.src))
-            {
+            // A listing must not evict the indices of recently queried crates.
+            let slot = self
+                .workspaces
+                .peek(&(package.base.clone(), package.src.clone()));
+            let index = slot.and_then(|slot| {
+                let cached = slot.lock().unwrap_or_else(|e| e.into_inner());
+                cached
+                    .index
+                    .clone()
+                    .filter(|_| cached.files.inputs.get(&package.src) == Some(&stamp(&package.src)))
+            });
+            if let Some(index) = index {
                 info.indexed = true;
                 info.summary = parser::summary(&index.entries[""].docs).or(info.summary);
             } else if let Some(bytes) = read(&package.src, MAX_FILE)
@@ -214,9 +258,7 @@ impl Cache {
             info.indexed = path.is_file()
                 || self
                     .dependencies
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&path)
+                    .peek(&path)
                     .is_some_and(|s| s.try_lock().is_ok_and(|idx| idx.is_some()));
         }
         info
@@ -232,6 +274,7 @@ impl Cache {
             .collect();
         let workspaces: Vec<_> = self
             .workspaces
+            .entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -281,7 +324,7 @@ impl Cache {
         let version = package.info.version.replace(['/', '\\'], "_");
         self.dir.join(format!(
             "{name}-{version}-{}.json",
-            &hash.finalize().to_hex()[..24]
+            &hash.finalize().to_hex()[..DIGEST_LEN]
         ))
     }
 
@@ -301,16 +344,113 @@ impl Cache {
         })();
         if result.is_err() {
             let _ = fs::remove_file(temp);
+        } else if let Err(e) = self.prune() {
+            tracing::debug!("cannot prune docs cache: {e}");
         }
         result
     }
 
+    // The cache directory is configurable. Only remove our own completed
+    // name-version-<digest>.json files, including those from older schemas.
+    fn prune(&self) -> io::Result<()> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&self.dir)?.flatten() {
+            let name = entry.file_name();
+            if let Some((prefix, hash)) = name
+                .to_str()
+                .and_then(|s| s.strip_suffix(".json"))
+                .and_then(|s| s.rsplit_once('-'))
+                && prefix.contains('-')
+                && hash.len() == DIGEST_LEN
+                && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Ok(meta) = entry.metadata()
+                && meta.is_file()
+                && let Ok(modified) = meta.modified()
+            {
+                files.push((modified, entry.path()));
+            }
+        }
+        if files.len() > MAX_DISK_ENTRIES {
+            files.sort_unstable();
+            let excess = files.len() - MAX_DISK_ENTRIES;
+            for (_, path) in files.into_iter().take(excess) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn parse_count(&self, root: &Path, src: &Path) -> usize {
-        slot(&self.workspaces, (root.to_owned(), src.to_owned()))
+        self.workspaces
+            .slot((root.to_owned(), src.to_owned()))
             .lock()
             .unwrap()
             .files
             .parses
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::{Temp, toolchain};
+    use crate::metadata::Graph;
+    use crate::{DocsBackendConfig, RealDocsBackend};
+
+    #[test]
+    fn backend_evicts_the_least_recently_used_dependency_index() {
+        let tmp = Temp::new();
+        let backend = RealDocsBackend::new(DocsBackendConfig {
+            cache_dir: tmp.0.join("cache"),
+        });
+        let cache = &backend.cache;
+        let mut package = Graph::stdlib(&toolchain()).packages.remove(0);
+        package.info.origin = DocOrigin::Dependency;
+        package.base = tmp.0.clone();
+        package.src = tmp.0.join("lib.rs");
+        fs::write(&package.src, "pub struct Marker;").unwrap();
+        let mut lookup = |i: usize| {
+            package.id = format!("dep@1.0.{i}");
+            cache.get(&package).unwrap()
+        };
+        let first = lookup(0);
+        let second = lookup(1);
+        for i in 2..MAX_DEPENDENCIES {
+            lookup(i);
+        }
+        assert!(Arc::ptr_eq(&first, &lookup(0)));
+        lookup(MAX_DEPENDENCIES);
+        assert_eq!(
+            cache.dependencies.entries.lock().unwrap().len(),
+            MAX_DEPENDENCIES
+        );
+        assert!(Arc::ptr_eq(&first, &lookup(0)));
+        assert!(!Arc::ptr_eq(&second, &lookup(1)));
+    }
+
+    #[test]
+    fn disk_gc_only_removes_old_completed_indices() {
+        let tmp = Temp::new();
+        let cache = Cache::new(tmp.0.clone());
+        let path = |n| tmp.0.join(format!("dep-1.0.0-{n:024x}.json"));
+        for i in 0..MAX_DISK_ENTRIES {
+            File::create(path(i)).unwrap();
+        }
+        let oldest = path(42);
+        File::open(&oldest)
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+        let unrelated = tmp.0.join("settings.json");
+        let pending = path(0).with_extension("123.456.tmp");
+        File::create(&unrelated).unwrap();
+        File::create(&pending).unwrap();
+        cache
+            .save(&path(MAX_DISK_ENTRIES), &Index::default())
+            .unwrap();
+        assert!(!oldest.exists());
+        assert!(pending.exists() && unrelated.exists() && path(MAX_DISK_ENTRIES).exists());
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), MAX_DISK_ENTRIES + 2);
     }
 }

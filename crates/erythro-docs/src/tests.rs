@@ -203,7 +203,7 @@ pub mod inline {
     assert_eq!(backend.cache.parse_count(root, &lib), 6);
     assert_eq!(
         fs::read_to_string(root.join("calls")).unwrap(),
-        "metadata --format-version 1 --locked\n"
+        "metadata --format-version 1 --locked --offline\n"
     );
     let modified = leaf.metadata().unwrap().modified().unwrap();
     fs::write(
@@ -273,6 +273,79 @@ fn workspace(name: &str, lib: &str) -> (Temp, RealDocsBackend) {
         cache_dir: root.join("cache"),
     });
     (temp, backend)
+}
+
+#[tokio::test]
+async fn offline_metadata_miss_preserves_the_cargo_error_and_suggests_fetching() {
+    let (temp, backend) = workspace("missing", "");
+    let mut tc = toolchain();
+    tc.cargo_path = temp.0.join("cargo");
+    fs::write(
+        &tc.cargo_path,
+        r#"#!/bin/sh
+echo "$*" >> calls
+echo "error: failed to download missing-crate v1.2.3" >&2
+echo "attempting to make an HTTP request, but --offline was specified" >&2
+exit 101
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&tc.cargo_path, fs::Permissions::from_mode(0o755)).unwrap();
+    let err = backend
+        .get_item(&temp.0, &Env::new(), &tc, "missing", 60, false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("missing-crate v1.2.3") && err.contains("cargo fetch --locked"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.0.join("calls")).unwrap(),
+        "metadata --format-version 1 --locked --offline\n"
+    );
+}
+
+#[tokio::test]
+async fn explicit_exports_beat_globs_in_either_order_and_through_other_globs() {
+    let (temp, backend) = workspace(
+        "exports",
+        r#"
+mod a { pub struct Thing; pub struct Other; }
+mod b { pub use super::source::Thing; }
+mod source { pub enum Thing { Chosen } }
+pub use a::*;
+pub use b::Thing;
+pub mod reverse {
+    pub use super::b::Thing;
+    pub use super::a::*;
+}
+mod facade {
+    pub use super::a::*;
+    pub use super::source::Thing;
+}
+pub mod nested { pub use super::facade::*; }
+"#,
+    );
+    let tc = toolchain();
+    let env = Env::new();
+    for module in ["exports", "exports::reverse", "exports::nested"] {
+        let item = backend
+            .get_item(&temp.0, &env, &tc, &format!("{module}::Thing"), 60, false)
+            .await
+            .unwrap()
+            .item
+            .unwrap();
+        assert_eq!(item.kind, Kind::Enum, "{module}");
+        assert_eq!(item.children[0].name, "Chosen");
+        assert!(
+            backend
+                .get_item(&temp.0, &env, &tc, &format!("{module}::Other"), 60, false)
+                .await
+                .unwrap()
+                .found
+        );
+    }
 }
 
 #[tokio::test]
@@ -681,6 +754,9 @@ async fn capabilities_advertise_batch_and_rename_but_only_trusted_workspace_hook
         };
         assert!(summary("docs").contains("erythro docs PATH1 PATH2"));
         assert!(summary("docs").contains(r#"action: "items""#));
+        assert!(summary("docs").contains("crate@version::Item"));
+        assert!(summary("check").contains("--deny-warnings"));
+        assert!(summary("check").contains("deny_warnings: true"));
         assert!(summary("navigate").contains("erythro context rename"));
         assert!(summary("navigate").contains(r#"kind: "rename""#));
         assert_eq!(

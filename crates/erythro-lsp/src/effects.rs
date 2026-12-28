@@ -9,7 +9,7 @@ use erythro_protocol::{
 };
 use serde::Deserialize;
 
-use crate::source::{Document, Documents, Item, Point, params, tokens};
+use crate::source::{Document, Documents, Item, LspPosition, Point, tokens};
 use crate::{LspWorker, mapping, uri::display_path};
 
 const MAX_DEPTH: usize = 4;
@@ -55,6 +55,8 @@ const RULES: &[(Tag, &[&str])] = &[
     (
         Tag::Env,
         &[
+            "env!",
+            "option_env!",
             "std::env::var(",
             "std::env::vars(",
             "std::env::set_var(",
@@ -113,6 +115,51 @@ const RULES: &[(Tag, &[&str])] = &[
         ],
     ),
 ];
+
+// Scan arguments even for known macros: format!("{}", load()) still calls load.
+fn known_macro(path: &str) -> bool {
+    let name = match path.split_once("::") {
+        Some(("tracing" | "log", _)) => return true,
+        Some(("std" | "core" | "alloc", name)) => name,
+        Some(_) => return false,
+        None => path,
+    };
+    matches!(
+        name,
+        "format"
+            | "format_args"
+            | "vec"
+            | "matches"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "unreachable"
+            | "unimplemented"
+            | "todo"
+            | "panic"
+            | "cfg"
+            | "stringify"
+            | "concat"
+            | "include_str"
+            | "include_bytes"
+            | "line"
+            | "column"
+            | "file"
+            | "module_path"
+            | "env"
+            | "option_env"
+            | "eprintln"
+            | "println"
+            | "print"
+            | "eprint"
+            | "dbg"
+            | "write"
+            | "writeln"
+    )
+}
 
 fn matches_path(path: &str, next: &str, rule: &str) -> bool {
     if rule.ends_with("::") {
@@ -299,6 +346,16 @@ impl Footprint {
                         });
                     } else {
                         self.boundary(file, at.0, &path, next);
+                        if next == "!"
+                            && matches!(word(i + 2), "(" | "[" | "{")
+                            && !matches!(
+                                first,
+                                "if" | "while" | "match" | "return" | "break" | "in" | "yield"
+                            )
+                            && !known_macro(&path)
+                        {
+                            self.flags.insert(Flag::MacroNotExpanded);
+                        }
                     }
                 }
                 _ => {}
@@ -309,30 +366,31 @@ impl Footprint {
     }
 
     fn external(&mut self, file: &str, call: &Call, definition: Option<&str>) {
-        let standard = definition.is_some_and(|path| {
-            path.rsplit_once("/library/").is_some_and(|(_, tail)| {
+        let Some(definition) = definition else {
+            // A lexical rule can still provide a hint, but it cannot resolve an edge.
+            self.flags.insert(Flag::UnresolvedCall);
+            self.boundary(file, call.at.0, &call.path, "(");
+            return;
+        };
+        let standard = definition
+            .rsplit_once("/library/")
+            .is_some_and(|(_, tail)| {
                 matches!(
                     tail.split_once("/src/"),
                     Some(("std" | "core" | "alloc" | "proc_macro" | "test", _))
                 )
-            })
-        });
+            });
         // e.g. ptr.write() and RwLock::write are not filesystem writes.
         if standard
             && call.path == "write"
-            && definition
-                .is_some_and(|path| !path.contains("/src/io/") && !path.contains("/src/fs"))
+            && !definition.contains("/src/io/")
+            && !definition.contains("/src/fs")
         {
             return;
         }
         if self.boundary(file, call.at.0, &call.path, "(") {
             return;
         }
-        let Some(definition) = definition else {
-            // An unresolved call isn't evidence of a particular dependency.
-            self.incomplete = true;
-            return;
-        };
         // An import or rename can hide the crate/module at the call site.
         // Use only the target URI, never a dependency's source or preview.
         if let Some((base, module)) = definition.rsplit_once("/src/") {
@@ -484,23 +542,33 @@ fn select<'d>(
 
 #[derive(Default)]
 struct Walk {
-    seen: HashSet<(PathBuf, Option<Point>)>,
-    queue: VecDeque<(PathBuf, Option<Point>, usize)>,
+    seen: HashSet<(PathBuf, Option<LspPosition>)>,
+    queue: VecDeque<(PathBuf, Option<LspPosition>, usize)>,
+    lookups: usize,
     footprint: Footprint,
 }
 
 impl Walk {
-    fn enqueue(&mut self, path: PathBuf, point: Option<Point>, depth: usize) {
+    fn enqueue(&mut self, path: PathBuf, point: Option<LspPosition>, depth: usize) {
         let key = (path, point);
         if self.seen.contains(&key) || self.seen.contains(&(key.0.clone(), None)) {
             return;
         }
         if depth > MAX_DEPTH || self.seen.len() >= MAX_ITEMS {
-            self.footprint.incomplete = true;
+            self.footprint.flags.insert(Flag::BudgetExhausted);
             return;
         }
         self.seen.insert(key.clone());
         self.queue.push_back((key.0, point, depth));
+    }
+
+    fn reserve_lookup(&mut self) -> bool {
+        if self.lookups >= MAX_CALLS {
+            self.footprint.flags.insert(Flag::BudgetExhausted);
+            return false;
+        }
+        self.lookups += 1;
+        true
     }
 }
 
@@ -521,47 +589,59 @@ pub async fn inspect(
     let target = item.map_or_else(|| display_path(worker.root(), &path), |it| it.name.clone());
     let mut walk = Walk::default();
     walk.enqueue(path, item.map(|i| i.name_at), 0);
-    let mut lookups = 0;
     while let Some((path, position, depth)) = walk.queue.pop_front() {
-        let doc = docs.get(worker, &path).await?;
+        let Ok(doc) = docs.get(worker, &path).await else {
+            // The initial document is already cached. A callee may have disappeared.
+            walk.footprint.flags.insert(Flag::UnresolvedCall);
+            continue;
+        };
         let file = display_path(worker.root(), &path);
         let (body, start) = if let Some(point) = position {
             let Some(item) = doc.items.iter().find(|i| i.name_at == point) else {
-                walk.footprint.incomplete = true;
+                walk.footprint.flags.insert(Flag::UnresolvedCall);
                 continue;
             };
             if depth != 0 && !item.is_fn() {
+                if !matches!(item.kind, "struct" | "variant") {
+                    walk.footprint.flags.insert(Flag::UnresolvedCall);
+                }
                 continue;
             }
             let Some(text) = doc.body(item) else {
-                walk.footprint.incomplete = true;
+                walk.footprint.flags.insert(Flag::UnresolvedCall);
                 continue;
             };
             (text, item.start)
         } else {
-            (&*doc.text, (1, 1))
+            (doc.source.text.as_str(), (1, 1))
         };
         for call in walk.footprint.scan(&file, body, start) {
-            if lookups >= MAX_CALLS {
-                walk.footprint.external(&file, &call, None);
-                walk.footprint.incomplete = true;
+            if !walk.reserve_lookup() {
+                walk.footprint.boundary(&file, call.at.0, &call.path, "(");
                 continue;
             }
-            lookups += 1;
-            let result = worker
-                .request("textDocument/definition", params(&doc.uri, call.at))
-                .await?;
-            let Some(loc) = mapping::targets(worker.root(), &result).next() else {
+            let Some(position) = doc.source.to_lsp(call.at) else {
+                walk.footprint.external(&file, &call, None);
+                continue;
+            };
+            let target = worker
+                .request("textDocument/definition", position.params(&doc.uri))
+                .await
+                .ok()
+                .and_then(|result| mapping::targets(worker.root(), &result).next());
+            let Some(loc) = target else {
                 walk.footprint.external(&file, &call, None);
                 continue;
             };
             let definition = Path::new(&loc.file);
-            if !definition.is_absolute()
-                && let Some(member) = ws.member(definition).await?
-            {
-                walk.enqueue(member, Some((loc.line, loc.col)), depth + 1);
-            } else {
+            if definition.is_absolute() {
                 walk.footprint.external(&file, &call, Some(&loc.file));
+                continue;
+            }
+            match ws.member(definition).await {
+                Ok(Some(member)) => walk.enqueue(member, Some(loc.position), depth + 1),
+                Ok(None) => walk.footprint.external(&file, &call, Some(&loc.file)),
+                Err(_) => walk.footprint.external(&file, &call, None),
             }
         }
     }
@@ -601,6 +681,60 @@ mod tests {
             response.completeness_flags,
             [Flag::ExactWithinWorkspace, Flag::DropNotTracked]
         );
+    }
+
+    #[test]
+    fn unexpanded_macros_preclude_exactness_for_all_delimiters() {
+        for body in [
+            "fn entry() { write_config!(); }",
+            "fn entry() { crate::write_config ! [1]; }",
+            "fn entry() { custom::format! { foo } }",
+            "fn entry() { assert!(custom!()); }",
+        ] {
+            let result = summary(body);
+            assert!(result.effects.is_empty());
+            assert_eq!(
+                result.completeness_flags,
+                [Flag::DropNotTracked, Flag::MacroNotExpanded],
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn known_macros_preserve_effects_and_scan_arguments() {
+        let pure = summary(
+            r#"fn f() {
+            let value = std::format!("{}", 1);
+            assert_eq!(value, "1");
+            if !(false) { log::info!("ok"); tracing::debug!("ok"); }
+            let _ = vec![1];
+        }"#,
+        );
+        assert!(pure.effects.is_empty());
+        assert_eq!(
+            pure.completeness_flags,
+            [Flag::ExactWithinWorkspace, Flag::DropNotTracked]
+        );
+        let io = summary(r#"fn f() { println!("{}", env!("HOME")); eprintln!("ok"); }"#);
+        assert_eq!(io.effects, [Tag::Env, Tag::Stdio]);
+        assert!(io.completeness_flags.contains(&Flag::ExactWithinWorkspace));
+        assert_eq!(
+            summary(r#"fn f() { format!("{}", write_config()); }"#).completeness_flags,
+            [Flag::DropNotTracked, Flag::UnresolvedCall]
+        );
+    }
+
+    #[test]
+    fn unresolved_calls_keep_lexical_hints_without_claiming_exactness() {
+        for body in ["fn f() { unknown(); }", "fn f() { File::open(path); }"] {
+            let response = summary(body);
+            assert_eq!(
+                response.completeness_flags,
+                [Flag::DropNotTracked, Flag::UnresolvedCall]
+            );
+        }
+        assert_eq!(summary("fn f() { File::open(path); }").effects, [Tag::Fs]);
     }
 
     #[test]
@@ -719,7 +853,11 @@ mod tests {
         let mut walk = Walk::default();
         let a = Path::new("a.rs");
         let b = Path::new("b.rs");
-        walk.enqueue(a.into(), Some((1, 4)), 0);
+        let name = Some(LspPosition {
+            line: 0,
+            character: 3,
+        });
+        walk.enqueue(a.into(), name, 0);
         let mut visits = 0;
         while let Some((file, _, depth)) = walk.queue.pop_front() {
             visits += 1;
@@ -734,7 +872,7 @@ mod tests {
                     "start" => a,
                     _ => panic!("unexpected call"),
                 };
-                walk.enqueue(target.into(), Some((1, 4)), depth + 1);
+                walk.enqueue(target.into(), name, depth + 1);
             }
         }
         assert_eq!(visits, 2);
@@ -753,13 +891,30 @@ mod tests {
         for depth in [1, MAX_DEPTH + 1] {
             let mut walk = Walk::default();
             for i in 0..100 {
-                walk.enqueue("file.rs".into(), Some((i + 1, 1)), depth);
+                walk.enqueue(
+                    "file.rs".into(),
+                    Some(LspPosition {
+                        line: i,
+                        character: 0,
+                    }),
+                    depth,
+                );
             }
             assert_eq!(walk.queue.len(), if depth == 1 { MAX_ITEMS } else { 0 });
             assert_eq!(
                 walk.footprint.finish("file.rs".into()).completeness_flags,
-                [Flag::DropNotTracked]
+                [Flag::DropNotTracked, Flag::BudgetExhausted]
             );
         }
+
+        let mut walk = Walk::default();
+        for _ in 0..MAX_CALLS {
+            assert!(walk.reserve_lookup());
+        }
+        assert!(!walk.reserve_lookup());
+        assert_eq!(
+            walk.footprint.finish("file.rs".into()).completeness_flags,
+            [Flag::DropNotTracked, Flag::BudgetExhausted]
+        );
     }
 }
