@@ -269,6 +269,9 @@ impl Catalog {
         }
         let mut cargo = command(&tc.cargo_path, root, env);
         cargo.args(["metadata", "--format-version", "1", "--locked", "--offline"]);
+        if !tc.host.is_empty() && tc.host != "unknown" {
+            cargo.args(["--filter-platform", &tc.host]);
+        }
         let out = tokio::time::timeout(Duration::from_secs(30), cargo.output())
             .await
             .map_err(|_| BackendError::TimedOut(30_000))??;

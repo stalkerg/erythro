@@ -203,7 +203,10 @@ pub mod inline {
     assert_eq!(backend.cache.parse_count(root, &lib), 6);
     assert_eq!(
         fs::read_to_string(root.join("calls")).unwrap(),
-        "metadata --format-version 1 --locked --offline\n"
+        format!(
+            "metadata --format-version 1 --locked --offline --filter-platform {}\n",
+            tc.host
+        )
     );
     let modified = leaf.metadata().unwrap().modified().unwrap();
     fs::write(
@@ -302,7 +305,10 @@ exit 101
     );
     assert_eq!(
         fs::read_to_string(temp.0.join("calls")).unwrap(),
-        "metadata --format-version 1 --locked --offline\n"
+        format!(
+            "metadata --format-version 1 --locked --offline --filter-platform {}\n",
+            tc.host
+        )
     );
 }
 

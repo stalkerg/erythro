@@ -2,6 +2,12 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.6.1] - 2026-12-28
+
+### Fixed
+
+- **Offline `cargo metadata` target filtering (`erythro-docs`)**: pass `--filter-platform <host>` alongside `--locked --offline` so `erythro docs` does not fail trying to fetch foreign-OS crates (such as Windows-only `anstyle-wincon` on Linux/macOS) that normal host builds never download.
+
 ## [0.6.0] - 2026-12-28
 
 ### Added
