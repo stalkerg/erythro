@@ -628,12 +628,15 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
             )?;
             writeln!(
                 text,
-                "PSS {} MiB, disk {} MiB, {} active jobs: {}",
+                "Daemon tree memory {} MiB, disk {} MiB, {} active jobs: {}",
                 r.total_pss_mb,
                 r.disk_mb,
                 r.active_jobs.len(),
                 r.active_jobs.join(", ")
             )?;
+            if let Some(warning) = r.version_warning {
+                writeln!(text, "Warning: {warning}")?;
+            }
         }
         "diagnostics.get" => {
             let r: DiagnosticsGetResponse = serde_json::from_value(result)?;

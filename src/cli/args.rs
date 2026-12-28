@@ -935,7 +935,13 @@ impl Command {
             }
             Self::Overview => request("workspace.overview", WorkspaceOverviewParams { ctx }),
             Self::Docs(docs) => docs.request(ctx),
-            Self::Status => request("workspace.status", WorkspaceStatusParams { ctx }),
+            Self::Status => request(
+                "workspace.status",
+                WorkspaceStatusParams {
+                    ctx,
+                    client_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                },
+            ),
             Self::Check(check) => request("diagnostics.get", check.params(ctx)),
             Self::Test(test) => request("tests.run", test.params(ctx)),
             Self::Verify(verify) => verify.request(ctx),

@@ -548,6 +548,13 @@ fn workspace_summaries_include_live_progress_and_leave_ready_output_unchanged() 
             assert!(text.lines().next().unwrap().ends_with(expected), "{text}");
         }
     }
+    raw["version_warning"] = json!("client version 0.7.1 differs from daemon 0.8.1");
+    let text = pretty("workspace.status", raw.clone()).unwrap();
+    assert!(text.contains("Daemon tree memory 42 MiB"), "{text}");
+    assert!(
+        text.contains("Warning: client version 0.7.1 differs from daemon 0.8.1"),
+        "{text}"
+    );
 }
 
 #[test]

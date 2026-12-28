@@ -457,6 +457,38 @@ async fn docs_capabilities_never_probes_cargo_without_a_trusted_manifest() {
 }
 
 #[tokio::test]
+async fn workspace_status_warns_only_on_missing_or_mismatched_client_version() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+
+    let matching = c
+        .call(
+            "workspace.status",
+            json!({"client_version": env!("CARGO_PKG_VERSION")}),
+        )
+        .await;
+    assert!(matching.get("version_warning").is_none(), "{matching}");
+
+    let mismatched = c
+        .call("workspace.status", json!({"client_version": "0.7.1"}))
+        .await;
+    let warn = mismatched["version_warning"].as_str().unwrap();
+    assert!(
+        warn.contains("0.7.1") && warn.contains(env!("CARGO_PKG_VERSION")),
+        "{warn}"
+    );
+
+    let legacy = c.call("workspace.status", json!({})).await;
+    let legacy_warn = legacy["version_warning"].as_str().unwrap();
+    assert!(
+        legacy_warn.contains(env!("CARGO_PKG_VERSION")) && legacy_warn.contains("older"),
+        "{legacy_warn}"
+    );
+
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn trusted_docs_capabilities_resolves_the_toolchain_and_stamps_each_snapshot() {
     let mut fixture = Fixture::launch(NO_SPECULATION).await;
     let c = &fixture.client;

@@ -2,6 +2,17 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.8.1] - 2026-12-28
+
+### Added
+
+- **Client/daemon version mismatch warning on `workspace.status`**: `WorkspaceStatusParams` now carries optional `client_version`, and `WorkspaceStatusResponse` emits `version_warning` whenever an older or mismatched CLI/MCP client talks to a different daemon version (including legacy clients that do not send `client_version`).
+
+### Changed
+
+- **MCP `isError` distinguishes completed negative verdicts from execution errors**: `rust_check` (`status: "failed"` at the requested revision), `rust_test` (completed runs with failing tests and no `build_error`), and `rust_verify` (`status: "failed"`) now return normal JSON (`isError: false`) instead of triggering MCP host error wrappers; incomplete runs (`complete: false`), `no_matches`, `no_targets`, `build_error`, `lockfile_out_of_date`, `superseded`, `timeout`, `untrusted_workspace`, and transport/argument failures continue to set `isError: true`. CLI exit codes and compact JSON verdict fields are unchanged.
+- **Clarified doctest compact fields and daemon-wide memory reporting**: updated `SKILL.md` to document the mutually exclusive doctest fields (`doc_count: 0` vs `doctests: true` vs neither) and daemon-tree `total_pss_mb`, and labeled pretty `workspace.status` memory output as `Daemon tree memory`.
+
 ## [0.8.0] - 2026-12-28
 
 ### Changed

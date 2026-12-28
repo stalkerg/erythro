@@ -6,7 +6,8 @@ description: Use rust_context by symbol name instead of rg for Rust navigation a
 # Rust work with erythro
 
 Run in the worktree or set `root` (CLI: `--root PATH`). Check `rust_workspace` action `status` first.
-`status` shows live `semantic_progress` while rust-analyzer warms up.
+`status` shows live `semantic_progress` while rust-analyzer warms up, `total_pss_mb` across the whole shared
+daemon process tree, and `version_warning` if the MCP/CLI binary differs from the running daemon.
 Linked git worktrees inherit trust from a trusted main checkout (or a trusted `--dir` parent).
 If `trusted: false`: when the user already asked you to edit, check, lint, test, or navigate this
 workspace, call `rust_workspace { action: "trust" }` (`erythro trust`) and proceed — do not fall back
@@ -51,7 +52,8 @@ use `full: true` / `--full` for raw results or CLI `--pretty` for humans.
 
 ## Verify and interpret results
 
-- `rust_check`, `rust_test` and `rust_verify` set `isError: true` for failed or incomplete verdicts. Read the JSON; don't assume a tool crash.
+- Completed compile/test/verify failures return normal JSON (`isError: false`); incomplete runs, `build_error`,
+  `untrusted_workspace`, timeouts and tool failures set `isError: true`. Always inspect the JSON verdict.
 - Pass **all** edited paths (including manifests and build inputs) to the next check or test in `touched_paths` (repeat `--touched PATH`).
 - For noisy edits use the previous `rev` as `diff_from_revision` with `limit` (`--diff-from REV --limit 10`).
   Empty diffs and truncated lists do not certify a build. `fix_at` gives the edit range when it differs from the primary span.
@@ -70,8 +72,9 @@ use `full: true` / `--full` for raw results or CLI `--pretty` for humans.
   For faster iteration try `--linker auto` (`linker: "auto"`).
 - **Before committing**, run `erythro test --mode workspace --doctests` (`rust_test`: `mode: "workspace"`,
   `include_doctests: true`) without filters, `extra_args` or linker/codegen overrides. Require `ok` and `complete`.
-  Check counts, failures (`bin` + `test`) and timeouts. `doc_count: 0` means the doctest stage ran but found none.
-  `doctests: true` means doctests were observed; `doc_passed: false` means none passed.
+  Check counts, failures (`bin` + `test`) and timeouts. Doctest fields are mutually exclusive:
+  `doc_count: 0` (stage ran, 0 doctests), `doctests: true` (doctests observed; `doc_passed: false` only if none
+  passed), or neither field (normal for bin-only packages; on workspaces with libraries, check `status` for `version_warning`).
 - Scope L4 by package, target and timeout. See `erythro docs --self` and `erythro verify --help` for Miri,
   sanitizers, mutants and harnesses (proptest, loom, kani). Only `passed` verifies the target, never `no_targets`.
   Preserve findings, seeds and counterexamples. Report install hints; ask before installing tools.

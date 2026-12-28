@@ -43,8 +43,7 @@ static TOOLS: LazyLock<[Value; 7]> = LazyLock::new(|| {
     let outline_path = json!({
         "type":"string","minLength":1,"description":"Alias for file in outline only. Do not pass both."
     });
-    let verdict =
-        "A failed or incomplete verdict sets isError: true. Inspect the JSON instead of retrying.";
+    let verdict = "Completed compile/test/verify failures return normal JSON (isError: false); incomplete, untrusted, build_error, timeout or execution failures set isError: true. Always inspect the JSON verdict.";
     [
         tool(
             "rust_workspace",
@@ -317,8 +316,37 @@ fn content(payload: Value, error: bool) -> Value {
     json!({"content":[{"type":"text","text":payload.to_string()}],"isError":error})
 }
 
+/// Completed negative verification verdicts (compiler/clippy errors, failing
+/// tests, or L4 findings) are normal diagnostic results (`isError: false`) so
+/// MCP hosts do not wrap them as broken-tool errors. Incomplete runs, build or
+/// lockfile errors, untrusted workspaces, timeouts, and missing matches/targets
+/// still set `isError: true`.
+fn mcp_is_error(req: &RpcRequest, result: &Value) -> bool {
+    if client::succeeded(req, result) {
+        return false;
+    }
+    let completed_negative_verdict = match req.method.as_str() {
+        "diagnostics.get" => {
+            result["status"] == "failed"
+                && result["build_error"].is_null()
+                && result["requested_revision"].is_u64()
+                && result["requested_revision"] == result["current_revision"]
+                && ((result["source"] == "L2" && result["authoritative"] == true)
+                    || (req.params["min_level"] == "L1" && result["source"] == "L1"))
+        }
+        "tests.run" => {
+            result["complete"] == true
+                && result["no_matches"] != true
+                && result["build_error"].is_null()
+        }
+        "verify.run" => result["status"] == "failed" && result["build_error"].is_null(),
+        _ => false,
+    };
+    !completed_negative_verdict
+}
+
 fn tool_result(req: &RpcRequest, value: Value, full: bool) -> Value {
-    let error = !client::succeeded(req, &value);
+    let error = mcp_is_error(req, &value);
     if full {
         return content(value, error);
     }
@@ -1561,7 +1589,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_results_never_certify_an_unsuccessful_run() {
+    fn verify_results_separate_completed_findings_from_execution_errors() {
         let (req, _) =
             tool_request("rust_verify", json!({"action":"run","kind":"miri"}), None).unwrap();
         for status in [
@@ -1578,29 +1606,67 @@ mod tests {
                 "revision_id":1,"kind":"miri","tool":"miri","status":status,
                 "summary":{"checked":1,"passed":1,"failed":0,"skipped":0,"duration_ms":50}
             });
+            let expected_is_error = !matches!(status, "passed" | "failed");
             for full in [false, true] {
                 let data = tool_result(&req, reply.clone(), full);
-                assert_eq!(data["isError"], status != "passed", "{status}");
+                assert_eq!(data["isError"], expected_is_error, "{status}");
             }
         }
     }
 
     #[test]
-    fn full_and_compact_results_share_the_protocol_verdict() {
+    fn check_and_test_results_separate_completed_failures_from_incomplete_or_tool_errors() {
+        let (check_req, _) = tool_request("rust_check", json!({}), None).unwrap();
+        for (status, expected_is_error) in [
+            ("ok", false),
+            ("failed", false),
+            ("build_error", true),
+            ("lockfile_out_of_date", true),
+            ("superseded", true),
+            ("timeout", true),
+            ("untrusted_workspace", true),
+        ] {
+            let reply = json!({
+                "check_spec_id":"spec",
+                "requested_revision":2,
+                "current_revision":2,
+                "scope":"workspace",
+                "completeness":"workspace",
+                "source":"L2",
+                "authoritative":true,
+                "status":status,
+                "summary":{"errors": u32::from(status == "failed"), "warnings":0, "total_before_limit": u32::from(status == "failed")},
+                "diagnostics":[],
+                "duration_ms":12,
+                "from_cache":false
+            });
+            for full in [false, true] {
+                let data = tool_result(&check_req, reply.clone(), full);
+                assert_eq!(data["isError"], expected_is_error, "{status} full={full}");
+            }
+        }
+
         let (req, _) = tool_request("rust_test", json!({}), None).unwrap();
         let mut value = json!({
             "revision_id":5, "check_spec_id":"abc", "backend":"cargo-test",
             "complete":false, "tests":[],
             "summary":{"passed":1,"failed":0,"timed_out":0,"skipped":0,"duration_ms":25}
         });
-        for (complete, no_matches) in [(false, false), (true, false), (true, true)] {
+        for (complete, no_matches, failed) in [
+            (false, false, 0),
+            (true, false, 0),
+            (true, false, 1),
+            (true, true, 0),
+        ] {
             value["complete"] = json!(complete);
             value["no_matches"] = json!(no_matches);
-            value["summary"]["passed"] = json!(u32::from(!no_matches));
-            let ok = complete && !no_matches;
+            value["summary"]["passed"] = json!(u32::from(!no_matches && failed == 0));
+            value["summary"]["failed"] = json!(failed);
+            let ok = complete && !no_matches && failed == 0;
+            let expected_is_error = !complete || no_matches;
             for full in [false, true] {
                 let result = tool_result(&req, value.clone(), full);
-                assert_eq!(result["isError"], !ok);
+                assert_eq!(result["isError"], expected_is_error);
                 let body: Value =
                     serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
                 if full {

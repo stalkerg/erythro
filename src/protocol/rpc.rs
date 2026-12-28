@@ -170,6 +170,8 @@ pub struct WorkspaceOverviewResponse {
 pub struct WorkspaceStatusParams {
     #[serde(flatten)]
     pub ctx: ClientContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,6 +187,8 @@ pub struct WorkspaceStatusResponse {
     pub lane_states: Vec<LaneStatus>,
     pub total_pss_mb: u64,
     pub disk_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -405,6 +405,16 @@ impl Coordinator {
     async fn status(self: &Arc<Self>, p: WorkspaceStatusParams) -> Result<WorkspaceStatusResponse> {
         let tree = self.open(&p.ctx).await?;
         let session = tree.session.read().await;
+        let daemon_version = env!("CARGO_PKG_VERSION");
+        let version_warning = match p.client_version.as_deref() {
+            Some(v) if v == daemon_version => None,
+            Some(v) => Some(format!(
+                "client version {v} differs from daemon {daemon_version}; restart the MCP server/session or run `erythro daemon stop`"
+            )),
+            None => Some(format!(
+                "client did not report its version (older than daemon {daemon_version}); restart the MCP server/session or upgrade erythro"
+            )),
+        };
         let mut response = WorkspaceStatusResponse {
             worktree_id: tree.id.clone(),
             root: tree.root.clone(),
@@ -416,6 +426,7 @@ impl Coordinator {
             lane_states: vec![],
             total_pss_mb: 0,
             disk_mb: 0,
+            version_warning,
         };
         if session.is_some() {
             response.revision_id = tree
