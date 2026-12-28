@@ -5,7 +5,7 @@ use std::process::{ExitCode, Stdio};
 use std::time::Duration;
 
 use anyhow::Result;
-use erythro_protocol::{find_program, is_executable, tool_install_hint};
+use erythro_protocol::{find_program, tool_install_hint};
 use serde::Serialize;
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -94,7 +94,7 @@ async fn tools() -> Vec<Tool> {
     let bundled_lld = libdir
         .as_deref()
         .and_then(|dir| Path::new(dir).parent())
-        .is_some_and(|dir| is_executable(&dir.join("bin/rust-lld")));
+        .is_some_and(|dir| erythro_protocol::is_executable(&dir.join("bin/rust-lld")));
     // /usr/bin/ld and clang can be stubs even without the Command Line Tools.
     #[cfg(target_os = "macos")]
     let apple_tools = probe("xcode-select", &["-p"]).await.is_some();
