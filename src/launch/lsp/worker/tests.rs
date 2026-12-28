@@ -321,3 +321,33 @@ fn only_a_missing_prepare_method_allows_falling_back_to_rename() {
     assert!(prepare(json!({"error":{"code":-32603}})).is_err());
     assert!(prepare(json!({})).is_err());
 }
+
+#[tokio::test]
+async fn missing_rust_analyzer_fails_fast_with_toolchain_install_hint() {
+    let backend = RustAnalyzerBackend::new(LspBackendConfig::default());
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let toolchain = ToolchainIdentity {
+        rustc_path: "rustc".into(),
+        cargo_path: "cargo".into(),
+        rust_analyzer_path: None,
+        clippy_path: None,
+        nextest_path: None,
+        rustc_version: "rustc 1.97.1 (test)".into(),
+        commit_hash: "abc".into(),
+        host: "x86_64-unknown-linux-gnu".into(),
+        sysroot: PathBuf::from("/home/u/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu"),
+    };
+    let err = backend
+        .ensure_started("missing-ra", root, &toolchain, &BTreeMap::new())
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("1.97.1-x86_64-unknown-linux-gnu")
+            && msg.contains(
+                "rustup component add --toolchain 1.97.1-x86_64-unknown-linux-gnu rust-analyzer"
+            ),
+        "{msg}"
+    );
+    assert!(backend.workers.read().await.is_empty());
+}

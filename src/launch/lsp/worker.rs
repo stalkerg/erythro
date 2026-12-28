@@ -25,8 +25,26 @@ use crate::launch::lsp::session::{Outbound, Session};
 use crate::launch::lsp::source::{PositionEncoding, Source};
 use crate::launch::lsp::uri::file_uri;
 
-fn disconnected() -> BackendError {
-    BackendError::SemanticUnavailable("rust-analyzer disconnected".into())
+fn missing_rust_analyzer_error(toolchain: &ToolchainIdentity) -> BackendError {
+    let rustup_toolchain = toolchain
+        .sysroot
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .filter(|name| *name == "toolchains")
+        .and_then(|_| toolchain.sysroot.file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty());
+    let message = match rustup_toolchain {
+        Some(name) => format!(
+            "rust-analyzer is not installed for toolchain '{name}' ({}); install it with: rustup component add --toolchain {name} rust-analyzer",
+            toolchain.rustc_version
+        ),
+        None => format!(
+            "rust-analyzer is not installed for active toolchain ({}); install it with: rustup component add rust-analyzer",
+            toolchain.rustc_version
+        ),
+    };
+    BackendError::SemanticUnavailable(message)
 }
 
 struct ProcessGroup {
@@ -39,15 +57,7 @@ fn command(program: &Path, root: &Path, env: &BTreeMap<String, String>) -> Comma
 }
 
 impl ProcessGroup {
-    fn spawn(
-        root: &Path,
-        toolchain: &ToolchainIdentity,
-        env: &BTreeMap<String, String>,
-    ) -> io::Result<Self> {
-        let exe = toolchain
-            .rust_analyzer_path
-            .as_deref()
-            .unwrap_or(Path::new("rust-analyzer"));
+    fn spawn(exe: &Path, root: &Path, env: &BTreeMap<String, String>) -> io::Result<Self> {
         let mut cmd = command(exe, root, env);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -194,9 +204,13 @@ impl LspWorker {
         identity: String,
         timeout_ms: u64,
     ) -> Result<Self, BackendError> {
+        let exe = toolchain
+            .rust_analyzer_path
+            .as_deref()
+            .ok_or_else(|| missing_rust_analyzer_error(toolchain))?;
         let session = Arc::new(Session::new(root));
         let params = session.initialize_params()?;
-        let mut group = ProcessGroup::spawn(&session.root, toolchain, env)?;
+        let mut group = ProcessGroup::spawn(exe, &session.root, env)?;
         let stdin = group.child.stdin.take().expect("piped stdin");
         let stdout = group.child.stdout.take().expect("piped stdout");
         let stderr = group.child.stderr.take().expect("piped stderr");
@@ -208,17 +222,27 @@ impl LspWorker {
             let session = Arc::clone(&session);
             let init = params.clone();
             async move {
+                let mut stderr_task = tokio::spawn({
+                    let session = Arc::clone(&session);
+                    async move { session.drain_stderr(stderr).await }
+                });
+                let mut stopped = false;
                 // Never cancel a partial frame to service another request. Only a
                 // terminal event drops the independent reader and writer futures.
                 tokio::select! {
-                    _ = stop.changed() => {}
+                    _ = stop.changed() => { stopped = true; }
                     result = group.child.wait() => tracing::debug!(?result, "rust-analyzer exited"),
                     result = session.read_loop(stdout, &tx, &init) => tracing::debug!(?result, "LSP reader stopped"),
                     result = write_loop(stdin, rx, budget) => tracing::debug!(?result, "LSP writer stopped"),
-                    _ = session.drain_stderr(stderr) => unreachable!(),
+                }
+                if !stopped {
+                    // Let stderr finish flushing the process's final diagnostic before waking callers.
+                    let _ = timeout(Duration::from_millis(50), &mut stderr_task).await;
                 }
                 session.disconnected();
-                group.terminate().await
+                let res = group.terminate().await;
+                stderr_task.abort();
+                res
             }
         });
         let mut worker = Self {
@@ -353,14 +377,31 @@ impl LspWorker {
         .map(|state| *state)
         .unwrap_or(SemanticState::Stopped);
         if state == SemanticState::Stopped {
-            return Err(match self.session.progress_summary() {
-                Some(summary) => BackendError::SemanticUnavailable(format!(
-                    "rust-analyzer disconnected while loading ({summary})"
-                )),
-                None => disconnected(),
-            });
+            return Err(
+                match (
+                    self.session.progress_summary(),
+                    self.session.stderr_summary(),
+                ) {
+                    (Some(summary), Some(stderr)) => BackendError::SemanticUnavailable(format!(
+                        "rust-analyzer disconnected while loading ({summary}): {stderr}"
+                    )),
+                    (Some(summary), None) => BackendError::SemanticUnavailable(format!(
+                        "rust-analyzer disconnected while loading ({summary})"
+                    )),
+                    (None, _) => self.disconnected(),
+                },
+            );
         }
         Ok(())
+    }
+
+    fn disconnected(&self) -> BackendError {
+        match self.session.stderr_summary() {
+            Some(stderr) => {
+                BackendError::SemanticUnavailable(format!("rust-analyzer disconnected: {stderr}"))
+            }
+            None => BackendError::SemanticUnavailable("rust-analyzer disconnected".into()),
+        }
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<(), BackendError> {
@@ -369,8 +410,8 @@ impl LspWorker {
             self.outgoing
                 .send((notification(method, params), Some(tx)))
                 .await
-                .map_err(|_| disconnected())?;
-            rx.await.map_err(|_| disconnected())
+                .map_err(|_| self.disconnected())?;
+            rx.await.map_err(|_| self.disconnected())
         })
         .await
     }
@@ -396,8 +437,8 @@ impl LspWorker {
                 self.outgoing
                     .send((msg, None))
                     .await
-                    .map_err(|_| disconnected())?;
-                let response = rx.await.map_err(|_| disconnected())?;
+                    .map_err(|_| self.disconnected())?;
+                let response = rx.await.map_err(|_| self.disconnected())?;
                 // RA can invalidate its analysis snapshot while a query is running.
                 if matches!(response["error"]["code"].as_i64(), Some(-32802..=-32800)) {
                     sleep(Duration::from_millis(10)).await;
@@ -464,7 +505,7 @@ impl LspWorker {
             .outgoing
             .reserve_many(2)
             .await
-            .map_err(|_| disconnected())?;
+            .map_err(|_| self.disconnected())?;
         let Some(version) = self.session.update(path, digest) else {
             return Ok(Some(text));
         };
@@ -485,18 +526,22 @@ impl LspWorker {
         let (tx, rx) = oneshot::channel();
         slots.next().unwrap().send((change, None));
         slots.next().unwrap().send((save, Some(tx)));
-        rx.await.map_err(|_| disconnected())?;
+        rx.await.map_err(|_| self.disconnected())?;
         Ok(Some(text))
     }
 
     async fn close_document(&self, path: &Path, uri: &str) -> Result<(), BackendError> {
         // As with edits, reserve a slot before committing the change locally.
-        let slot = self.outgoing.reserve().await.map_err(|_| disconnected())?;
+        let slot = self
+            .outgoing
+            .reserve()
+            .await
+            .map_err(|_| self.disconnected())?;
         if self.session.close(path) {
             let close = notification("textDocument/didClose", json!({"textDocument":{"uri":uri}}));
             let (tx, rx) = oneshot::channel();
             slot.send((close, Some(tx)));
-            rx.await.map_err(|_| disconnected())?;
+            rx.await.map_err(|_| self.disconnected())?;
         }
         Ok(())
     }
@@ -539,7 +584,10 @@ impl LspWorker {
             return Ok(Vec::new());
         };
         let path = self.root().join(file);
-        let mut published = self.session.published(&path).ok_or_else(disconnected)?;
+        let mut published = self
+            .session
+            .published(&path)
+            .ok_or_else(|| self.disconnected())?;
         if self.pull_diagnostics {
             // RA's resultId is constant, not a revision. Always request a full report.
             let result = self
@@ -563,7 +611,7 @@ impl LspWorker {
                 let report = published
                     .wait_for(Option::is_some)
                     .await
-                    .map_err(|_| disconnected())?;
+                    .map_err(|_| self.disconnected())?;
                 Ok(report.as_ref().unwrap().clone())
             })
             .await?;

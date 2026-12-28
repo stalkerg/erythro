@@ -809,3 +809,22 @@ async fn enrichment_skips_unready_workers_and_bounds_an_unresponsive_ready_worke
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn startup_crash_includes_stderr_in_disconnect_error() -> Result<()> {
+    let sandbox = Sandbox::new()?;
+    let backend = RustAnalyzerBackend::new(LspBackendConfig::default());
+    let toolchain = sandbox.launcher("echo 'fatal: broken rust-analyzer startup' >&2\nexit 1\n")?;
+    let err = backend
+        .ensure_started("crash", &sandbox.0, &toolchain, &env("pid"))
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("rust-analyzer disconnected")
+            && msg.contains("fatal: broken rust-analyzer startup"),
+        "{msg}"
+    );
+    assert_eq!(backend.state("crash").await, SemanticState::Stopped);
+    Ok(())
+}

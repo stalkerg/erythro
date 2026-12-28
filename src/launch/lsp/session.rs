@@ -33,6 +33,7 @@ pub struct Session {
     pub pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     started_at: Instant,
     progress: Mutex<Progress>,
+    stderr_tail: Mutex<String>,
     documents: Mutex<HashMap<PathBuf, Document>>,
 }
 
@@ -44,6 +45,7 @@ impl Session {
             pending: Mutex::default(),
             started_at: Instant::now(),
             progress: Mutex::default(),
+            stderr_tail: Mutex::default(),
             documents: Mutex::default(),
         }
     }
@@ -211,7 +213,14 @@ impl Session {
         }
     }
 
+    pub fn stderr_summary(&self) -> Option<String> {
+        let tail = self.stderr_tail.lock().unwrap();
+        let trimmed = tail.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
     pub async fn drain_stderr(&self, stderr: ChildStderr) {
+        const STDERR_TAIL_LIMIT: usize = 512;
         let mut lines = BufReader::new(stderr);
         let mut line = Vec::new();
         // An arbitrarily long build-script error must not grow the buffer without bound.
@@ -220,11 +229,23 @@ impl Session {
             .read_until(b'\n', &mut line)
             .await
         {
-            self.check_message(&String::from_utf8_lossy(&line), false);
+            let text = String::from_utf8_lossy(&line);
+            self.check_message(&text, false);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let mut tail = self.stderr_tail.lock().unwrap();
+                if !tail.is_empty() {
+                    tail.push_str(" | ");
+                }
+                tail.push_str(trimmed);
+                if tail.len() > STDERR_TAIL_LIMIT {
+                    let excess = tail.len() - STDERR_TAIL_LIMIT;
+                    let cut = tail.ceil_char_boundary(excess);
+                    tail.drain(..cut);
+                }
+            }
             line.clear();
         }
-        // Closing stderr alone is not a server failure.
-        std::future::pending().await
     }
 
     pub async fn read_loop(

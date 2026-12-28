@@ -2,6 +2,13 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.8.2] - 2026-12-28
+
+### Fixed
+
+- **Actionable error when `rust-analyzer` is missing for the workspace toolchain**: `LspWorker::start` no longer falls back to spawning the bare `rust-analyzer` rustup proxy when `ToolchainIdentity.rust_analyzer_path` is `None` (such as a workspace pinning `rust-toolchain.toml` without `rust-analyzer`). Instead, it fails fast before spawning with the active toolchain name and exact `rustup component add --toolchain <name> rust-analyzer` install command.
+- **Preserve `rust-analyzer` stderr tail on crash/disconnect**: `Session` now retains a bounded 512-byte stderr tail and flushes it before waking callers on unexpected exit, so startup or runtime `rust-analyzer disconnected` errors include the actual failure message.
+
 ## [0.8.1] - 2026-12-28
 
 ### Added
