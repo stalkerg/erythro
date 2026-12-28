@@ -1,11 +1,12 @@
 //! State shared by the request side and the single stdout reader.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use erythro_protocol::SemanticState;
+use erythro_protocol::{SemanticProgress, SemanticState};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdout};
@@ -30,6 +31,8 @@ pub struct Session {
     pub root: PathBuf,
     pub state: watch::Sender<SemanticState>,
     pub pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    started_at: Instant,
+    progress: Mutex<Progress>,
     documents: Mutex<HashMap<PathBuf, Document>>,
 }
 
@@ -39,6 +42,8 @@ impl Session {
             root,
             state: watch::Sender::new(SemanticState::Loading),
             pending: Mutex::default(),
+            started_at: Instant::now(),
+            progress: Mutex::default(),
             documents: Mutex::default(),
         }
     }
@@ -139,10 +144,49 @@ impl Session {
         doc.published.send_replace(Some(diagnostics));
     }
 
+    pub fn progress(&self) -> Option<SemanticProgress> {
+        let progress = self.progress.lock().unwrap();
+        progress.snapshot(*self.state.borrow(), self.started_at)
+    }
+
+    pub fn progress_summary(&self) -> Option<String> {
+        let progress = self.progress.lock().unwrap();
+        progress.summary(*self.state.borrow(), self.started_at)
+    }
+
     pub fn disconnected(&self) {
-        self.state.send_replace(SemanticState::Stopped);
+        {
+            let mut progress = self.progress.lock().unwrap();
+            // Save the last useful context before waking readiness waiters.
+            progress.disconnect_summary = progress.summary(*self.state.borrow(), self.started_at);
+            progress.active.clear();
+            self.state.send_replace(SemanticState::Stopped);
+        }
         self.pending.lock().unwrap().clear();
         self.documents.lock().unwrap().clear();
+    }
+
+    pub(super) fn update_progress(&self, method: &str, params: &Value) {
+        if let Some(message) = params["message"]
+            .as_str()
+            .or_else(|| params["value"]["message"].as_str())
+        {
+            self.check_message(
+                message,
+                matches!(params["health"].as_str(), Some("warning" | "error")),
+            );
+        }
+        let mut progress = self.progress.lock().unwrap();
+        if let Some(state) = progress.update(method, params) {
+            // Ordinary progress must not mask a proc-macro ABI error.
+            self.state.send_if_modified(|current| {
+                if *current == SemanticState::Degraded || *current == state {
+                    return false;
+                }
+                *current = state;
+                true
+            });
+        }
     }
 
     fn check_message(&self, message: &str, error: bool) {
@@ -190,7 +234,6 @@ impl Session {
         init: &Value,
     ) -> io::Result<()> {
         let mut reader = BufReader::new(stdout);
-        let mut progress = Progress::default();
         loop {
             let mut msg = read_frame(&mut reader).await?;
             let Some(method) = msg["method"].as_str() else {
@@ -212,25 +255,7 @@ impl Session {
             }
             match method {
                 "$/progress" | "experimental/serverStatus" => {
-                    if let Some(message) = params["message"]
-                        .as_str()
-                        .or_else(|| params["value"]["message"].as_str())
-                    {
-                        self.check_message(
-                            message,
-                            matches!(params["health"].as_str(), Some("warning" | "error")),
-                        );
-                    }
-                    if let Some(state) = progress.update(method, params) {
-                        // Ordinary progress must not mask a proc-macro ABI error.
-                        self.state.send_if_modified(|current| {
-                            if *current == SemanticState::Degraded || *current == state {
-                                return false;
-                            }
-                            *current = state;
-                            true
-                        });
-                    }
+                    self.update_progress(method, params);
                 }
                 "window/logMessage" | "window/showMessage" => {
                     if let Some(message) = params["message"].as_str() {
@@ -244,26 +269,63 @@ impl Session {
     }
 }
 
+fn progress_text(value: &Value) -> Option<String> {
+    let text = value.as_str()?.trim();
+    (!text.is_empty()).then(|| text.chars().take(200).collect())
+}
+
+#[derive(Default)]
+struct ProgressTask {
+    title: Option<String>,
+    message: Option<String>,
+    percentage: Option<u32>,
+    updated: u64,
+}
+
 #[derive(Default)]
 struct Progress {
-    active: HashSet<Value>,
+    active: HashMap<Value, ProgressTask>,
+    sequence: u64,
     quiescent: Option<bool>,
+    health: Option<String>,
+    status_message: Option<String>,
+    disconnect_summary: Option<String>,
 }
 
 impl Progress {
     fn update(&mut self, method: &str, params: &Value) -> Option<SemanticState> {
         if method == "experimental/serverStatus" {
             self.quiescent = params["quiescent"].as_bool();
-            if params["health"] == "error" {
+            self.health = progress_text(&params["health"]);
+            self.status_message = progress_text(&params["message"]);
+            if self.health.as_deref() == Some("error") {
                 return Some(SemanticState::Degraded);
             }
         } else {
             let token = params.get("token")?;
-            match params["value"]["kind"].as_str()? {
-                "begin" => {
-                    self.active.insert(token.clone());
+            let value = &params["value"];
+            match value["kind"].as_str()? {
+                "begin" | "report" => {
+                    if value["kind"] == "begin" {
+                        self.active.insert(token.clone(), ProgressTask::default());
+                    }
+                    // Reports are partial updates, not new work-done tokens.
+                    let task = self.active.get_mut(token)?;
+                    self.sequence += 1;
+                    task.updated = self.sequence;
+                    if let Some(title) = value.get("title") {
+                        task.title = progress_text(title);
+                    }
+                    if let Some(message) = value.get("message") {
+                        task.message = progress_text(message);
+                    }
+                    if let Some(percent) = value["percentage"].as_u64() {
+                        task.percentage = Some(percent.min(100) as u32);
+                    }
                 }
-                "end" if self.active.remove(token) => {}
+                "end" => {
+                    self.active.remove(token)?;
+                }
                 _ => return None,
             }
         }
@@ -274,6 +336,65 @@ impl Progress {
         } else {
             SemanticState::Loading
         })
+    }
+
+    fn snapshot(&self, state: SemanticState, started_at: Instant) -> Option<SemanticProgress> {
+        if state == SemanticState::Stopped
+            || (state == SemanticState::Ready
+                && self.active.is_empty()
+                && matches!(self.health.as_deref(), None | Some("ok")))
+        {
+            return None;
+        }
+        let latest = self.active.values().max_by_key(|task| task.updated);
+        Some(SemanticProgress {
+            stage: latest.and_then(|task| task.title.clone()),
+            message: latest
+                .and_then(|task| task.message.clone())
+                .or_else(|| self.status_message.clone()),
+            percentage: latest.and_then(|task| task.percentage),
+            active_tasks: self.active.len(),
+            quiescent: self.quiescent,
+            health: self.health.clone(),
+            elapsed_ms: started_at.elapsed().as_millis() as u64,
+        })
+    }
+
+    fn summary(&self, state: SemanticState, started_at: Instant) -> Option<String> {
+        if state == SemanticState::Stopped {
+            return self.disconnect_summary.clone();
+        }
+        let progress = self.snapshot(state, started_at)?;
+        let mut parts = Vec::new();
+        if let Some(stage) = progress.stage {
+            parts.push(format!("stage: {stage:?}"));
+        }
+        if let Some(message) = &progress.message {
+            parts.push(format!("message: {message:?}"));
+        }
+        if let Some(status) = &self.status_message
+            && Some(status) != progress.message.as_ref()
+        {
+            parts.push(format!("status: {status:?}"));
+        }
+        if let Some(percentage) = progress.percentage {
+            parts.push(format!("{percentage}%"));
+        }
+        if let Some(health) = progress.health {
+            parts.push(format!("health: {health}"));
+        }
+        if let Some(quiescent) = progress.quiescent {
+            parts.push(format!("quiescent: {quiescent}"));
+        }
+        // A silent server still has an elapsed time, but no diagnostic context.
+        if parts.is_empty() && progress.active_tasks == 0 {
+            return None;
+        }
+        let tasks = progress.active_tasks;
+        let suffix = if tasks == 1 { "" } else { "s" };
+        parts.push(format!("{tasks} active task{suffix}"));
+        parts.push(format!("elapsed {}ms", progress.elapsed_ms));
+        Some(parts.join(", "))
     }
 }
 
@@ -313,6 +434,121 @@ fn server_reply(id: &Value, method: &str, params: &Value, init: &Value) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_uses_the_last_updated_active_task_until_healthy_and_idle() {
+        let mut session = Session::new("/ws".into());
+        session.started_at -= std::time::Duration::from_secs(1);
+        let event = |token: Value, value: Value| {
+            session.update_progress("$/progress", &json!({"token":token, "value":value}));
+        };
+        let status = |idle| {
+            session.update_progress(
+                "experimental/serverStatus",
+                &json!({"quiescent":idle, "health":"ok", "message":"loading"}),
+            );
+        };
+        status(false);
+        event(json!(1), json!({"kind":"begin", "title":" Building "}));
+        let progress = session.progress().unwrap();
+        assert_eq!(progress.stage.as_deref(), Some("Building"));
+        assert_eq!(progress.message.as_deref(), Some("loading"));
+        assert_eq!(progress.quiescent, Some(false));
+        assert!(progress.elapsed_ms >= 1000);
+
+        event(
+            json!(1),
+            json!({"kind":"report", "message":"proc-macro", "percentage":45}),
+        );
+        let progress = session.progress().unwrap();
+        assert_eq!(progress.stage.as_deref(), Some("Building"));
+        assert_eq!(progress.message.as_deref(), Some("proc-macro"));
+        assert_eq!(progress.percentage, Some(45));
+        event(
+            json!("1"),
+            json!({"kind":"begin", "title":"Indexing", "message":"lib"}),
+        );
+        let progress = session.progress().unwrap();
+        assert_eq!(progress.active_tasks, 2);
+        assert_eq!(progress.stage.as_deref(), Some("Indexing"));
+        assert_eq!(progress.percentage, None);
+
+        event(json!(1), json!({"kind":"report", "percentage":50}));
+        let progress = session.progress().unwrap();
+        assert_eq!(progress.stage.as_deref(), Some("Building"));
+        assert_eq!(progress.message.as_deref(), Some("proc-macro"));
+        assert_eq!(progress.percentage, Some(50));
+        event(json!(1), json!({"kind":"end"}));
+        let progress = session.progress().unwrap();
+        assert_eq!(progress.active_tasks, 1);
+        assert_eq!(progress.stage.as_deref(), Some("Indexing"));
+        assert_eq!(progress.message.as_deref(), Some("lib"));
+        assert_eq!(progress.percentage, None);
+        event(json!("1"), json!({"kind":"end"}));
+        let progress = session.progress().unwrap();
+        assert_eq!(progress.active_tasks, 0);
+        assert_eq!(progress.stage, None);
+        assert_eq!(progress.message.as_deref(), Some("loading"));
+        status(true);
+        assert_eq!(*session.state.borrow(), SemanticState::Ready);
+        assert_eq!(session.progress(), None);
+    }
+
+    #[test]
+    fn progress_keeps_warnings_and_degraded_health_but_not_stale_status_messages() {
+        let session = Session::new("/ws".into());
+        let status = |params| session.update_progress("experimental/serverStatus", &params);
+        status(json!({"quiescent":true, "health":"warning", "message":" partial data "}));
+        assert_eq!(*session.state.borrow(), SemanticState::Ready);
+        let progress = session.progress().unwrap();
+        assert_eq!(progress.health.as_deref(), Some("warning"));
+        assert_eq!(progress.message.as_deref(), Some("partial data"));
+        status(json!({"quiescent":true, "health":"warning", "message":""}));
+        assert_eq!(session.progress().unwrap().message, None);
+
+        status(json!({"quiescent":true, "health":"error", "message":"bad build"}));
+        assert_eq!(*session.state.borrow(), SemanticState::Degraded);
+        let progress = session.progress().unwrap();
+        assert_eq!(progress.health.as_deref(), Some("error"));
+        assert_eq!(progress.message.as_deref(), Some("bad build"));
+        status(json!({"quiescent":true, "health":"ok"}));
+        assert_eq!(*session.state.borrow(), SemanticState::Degraded);
+        assert_eq!(session.progress().unwrap().message, None);
+    }
+
+    #[test]
+    fn progress_bounds_unicode_strings_and_percentage() {
+        let session = Session::new("/ws".into());
+        let long = "🦀".repeat(300);
+        session.update_progress(
+            "experimental/serverStatus",
+            &json!({"quiescent":false, "message":long}),
+        );
+        assert_eq!(session.progress().unwrap().message, Some("🦀".repeat(200)));
+        session.update_progress(
+            "$/progress",
+            &json!({"token":1, "value":{
+                "kind":"begin", "title":long, "message":"a".repeat(500), "percentage":u64::MAX
+            }}),
+        );
+        let progress = session.progress().unwrap();
+        assert_eq!(progress.stage, Some("🦀".repeat(200)));
+        assert_eq!(progress.message, Some("a".repeat(200)));
+        assert_eq!(progress.percentage, Some(100));
+    }
+
+    #[test]
+    fn disconnect_clears_active_progress() {
+        let session = Session::new("/ws".into());
+        session.update_progress(
+            "$/progress",
+            &json!({"token":1, "value":{"kind":"begin", "title":"Indexing"}}),
+        );
+        assert_eq!(session.progress().unwrap().active_tasks, 1);
+        session.disconnected();
+        assert_eq!(session.progress(), None);
+        assert!(session.progress.lock().unwrap().active.is_empty());
+    }
 
     #[test]
     fn progress_tracks_overlaps_and_gaps_between_load_stages() {

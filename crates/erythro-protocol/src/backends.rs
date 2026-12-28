@@ -234,6 +234,11 @@ pub trait SemanticBackend: Send + Sync {
     /// Current lifecycle state for `worktree_id`.
     async fn state(&self, worktree_id: &str) -> SemanticState;
 
+    /// Live cold-start / indexing progress for `worktree_id` when loading or degraded.
+    async fn progress(&self, _worktree_id: &str) -> Option<SemanticProgress> {
+        None
+    }
+
     /// Synchronize changed on-disk files into the worktree's LSP session.
     async fn sync_files(
         &self,

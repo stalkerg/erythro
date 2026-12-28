@@ -363,6 +363,97 @@ fn compact_navigation_and_effects_preserve_locations_and_incompleteness() {
 }
 
 #[test]
+fn batch_projects_each_lookup_and_keeps_ambiguity_candidates_with_the_error() {
+    let candidate = json!({"kind":"fn","name":"read","file":"src/lib.rs","line":3,"col":4});
+    let raw = json!({"revision_id":7,"results":[
+        {"kind":"references","target":"Config::secret","ok":true,"result":{
+            "revision_id":7,"resolved":{"file":"config.rs","line":3,"col":6},
+            "locations":[{"file":"main.rs","line":8,"col":9,"preview":"cfg.secret"}],"truncated":true
+        }},
+        {"kind":"symbol","target":"read","ok":false,"error":"ambiguous","candidates":[candidate]},
+        {"kind":"search_api","ok":true,"result":{"revision_id":7,"matches":[candidate]}},
+        {"kind":"effects","target":"load","ok":true,"result":{
+            "revision_id":7,"target":"load","effects":["fs"],"direct_unsafe":false,
+            "completeness_flags":[],"sources":[]
+        }},
+        {"kind":"outline","ok":false,"error":"not found"}
+    ]});
+    assert_eq!(
+        compact("context.batch", raw.clone()).unwrap(),
+        json!({"rev":7,"results":[
+            {"kind":"references","target":"Config::secret","ok":true,"at":"config.rs:3:6",
+             "locs":["main.rs:8:9 | cfg.secret"],"truncated":true},
+            {"kind":"symbol","target":"read","ok":false,"error":"ambiguous","candidates":["fn read src/lib.rs:3:4"]},
+            {"kind":"search_api","ok":true,"matches":["fn read src/lib.rs:3:4"]},
+            {"kind":"effects","target":"load","ok":true,"effects":["fs"],"unsafe":false,"flags":[],"sources":[]},
+            {"kind":"outline","ok":false,"error":"not found"}
+        ]})
+    );
+    let text = pretty("context.batch", raw).unwrap();
+    assert!(text.starts_with("Batch @ 7 (3/5 ok)"));
+    for section in [
+        "[1/5] references Config::secret\nResolved: config.rs:3:6\nmain.rs:8:9: cfg.secret",
+        "[2/5] symbol read\nERROR: ambiguous\n  - fn read src/lib.rs:3:4",
+        "[3/5] search_api\nsrc/lib.rs:3:4: fn read",
+        "[4/5] effects load\nload @ 7 (best effort)",
+        "[5/5] outline\nERROR: not found",
+    ] {
+        assert!(text.contains(section), "{text}");
+    }
+}
+
+#[test]
+fn batch_does_not_treat_missing_or_nested_success_payloads_as_valid() {
+    for entry in [
+        json!({"kind":"symbol","ok":true}),
+        json!({"kind":"batch","ok":true,"result":{"revision_id":1,"results":[]}}),
+    ] {
+        let raw = json!({"revision_id":1,"results":[entry]});
+        assert!(compact("context.batch", raw.clone()).is_err());
+        assert!(pretty("context.batch", raw).is_err());
+    }
+}
+
+#[test]
+fn workspace_summaries_include_live_progress_and_leave_ready_output_unchanged() {
+    let mut raw = json!({
+        "root":"/repo","worktree_id":"id","revision_id":3,"trusted":true,
+        "semantic_state":"ready","active_jobs":[],"lane_states":[],"total_pss_mb":42,"disk_mb":9,
+        "crates":[],"toolchain_identity":{
+            "rustc_path":"rustc","cargo_path":"cargo","rustc_version":"rustc 1.95.0",
+            "commit_hash":"abc","host":"host","sysroot":"/sysroot"
+        }
+    });
+    for method in ["workspace.status", "workspace.overview"] {
+        let text = pretty(method, raw.clone()).unwrap();
+        assert_eq!(
+            text.lines().next(),
+            Some("/repo @ 3: trusted=true, semantic=Ready")
+        );
+    }
+    for (state, progress, expected) in [
+        (
+            "loading",
+            json!({"stage":"Indexing","percentage":64,"message":"128/200 crates","elapsed_ms":4200}),
+            "semantic=Loading (Indexing 64%: 128/200 crates, 4.2s)",
+        ),
+        (
+            "degraded",
+            json!({"health":"error","message":"proc-macro ABI mismatch","elapsed_ms":1500}),
+            "semantic=Degraded (error: proc-macro ABI mismatch, 1.5s)",
+        ),
+    ] {
+        raw["semantic_state"] = json!(state);
+        raw["semantic_progress"] = progress;
+        for method in ["workspace.status", "workspace.overview"] {
+            assert_eq!(compact(method, raw.clone()).unwrap(), raw);
+            let text = pretty(method, raw.clone()).unwrap();
+            assert!(text.lines().next().unwrap().ends_with(expected), "{text}");
+        }
+    }
+}
+
+#[test]
 fn navigation_flags_only_truncated_location_lists() {
     for method in ["context.references", "context.implementations"] {
         let mut raw = json!({

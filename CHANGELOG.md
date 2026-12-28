@@ -2,6 +2,14 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.7.0] - 2026-12-28
+
+### Added
+
+- **Batch semantic navigation (`context.batch` / `rust_context { kind: "batch" }` / `erythro context batch`)**: run up to 16 read-only `rust-analyzer` queries (`outline`, `search_api`, `symbol`, `references`, `implementations`, `expand_macro`, `effects`) in a single daemon call sharing one fs-sync barrier and `revision_id`, with per-item error and ambiguity-candidate isolation plus compact and pretty projections. CLI accepts shorthand specs (`symbol:Foo refs:Foo impls:Bar`), `--json`, or `--stdin`.
+- **Transparent cold-start `rust-analyzer` progress (`SemanticProgress`)**: track live `$/progress` stages, messages, percentages, active tasks, health, and elapsed time in `erythro-lsp`, surface `semantic_progress` on `workspace.status` and `workspace.overview` while loading or degraded (omitted when warm and healthy), include live stage context in readiness timeout/disconnect errors, and emit standard MCP `notifications/progress` frames when a client supplies `_meta.progressToken` on `rust_context`.
+- **Official MCP Registry metadata & workflow**: added validated [server.json](server.json) (`io.github.stalkerg/erythro`, `registryType: "cargo"`), crates.io README ownership marker (`mcp-name: io.github.stalkerg/erythro`), CI version-sync verification, and GitHub Actions OIDC publish workflow (`.github/workflows/publish-mcp.yml`).
+
 ## [0.6.1] - 2026-12-28
 
 ### Fixed

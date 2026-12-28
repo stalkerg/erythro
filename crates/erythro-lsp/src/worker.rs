@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use erythro_protocol::{
-    BackendError, CAPTURED_ENV_KEYS, Diagnostic, SemanticState, ToolchainIdentity, canonical_hash,
+    BackendError, CAPTURED_ENV_KEYS, Diagnostic, SemanticProgress, SemanticState,
+    ToolchainIdentity, canonical_hash,
 };
 use serde_json::{Value, json};
 use tokio::process::{Child, ChildStdin, Command};
@@ -290,6 +291,10 @@ impl LspWorker {
         *self.session.state.borrow()
     }
 
+    pub fn progress(&self) -> Option<SemanticProgress> {
+        self.session.progress()
+    }
+
     /// RA's normal cache priming leaves the library symbol index cold. A
     /// selective query builds it once, off the first include_deps request's
     /// critical path. Never gate Ready or keep an idle/loading worker alive.
@@ -341,19 +346,29 @@ impl LspWorker {
         // Cold rust-analyzer indexing on a fresh worktree often exceeds a single
         // warm LSP request budget (10 s); scale readiness wait accordingly.
         let ready_ms = self.timeout_ms.saturating_mul(6);
-        timeout(Duration::from_millis(ready_ms), async {
-            let mut rx = self.session.state.subscribe();
-            let state = *rx
-                .wait_for(|s| *s != SemanticState::Loading)
-                .await
-                .map_err(|_| disconnected())?;
-            if state == SemanticState::Stopped {
-                return Err(disconnected());
-            }
-            Ok(())
-        })
+        let mut rx = self.session.state.subscribe();
+        let state = timeout(
+            Duration::from_millis(ready_ms),
+            rx.wait_for(|s| *s != SemanticState::Loading),
+        )
         .await
-        .map_err(|_| BackendError::TimedOut(ready_ms))?
+        .map_err(|_| match self.session.progress_summary() {
+            Some(summary) => BackendError::SemanticUnavailable(format!(
+                "rust-analyzer still loading after {ready_ms} ms ({summary})"
+            )),
+            None => BackendError::TimedOut(ready_ms),
+        })?
+        .map(|state| *state)
+        .unwrap_or(SemanticState::Stopped);
+        if state == SemanticState::Stopped {
+            return Err(match self.session.progress_summary() {
+                Some(summary) => BackendError::SemanticUnavailable(format!(
+                    "rust-analyzer disconnected while loading ({summary})"
+                )),
+                None => disconnected(),
+            });
+        }
+        Ok(())
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<(), BackendError> {

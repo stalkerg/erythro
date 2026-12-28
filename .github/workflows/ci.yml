@@ -40,6 +40,21 @@ jobs:
       - name: Run workspace test suite
         run: cargo test --workspace --all-targets --locked
 
+      - name: Verify MCP server.json
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re
+          ws = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path("Cargo.toml").read_text(), re.M).group(1)
+          s = json.loads(pathlib.Path("server.json").read_text())
+          assert s["name"] == "io.github.stalkerg/erythro"
+          assert len(s["description"]) <= 100
+          assert s["version"] == ws, f"server.json {s['version']} != {ws}"
+          assert s["packages"][0]["registryType"] == "cargo"
+          assert s["packages"][0]["identifier"] == "erythro"
+          assert s["packages"][0]["version"] == ws
+          assert "mcp-name: io.github.stalkerg/erythro" in pathlib.Path("README.md").read_text()
+          PY
+
       - name: Verify benchmark fixtures
         run: |
           cargo test --manifest-path benchmarks/fixtures/small-crate/Cargo.toml --locked
@@ -72,6 +87,21 @@ jobs:
 
       - name: Run workspace test suite
         run: cargo test --workspace --all-targets --locked
+
+      - name: Verify MCP server.json
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re
+          ws = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path("Cargo.toml").read_text(), re.M).group(1)
+          s = json.loads(pathlib.Path("server.json").read_text())
+          assert s["name"] == "io.github.stalkerg/erythro"
+          assert len(s["description"]) <= 100
+          assert s["version"] == ws, f"server.json {s['version']} != {ws}"
+          assert s["packages"][0]["registryType"] == "cargo"
+          assert s["packages"][0]["identifier"] == "erythro"
+          assert s["packages"][0]["version"] == ws
+          assert "mcp-name: io.github.stalkerg/erythro" in pathlib.Path("README.md").read_text()
+          PY
 
       - name: Verify benchmark fixtures
         run: |

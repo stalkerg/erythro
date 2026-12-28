@@ -2,7 +2,7 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, bail};
 use erythro_protocol::*;
 use serde_json::{Value, json};
 
@@ -44,6 +44,15 @@ pub fn compact(method: &str, result: Value) -> Result<Value> {
         "docs.item" => docs::item(serde_json::from_value(result)?),
         "docs.items" => docs::items(serde_json::from_value(result)?),
         "docs.search" => docs::search(serde_json::from_value(result)?),
+        "context.batch" => {
+            let r: ContextBatchResponse = serde_json::from_value(result)?;
+            let results = r
+                .results
+                .into_iter()
+                .map(compact_entry)
+                .collect::<Result<Vec<_>>>()?;
+            json!({"rev":r.revision_id, "results":results})
+        }
         "context.outline" => {
             let r: ContextOutlineResponse = serde_json::from_value(result)?;
             let items: Vec<_> = r
@@ -61,11 +70,7 @@ pub fn compact(method: &str, result: Value) -> Result<Value> {
         }
         "context.search_api" => {
             let r: ContextSearchApiResponse = serde_json::from_value(result)?;
-            let matches: Vec<_> = r
-                .matches
-                .into_iter()
-                .map(|s| format!("{} {} {}:{}:{}", s.kind, s.name, s.file, s.line, s.col))
-                .collect();
+            let matches: Vec<_> = r.matches.iter().map(symbol_summary).collect();
             json!({"rev":r.revision_id, "matches":matches})
         }
         "context.symbol" => {
@@ -125,6 +130,73 @@ pub fn compact(method: &str, result: Value) -> Result<Value> {
         }
         _ => result,
     })
+}
+
+fn symbol_summary(s: &SymbolItem) -> String {
+    format!("{} {} {}:{}:{}", s.kind, s.name, s.file, s.line, s.col)
+}
+
+// Only recurse into read-only, non-batch projections.
+fn method_for_kind(kind: &str) -> Result<&'static str> {
+    Ok(match kind {
+        "outline" => "context.outline",
+        "search_api" => "context.search_api",
+        "symbol" => "context.symbol",
+        "references" => "context.references",
+        "implementations" => "context.implementations",
+        "expand_macro" => "context.expand_macro",
+        "effects" => "effects.inspect",
+        _ => bail!("invalid batch result kind: {kind}"),
+    })
+}
+
+fn compact_entry(entry: ContextBatchEntry) -> Result<Value> {
+    if !entry.ok {
+        let candidates: Vec<_> = entry.candidates.iter().map(symbol_summary).collect();
+        return Ok(sparse(json!({
+            "kind":entry.kind, "target":entry.target, "ok":false,
+            "error":entry.error, "candidates":candidates
+        })));
+    }
+    let method = method_for_kind(&entry.kind)?;
+    let mut out = compact(method, entry.result.context("missing batch result")?)?;
+    out.as_object_mut()
+        .context("expected batch result object")?
+        .remove("rev");
+    out["kind"] = Value::String(entry.kind);
+    if let Some(target) = entry.target {
+        out["target"] = Value::String(target);
+    }
+    out["ok"] = Value::Bool(true);
+    Ok(out)
+}
+
+fn pretty_batch(text: &mut String, r: ContextBatchResponse) -> Result<()> {
+    let total = r.results.len();
+    let ok = r.results.iter().filter(|entry| entry.ok).count();
+    writeln!(text, "Batch @ {} ({ok}/{total} ok)", r.revision_id)?;
+    for (i, entry) in r.results.into_iter().enumerate() {
+        write!(text, "\n[{}/{total}] {}", i + 1, entry.kind)?;
+        if let Some(target) = entry.target {
+            write!(text, " {target}")?;
+        }
+        writeln!(text)?;
+        if entry.ok {
+            let method = method_for_kind(&entry.kind)?;
+            let result = entry.result.context("missing batch result")?;
+            writeln!(text, "{}", pretty(method, result)?)?;
+        } else {
+            writeln!(
+                text,
+                "ERROR: {}",
+                entry.error.as_deref().unwrap_or("lookup failed")
+            )?;
+            for candidate in entry.candidates {
+                writeln!(text, "  - {}", symbol_summary(&candidate))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn location(loc: &LocationItem) -> String {
@@ -451,6 +523,41 @@ fn verify_run(r: VerifyRunResponse) -> Value {
     sparse(out)
 }
 
+pub fn progress_summary(p: &SemanticProgress) -> String {
+    let mut detail = String::new();
+    let mut append = |separator: &str, part: &str| {
+        if part.trim().is_empty() {
+            return;
+        }
+        if !detail.is_empty() {
+            detail.push_str(separator);
+        }
+        detail.push_str(part.trim());
+    };
+    if let Some(stage) = &p.stage {
+        append("", stage);
+    }
+    if let Some(percentage) = p.percentage {
+        append(" ", &format!("{percentage}%"));
+    }
+    if let Some(health) = p.health.as_deref().filter(|s| *s != "ok") {
+        append(", ", health);
+    }
+    if let Some(message) = &p.message {
+        let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
+        append(": ", &excerpt(&message, 160));
+    }
+    append(", ", &format!("{:.1}s", p.elapsed_ms as f64 / 1000.0));
+    detail
+}
+
+fn semantic_summary(state: SemanticState, progress: Option<SemanticProgress>) -> String {
+    match progress {
+        Some(p) => format!("{state:?} ({})", progress_summary(&p)),
+        None => format!("{state:?}"),
+    }
+}
+
 pub fn pretty(method: &str, result: Value) -> Result<String> {
     let mut text = String::new();
     match method {
@@ -462,11 +569,11 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
             let r: WorkspaceOverviewResponse = serde_json::from_value(result)?;
             writeln!(
                 text,
-                "{} @ {}: trusted={}, semantic={:?}",
+                "{} @ {}: trusted={}, semantic={}",
                 r.root.display(),
                 r.revision_id,
                 r.trusted,
-                r.semantic_state
+                semantic_summary(r.semantic_state, r.semantic_progress)
             )?;
             writeln!(text, "{}", r.toolchain_identity.rustc_version)?;
             for package in r.crates {
@@ -481,11 +588,11 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
             let r: WorkspaceStatusResponse = serde_json::from_value(result)?;
             writeln!(
                 text,
-                "{} @ {}: trusted={}, semantic={:?}",
+                "{} @ {}: trusted={}, semantic={}",
                 r.root.display(),
                 r.revision_id,
                 r.trusted,
-                r.semantic_state
+                semantic_summary(r.semantic_state, r.semantic_progress)
             )?;
             writeln!(
                 text,
@@ -638,6 +745,7 @@ pub fn pretty(method: &str, result: Value) -> Result<String> {
                 r.job_id, r.command, r.stdout_tail, r.stderr_tail
             )?;
         }
+        "context.batch" => pretty_batch(&mut text, serde_json::from_value(result)?)?,
         "context.outline" | "context.search_api" => {
             let items = if method == "context.outline" {
                 serde_json::from_value::<ContextOutlineResponse>(result)?.items

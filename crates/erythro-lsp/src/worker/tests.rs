@@ -25,6 +25,77 @@ fn mock_worker(root: &Path) -> (LspWorker, mpsc::Receiver<Outbound>) {
 }
 
 #[tokio::test]
+async fn progress_polling_does_not_keep_an_idle_worker_alive() {
+    let backend = RustAnalyzerBackend::new(Default::default());
+    let (worker, _) = mock_worker(Path::new("/idle"));
+    assert_eq!(worker.progress(), None);
+    worker.session.update_progress(
+        "$/progress",
+        &json!({"token":1, "value":{"kind":"begin", "title":"Indexing"}}),
+    );
+    *worker.last_used.lock().unwrap() = Instant::now() - Duration::from_secs(2);
+    backend
+        .workers
+        .write()
+        .await
+        .insert("idle".into(), Arc::new(worker));
+    let progress = backend.progress("idle").await.unwrap();
+    assert_eq!(progress.stage.as_deref(), Some("Indexing"));
+    assert_eq!(backend.reap_idle(1, 1).await, 1);
+}
+
+#[tokio::test]
+async fn readiness_timeout_preserves_silent_timeout_and_reports_live_progress() {
+    let (mut worker, _) = mock_worker(Path::new("/ws"));
+    worker.timeout_ms = 1;
+    worker.session.state.send_replace(SemanticState::Loading);
+    assert!(worker.progress().is_some());
+    assert!(matches!(
+        worker.wait_ready().await,
+        Err(BackendError::TimedOut(6))
+    ));
+
+    worker.session.update_progress(
+        "$/progress",
+        &json!({"token":1, "value":{
+            "kind":"begin", "title":"Building", "message":"proc-macro", "percentage":45
+        }}),
+    );
+    let error = worker.wait_ready().await.unwrap_err();
+    assert!(matches!(error, BackendError::SemanticUnavailable(_)));
+    let text = error.to_string();
+    for part in [
+        "still loading after 6 ms",
+        "Building",
+        "proc-macro",
+        "45%",
+        "1 active task",
+        "elapsed",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn disconnect_while_loading_reports_last_status_and_active_task() {
+    let (worker, _) = mock_worker(Path::new("/ws"));
+    worker.session.update_progress(
+        "experimental/serverStatus",
+        &json!({"health":"warning", "message":"partial data", "quiescent":false}),
+    );
+    worker.session.update_progress(
+        "$/progress",
+        &json!({"token":1, "value":{"kind":"begin", "title":"Indexing", "message":"lib"}}),
+    );
+    let (result, ()) = tokio::join!(worker.wait_ready(), async { worker.session.disconnected() });
+    let error = result.unwrap_err().to_string();
+    for part in ["disconnected", "warning", "partial data", "Indexing", "lib"] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert_eq!(worker.progress(), None);
+}
+
+#[tokio::test]
 async fn lru_skips_in_flight_workers_but_emergency_reaping_does_not() {
     let backend = RustAnalyzerBackend::new(LspBackendConfig {
         max_workers: 1,

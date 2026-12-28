@@ -2,11 +2,11 @@
 //! admit Cargo work, or start a semantic worker.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use erythro_protocol::*;
 use serde_json::{Value, from_value, json, to_value};
 use tokio::sync::{Mutex as AsyncMutex, RwLockReadGuard};
@@ -330,6 +330,7 @@ impl Coordinator {
             trusted: session.is_some(),
             revision_id: 0,
             semantic_state: SemanticState::Stopped,
+            semantic_progress: None,
             crates: vec![],
             // The wire type requires a toolchain even when probing it is forbidden.
             toolchain_identity: ToolchainIdentity {
@@ -351,6 +352,7 @@ impl Coordinator {
             response.toolchain_identity = cargo.resolve_toolchain(&tree.root, &p.ctx.env).await?;
             response.crates = cargo.load_metadata(&tree.root, &p.ctx.env).await?;
             response.semantic_state = self.server.lsp.state(&tree.id).await;
+            response.semantic_progress = self.server.lsp.progress(&tree.id).await;
         }
         Ok(response)
     }
@@ -364,6 +366,7 @@ impl Coordinator {
             trusted: session.is_some(),
             revision_id: 0,
             semantic_state: SemanticState::Stopped,
+            semantic_progress: None,
             active_jobs: vec![],
             lane_states: vec![],
             total_pss_mb: 0,
@@ -391,6 +394,7 @@ impl Coordinator {
             response.disk_mb = response.lane_states.iter().map(|l| l.disk_mb).sum();
             response.total_pss_mb = self.server.cargo.sample_total_pss_mb().await;
             response.semantic_state = self.server.lsp.state(&tree.id).await;
+            response.semantic_progress = self.server.lsp.progress(&tree.id).await;
         }
         Ok(response)
     }
@@ -757,39 +761,129 @@ impl Coordinator {
     }
 
     async fn context(self: &Arc<Self>, query: Query) -> Result<Value> {
-        let (ctx, paths, name) = query.inputs()?;
+        let (ctx, file, name) = query.inputs()?;
         let tree = self.open(ctx).await?;
         let _session = pull(&tree, ctx).await?;
         let _semantic = tree.semantic.lock().await;
+        let file = checked_file(&tree, file).await?;
+        let revision_id = self.sync_context(&tree, ctx, file.as_slice()).await?;
+        self.execute_context(&tree, revision_id, &query, file.as_ref(), name)
+            .await
+    }
+
+    async fn context_batch(
+        self: &Arc<Self>,
+        p: ContextBatchParams,
+    ) -> Result<ContextBatchResponse> {
+        ensure!(
+            (1..=MAX_CONTEXT_BATCH).contains(&p.queries.len()),
+            "context.batch requires 1..={MAX_CONTEXT_BATCH} queries"
+        );
+        let tree = self.open(&p.ctx).await?;
+        let _session = pull(&tree, &p.ctx).await?;
+        let _semantic = tree.semantic.lock().await;
+
+        // Keep validation failures in their original slots, but never pass an
+        // unchecked path to the shared scan or the semantic worker.
+        let queries: Vec<_> = p
+            .queries
+            .into_iter()
+            .map(|q| (q.kind_name(), Query::from(q)))
+            .collect();
+        let mut valid_paths = Vec::new();
+        let mut prepared = Vec::with_capacity(queries.len());
+        for (kind, query) in &queries {
+            let checked = query.batch_inputs(&tree).await;
+            if let Ok((Some(path), _)) = &checked
+                && !valid_paths.contains(path)
+            {
+                valid_paths.push(path.clone());
+            }
+            prepared.push((kind, query, checked));
+        }
+
+        let revision_id = self.sync_context(&tree, &p.ctx, &valid_paths).await?;
+        let mut results = Vec::with_capacity(prepared.len());
+        for (kind, query, checked) in prepared {
+            let outcome = match checked {
+                Ok((file, name)) => {
+                    self.execute_context(&tree, revision_id, query, file.as_ref(), name)
+                        .await
+                }
+                Err(err) => Err(err),
+            };
+            let kind = kind.to_string();
+            let target = query.target();
+            results.push(match outcome {
+                Ok(value) => ContextBatchEntry {
+                    kind,
+                    target,
+                    ok: true,
+                    result: Some(value),
+                    error: None,
+                    candidates: vec![],
+                },
+                Err(err) => ContextBatchEntry {
+                    kind,
+                    target,
+                    ok: false,
+                    result: None,
+                    error: Some(err.to_string()),
+                    candidates: err
+                        .downcast_ref::<resolve::Ambiguous>()
+                        .map(|a| a.candidates.clone())
+                        .unwrap_or_default(),
+                },
+            });
+        }
+        Ok(ContextBatchResponse {
+            revision_id,
+            results,
+        })
+    }
+
+    async fn sync_context(
+        &self,
+        tree: &Workspace,
+        ctx: &ClientContext,
+        paths: &[PathBuf],
+    ) -> Result<RevisionId> {
         let cargo = &self.server.cargo;
         let lsp = &self.server.lsp;
-        let checked;
-        let paths = if let [file] = paths {
-            checked = resolve::workspace_file(&tree.root, file).await?;
-            std::slice::from_ref(&checked)
-        } else {
-            paths
-        };
         let revision_id = tree.scan(cargo.as_ref(), paths).await?.revision_id;
         let toolchain = cargo.resolve_toolchain(&tree.root, &ctx.env).await?;
         tree.sync_semantic(lsp.as_ref(), &toolchain, ctx).await?;
+        Ok(revision_id)
+    }
+
+    async fn execute_context(
+        &self,
+        tree: &Workspace,
+        revision_id: RevisionId,
+        query: &Query,
+        file: Option<&PathBuf>,
+        name: Option<resolve::Name<'_>>,
+    ) -> Result<Value> {
+        let lsp = &self.server.lsp;
         let id = &tree.id;
         let root = &tree.root;
         let position = |line, col| {
             resolve::resolve_target(
                 lsp.as_ref(),
-                &tree,
-                paths.first(),
+                tree,
+                file,
                 line,
                 col,
                 name.as_ref(),
                 matches!(query, Query::Rename(_)),
             )
         };
-        Ok(match &query {
+        Ok(match query {
             Query::Outline(_) => to_value(ContextOutlineResponse {
                 revision_id,
-                items: lsp.outline(id, root, &paths[0]).await?,
+                items: lsp
+                    .outline(id, root, file.context("outline requires a path")?)
+                    .await?,
             })?,
             Query::Search(p) => to_value(ContextSearchApiResponse {
                 revision_id,
@@ -852,16 +946,16 @@ impl Coordinator {
                 result.resolved = resolved;
                 result.applied = false;
                 if p.apply {
-                    result = crate::rename::apply(&tree, cargo.as_ref(), result).await?;
+                    result = crate::rename::apply(tree, self.server.cargo.as_ref(), result).await?;
                 }
                 to_value(result)?
             }
             Query::Effects(p) => {
-                let mut result = if let Some(file) = paths.first() {
+                let mut result = if let Some(file) = file {
                     lsp.inspect_effects(id, root, file, p.line, p.col, p.symbol.as_deref())
                         .await?
                 } else if let Some(name) = name {
-                    let at = resolve::workspace_position(lsp.as_ref(), &tree, &name, false).await?;
+                    let at = resolve::workspace_position(lsp.as_ref(), tree, &name, false).await?;
                     lsp.inspect_effects(
                         id,
                         root,
@@ -940,6 +1034,7 @@ impl Coordinator {
                 let cancelled = self.scheduler.cancel(&tree.id, p.job_id.as_deref());
                 to_value(JobCancelResponse { cancelled })?
             }
+            "context.batch" => to_value(self.context_batch(from_value(params)?).await?)?,
             "context.outline" => self.context(Query::Outline(from_value(params)?)).await?,
             "context.search_api" => self.context(Query::Search(from_value(params)?)).await?,
             "context.symbol" => self.context(Query::Symbol(from_value(params)?)).await?,
@@ -974,6 +1069,13 @@ async fn pull<'a>(
     Ok(session)
 }
 
+async fn checked_file(tree: &Workspace, file: Option<&Path>) -> Result<Option<PathBuf>> {
+    match file {
+        Some(path) => Ok(Some(resolve::workspace_file(&tree.root, path).await?)),
+        None => Ok(None),
+    }
+}
+
 enum Query {
     Outline(ContextOutlineParams),
     Search(ContextSearchApiParams),
@@ -985,11 +1087,126 @@ enum Query {
     Effects(EffectsInspectParams),
 }
 
+impl From<ContextBatchQuery> for Query {
+    fn from(query: ContextBatchQuery) -> Self {
+        // The batch owns the only client context. No per-item environment or
+        // workspace can override it, and rename is not a batch variant.
+        use ContextBatchQuery::*;
+        match query {
+            Outline { path } => Self::Outline(ContextOutlineParams {
+                path,
+                ..Default::default()
+            }),
+            SearchApi {
+                query,
+                include_deps,
+                limit,
+            } => Self::Search(ContextSearchApiParams {
+                query,
+                include_deps,
+                limit,
+                ..Default::default()
+            }),
+            Symbol {
+                file,
+                line,
+                col,
+                symbol,
+            } => Self::Symbol(ContextSymbolParams {
+                file,
+                line,
+                col,
+                symbol,
+                ..Default::default()
+            }),
+            References {
+                file,
+                line,
+                col,
+                symbol,
+                limit,
+            } => Self::References(ContextLocationsParams {
+                file,
+                line,
+                col,
+                symbol,
+                limit,
+                ..Default::default()
+            }),
+            Implementations {
+                file,
+                line,
+                col,
+                symbol,
+                limit,
+            } => Self::Implementations(ContextLocationsParams {
+                file,
+                line,
+                col,
+                symbol,
+                limit,
+                ..Default::default()
+            }),
+            ExpandMacro {
+                file,
+                line,
+                col,
+                symbol,
+            } => Self::Expand(ContextExpandMacroParams {
+                file,
+                line,
+                col,
+                symbol,
+                ..Default::default()
+            }),
+            Effects {
+                file,
+                line,
+                col,
+                symbol,
+            } => Self::Effects(EffectsInspectParams {
+                file,
+                line,
+                col,
+                symbol,
+                ..Default::default()
+            }),
+        }
+    }
+}
+
 impl Query {
-    fn inputs(&self) -> Result<(&ClientContext, &[PathBuf], Option<resolve::Name<'_>>)> {
+    fn target(&self) -> Option<String> {
+        let (file, line, col, symbol) = match self {
+            Self::Outline(p) => return Some(p.path.display().to_string()),
+            Self::Search(p) => return Some(p.query.clone()),
+            Self::Symbol(p) => (&p.file, p.line, p.col, &p.symbol),
+            Self::References(p) | Self::Implementations(p) => (&p.file, p.line, p.col, &p.symbol),
+            Self::Expand(p) => (&p.file, p.line, p.col, &p.symbol),
+            Self::Rename(p) => (&p.file, p.line, p.col, &p.symbol),
+            Self::Effects(p) => (&p.file, p.line, p.col, &p.symbol),
+        };
+        symbol.clone().or_else(|| {
+            let path = file.as_ref()?.display();
+            Some(match (line, col) {
+                (Some(line), Some(col)) => format!("{path}:{line}:{col}"),
+                _ => path.to_string(),
+            })
+        })
+    }
+
+    async fn batch_inputs(
+        &self,
+        tree: &Workspace,
+    ) -> Result<(Option<PathBuf>, Option<resolve::Name<'_>>)> {
+        let (_, file, name) = self.inputs()?;
+        Ok((checked_file(tree, file).await?, name))
+    }
+
+    fn inputs(&self) -> Result<(&ClientContext, Option<&Path>, Option<resolve::Name<'_>>)> {
         let (ctx, file, line, col, symbol) = match self {
-            Self::Outline(p) => return Ok((&p.ctx, std::slice::from_ref(&p.path), None)),
-            Self::Search(p) => return Ok((&p.ctx, &[], None)),
+            Self::Outline(p) => return Ok((&p.ctx, Some(&p.path), None)),
+            Self::Search(p) => return Ok((&p.ctx, None, None)),
             Self::Symbol(p) => (&p.ctx, &p.file, p.line, p.col, &p.symbol),
             Self::References(p) | Self::Implementations(p) => {
                 (&p.ctx, &p.file, p.line, p.col, &p.symbol)
@@ -1026,7 +1243,7 @@ impl Query {
                 "pass either a symbol or exact file, line and col, not both"
             );
         }
-        Ok((ctx, file.as_slice(), name))
+        Ok((ctx, file.as_deref(), name))
     }
 }
 

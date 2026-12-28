@@ -170,13 +170,19 @@ pub async fn call(socket: &Path, req: &RpcRequest) -> Result<Value, RpcError> {
     Ok(reply.result.expect("validated daemon reply"))
 }
 
+/// Best-effort read from an existing daemon. Observing a request must never
+/// start a second daemon while the first one is still coming up.
+pub async fn probe(socket: &Path, req: &RpcRequest) -> Option<Value> {
+    let stream = connect(socket).await.ok()?;
+    exchange(stream, req).await.ok()?.result
+}
+
 /// Probe an existing daemon without starting one. Older daemons report only a PID.
 pub async fn ping_info(socket: &Path) -> Option<(u64, Option<String>, Option<u64>)> {
     let ping = RpcRequest::new(1, "daemon.ping", json!({}));
-    let reply = timeout(Duration::from_secs(1), call(socket, &ping))
+    let reply = timeout(Duration::from_secs(1), probe(socket, &ping))
         .await
-        .ok()?
-        .ok()?;
+        .ok()??;
     if reply["ok"] != true {
         return None;
     }

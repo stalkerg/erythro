@@ -233,6 +233,11 @@ impl SemanticBackend for RustAnalyzerBackend {
             .map_or(SemanticState::Stopped, |w| w.state())
     }
 
+    async fn progress(&self, worktree_id: &str) -> Option<SemanticProgress> {
+        // Status polling must not refresh the worker's idle deadline.
+        self.workers.read().await.get(worktree_id)?.progress()
+    }
+
     async fn sync_files(
         &self,
         worktree_id: &str,
@@ -502,6 +507,13 @@ impl SemanticBackend for RustAnalyzerBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn progress_without_a_worker_does_not_start_one() {
+        let backend = RustAnalyzerBackend::new(LspBackendConfig::default());
+        assert_eq!(backend.progress("absent").await, None);
+        assert!(backend.workers.read().await.is_empty());
+    }
 
     #[tokio::test]
     async fn refresh_without_a_worker_does_not_require_a_workspace() {

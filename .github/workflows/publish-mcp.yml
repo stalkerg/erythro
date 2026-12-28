@@ -1,0 +1,90 @@
+name: Publish to MCP Registry
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish:
+    name: Publish server.json to MCP Registry
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify server.json matches workspace version and crates.io README
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re, time, urllib.request
+
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_toml, re.M)
+          assert m, "workspace version not found in Cargo.toml"
+          ws_version = m.group(1)
+
+          server = json.loads(pathlib.Path("server.json").read_text(encoding="utf-8"))
+          assert server["name"] == "io.github.stalkerg/erythro", server["name"]
+          assert server["version"] == ws_version, f"server.json {server['version']} != {ws_version}"
+          pkgs = server.get("packages", [])
+          assert len(pkgs) == 1 and pkgs[0]["registryType"] == "cargo"
+          assert pkgs[0]["identifier"] == "erythro"
+          assert pkgs[0]["version"] == ws_version, f"package version {pkgs[0]['version']} != {ws_version}"
+
+          readme = pathlib.Path("README.md").read_text(encoding="utf-8")
+          assert "mcp-name: io.github.stalkerg/erythro" in readme
+
+          ua = {"User-Agent": "erythro-release-check (https://github.com/stalkerg/erythro)", "Accept": "application/json"}
+          meta_url = f"https://crates.io/api/v1/crates/erythro/{ws_version}/readme"
+          for attempt in range(1, 25):
+              try:
+                  req = urllib.request.Request(meta_url, headers=ua)
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      meta = json.loads(resp.read().decode("utf-8"))
+                  cdn_req = urllib.request.Request(meta["url"], headers={"User-Agent": ua["User-Agent"]})
+                  with urllib.request.urlopen(cdn_req, timeout=15) as cdn:
+                      html = cdn.read().decode("utf-8", errors="replace")
+                  if "mcp-name: io.github.stalkerg/erythro" in html:
+                      print(f"Verified crates.io README for erythro {ws_version}")
+                      break
+                  raise RuntimeError("mcp-name token not found in rendered crates.io README")
+              except Exception as exc:
+                  if attempt == 24:
+                      raise
+                  print(f"Waiting for crates.io erythro {ws_version} ({attempt}/24): {exc}")
+                  time.sleep(10)
+          PY
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v4
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Validate server.json
+        run: ./mcp-publisher validate
+
+      - name: Authenticate via GitHub OIDC and publish
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish --skip-existing

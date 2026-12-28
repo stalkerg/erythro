@@ -62,6 +62,8 @@ struct Mock {
     lsp_stop: AtomicUsize,
     lsp_hold: watch::Sender<bool>,
     lsp_state: Mutex<SemanticState>,
+    lsp_progress: Mutex<Option<SemanticProgress>>,
+    progress_calls: Mutex<Vec<WorktreeId>>,
     enrichments: AtomicUsize,
     enrichment: Mutex<Enrichment>,
     sync: Mutex<Vec<Vec<PathBuf>>>,
@@ -104,6 +106,8 @@ impl Default for Mock {
             lsp_stop: AtomicUsize::default(),
             lsp_hold: watch::Sender::new(false),
             lsp_state: Mutex::new(SemanticState::Stopped),
+            lsp_progress: Mutex::default(),
+            progress_calls: Mutex::default(),
             enrichments: AtomicUsize::default(),
             enrichment: Mutex::new(Enrichment::Immediate),
             sync: Mutex::default(),
@@ -486,6 +490,11 @@ impl SemanticBackend for Mock {
 
     async fn state(&self, _: &str) -> SemanticState {
         *self.lsp_state.lock().unwrap()
+    }
+
+    async fn progress(&self, id: &str) -> Option<SemanticProgress> {
+        self.progress_calls.lock().unwrap().push(id.to_owned());
+        self.lsp_progress.lock().unwrap().clone()
     }
 
     async fn sync_files(&self, _: &str, _: &Path, paths: &[PathBuf]) -> Backend<()> {
@@ -1106,6 +1115,46 @@ async fn trust_is_canonical_persistent_and_required_for_all_execution() {
     c.edit("after revoke");
     sleep(Duration::from_millis(75)).await;
     assert_eq!(fixture.mock.checks(), 2);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn workspace_reports_live_semantic_progress_only_for_trusted_sessions() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let mock = &fixture.mock;
+    let methods = ["workspace.status", "workspace.overview"];
+    let progress = SemanticProgress {
+        stage: Some("Indexing".into()),
+        message: Some("crate 3/4".into()),
+        percentage: Some(75),
+        active_tasks: 1,
+        quiescent: Some(false),
+        health: Some("ok".into()),
+        elapsed_ms: 1234,
+    };
+    *mock.lsp_state.lock().unwrap() = SemanticState::Loading;
+    *mock.lsp_progress.lock().unwrap() = Some(progress.clone());
+    for method in methods {
+        let response = c.call(method, json!({})).await;
+        assert_eq!(response["trusted"], false);
+        assert!(response.get("semantic_progress").is_none());
+    }
+    assert!(mock.progress_calls.lock().unwrap().is_empty());
+
+    c.trust().await;
+    for method in methods {
+        let response = c.call(method, json!({})).await;
+        assert_eq!(response["semantic_progress"], json!(progress));
+    }
+    let id = worktree_id_for_path(&c.root);
+    assert_eq!(*mock.progress_calls.lock().unwrap(), [id.clone(), id]);
+    *mock.lsp_progress.lock().unwrap() = None;
+    for method in methods {
+        let response = c.call(method, json!({})).await;
+        assert!(response.get("semantic_progress").is_none());
+    }
+    assert_eq!(mock.lsp_starts.load(SeqCst), 0);
     fixture.stop().await;
 }
 
@@ -2587,6 +2636,193 @@ async fn unattributed_edits_require_a_successful_open_document_refresh() {
     tree.scan_touched(mock, &touched).await.unwrap();
     assert_eq!(sync().await.unwrap(), touched);
     assert_eq!(mock.refreshes.load(SeqCst), 2);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn context_batch_shares_one_barrier_and_matches_single_queries_in_order() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let mock = &fixture.mock;
+    let file = "src/lib.rs";
+    let alias = "src/link.rs";
+    let other = "src/other.rs";
+    c.edit("fn old() {}");
+    symlink("lib.rs", c.root.join(alias)).unwrap();
+    fs::write(c.root.join(other), "fn run() {}").unwrap();
+    let old = symbol_item("function", "old", file, 1, 4);
+    mock.outline_items.lock().unwrap().push(old.clone());
+    mock.search_results
+        .lock()
+        .unwrap()
+        .insert("old".into(), vec![old]);
+    c.trust().await;
+    let queries = json!([
+        {"kind":"outline", "path":alias},
+        {"kind":"search_api", "query":"old", "limit":3},
+        {"kind":"symbol", "file":file, "symbol":"old"},
+        {"kind":"references", "file":alias, "line":1, "symbol":"old", "limit":2},
+        {"kind":"implementations", "file":other, "line":1, "col":4},
+        {"kind":"expand_macro", "file":file, "line":1, "col":4},
+        {"kind":"effects", "file":alias}
+    ]);
+    let batch: ContextBatchResponse =
+        serde_json::from_value(c.call("context.batch", json!({"queries":queries})).await).unwrap();
+    assert_eq!(batch.revision_id, 1);
+    assert_eq!(batch.results.len(), 7);
+    assert_eq!(mock.tools.load(SeqCst), 1);
+    assert_eq!(mock.lsp_starts.load(SeqCst), 1);
+    let paths = [vec![PathBuf::from(file), PathBuf::from(other)]];
+    assert_eq!(*mock.scans.lock().unwrap(), paths);
+    assert_eq!(*mock.sync.lock().unwrap(), paths);
+    assert_eq!(
+        mock.take_semantic_calls(),
+        [
+            json!(["outline", file]),
+            json!(["search", "old", true, 3]),
+            json!(["outline", file]),
+            json!(["symbol", file, 1, 4]),
+            json!(["references", file, 1, 4, 3]),
+            json!(["implementations", other, 1, 4, 51]),
+            json!(["expand_macro", file, 1, 4]),
+            json!(["effects", file, null, null, null]),
+        ]
+    );
+
+    let targets = [
+        alias,
+        "old",
+        "old",
+        "old",
+        "src/other.rs:1:4",
+        "src/lib.rs:1:4",
+        alias,
+    ];
+    let queries: Vec<ContextBatchQuery> = serde_json::from_value(queries).unwrap();
+    for ((entry, query), target) in batch.results.iter().zip(queries).zip(targets) {
+        assert_eq!(entry.kind, query.kind_name());
+        assert_eq!(entry.target.as_deref(), Some(target));
+        assert!(
+            entry.ok && entry.error.is_none() && entry.candidates.is_empty(),
+            "{entry:?}"
+        );
+        let result = entry.result.as_ref().unwrap();
+        assert_eq!(result["revision_id"], batch.revision_id);
+        let mut params = json!(query);
+        params.as_object_mut().unwrap().remove("kind");
+        assert_eq!(result, &c.call(query.method_name(), params).await);
+    }
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn context_batch_isolates_invalid_paths_addresses_and_symbol_errors() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let mock = &fixture.mock;
+    let file = "src/lib.rs";
+    let candidates = vec![
+        symbol_item("method", "A::run", file, 1, 4),
+        symbol_item("method", "B::run", file, 2, 4),
+    ];
+    mock.search_results
+        .lock()
+        .unwrap()
+        .insert("run".into(), candidates.clone());
+    c.trust().await;
+    let response = c
+        .call(
+            "context.batch",
+            json!({"queries":[
+                {"kind":"outline", "path":file},
+                {"kind":"symbol", "symbol":"missing"},
+                {"kind":"references", "symbol":"run"},
+                {"kind":"outline", "path":"../escape.rs"},
+                {"kind":"effects", "file":"../escape.rs"},
+                {"kind":"implementations", "file":"Cargo.toml", "line":0, "col":1},
+                {"kind":"expand_macro", "file":"Cargo.toml", "line":1, "col":0},
+                {"kind":"symbol", "symbol":" "},
+                {"kind":"symbol", "file":file, "line":1, "col":1}
+            ]}),
+        )
+        .await;
+    let entries = response["results"].as_array().unwrap();
+    assert_eq!(entries.len(), 9);
+    for entry in [&entries[0], &entries[8]] {
+        assert_eq!(entry["ok"], true);
+        assert_eq!(entry["result"]["revision_id"], response["revision_id"]);
+        assert!(entry.get("error").is_none());
+    }
+    for (entry, message) in entries[1..8].iter().zip([
+        "symbol 'missing' not found",
+        "ambiguous symbol 'run'",
+        "traversal",
+        "traversal",
+        "1-based",
+        "1-based",
+        "symbol must not be empty",
+    ]) {
+        assert_eq!(entry["ok"], false);
+        assert!(entry.get("result").is_none());
+        assert!(
+            entry["error"].as_str().unwrap().contains(message),
+            "{entry}"
+        );
+    }
+    assert_eq!(entries[2]["candidates"], json!(candidates));
+    assert_eq!(entries[3]["target"], "../escape.rs");
+    assert_eq!(*mock.scans.lock().unwrap(), [vec![PathBuf::from(file)]]);
+    assert_eq!(*mock.sync.lock().unwrap(), [vec![PathBuf::from(file)]]);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn context_batch_enforces_size_before_trust_and_requires_a_trusted_workspace() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let mock = &fixture.mock;
+    let params =
+        |count| json!({"queries":vec![json!({"kind":"outline", "path":"src/lib.rs"}); count]});
+    for count in [0, MAX_CONTEXT_BATCH + 1] {
+        let err = c.rpc("context.batch", params(count)).await.error.unwrap();
+        assert!(err.message.contains("1..=16"), "{err:?}");
+    }
+    let err = c.rpc("context.batch", params(1)).await.error.unwrap();
+    assert_eq!(err.code, -32002);
+    assert!(mock.scans.lock().unwrap().is_empty());
+    assert_eq!(mock.tools.load(SeqCst), 0);
+    assert_eq!(mock.lsp_starts.load(SeqCst), 0);
+
+    c.trust().await;
+    let response = c.call("context.batch", params(MAX_CONTEXT_BATCH)).await;
+    assert_eq!(
+        response["results"].as_array().unwrap().len(),
+        MAX_CONTEXT_BATCH
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn context_batch_reports_a_shared_scan_failure_as_an_rpc_error() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    // The mock snapshot reads this file even for workspace-wide queries.
+    fs::remove_file(c.root.join("src/lib.rs")).unwrap();
+    c.trust().await;
+    let response = c
+        .rpc(
+            "context.batch",
+            json!({"queries":[
+                {"kind":"outline", "path":"../escape.rs"},
+                {"kind":"search_api", "query":"run"}
+            ]}),
+        )
+        .await;
+    assert!(response.result.is_none());
+    assert_eq!(response.error.unwrap().code, -32000);
+    assert_eq!(fixture.mock.scans.lock().unwrap().len(), 1);
+    assert_eq!(fixture.mock.lsp_starts.load(SeqCst), 0);
+    assert!(fixture.mock.take_semantic_calls().is_empty());
     fixture.stop().await;
 }
 

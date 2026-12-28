@@ -6,6 +6,7 @@ description: Use rust_context by symbol name instead of rg for Rust navigation a
 # Rust work with erythro
 
 Run in the worktree or set `root` (CLI: `--root PATH`). Check `rust_workspace` action `status` first.
+`status` shows live `semantic_progress` while rust-analyzer warms up.
 Trust lets build scripts, proc macros, tests and hooks run as you. Trust only after review and authorization;
 ask the owner if unsure. Never silently grant trust or bypass a refusal.
 
@@ -21,6 +22,7 @@ use `full: true` / `--full` for raw results or CLI `--pretty` for humans.
 | Callers and uses (not `rg`) | `rust_context { kind: "references", symbol: "Config::secret" }` | `erythro context refs --symbol Config::secret` |
 | Definitions, types, impls, macros | `rust_context` kind: `symbol`, `implementations`, `expand_macro` with `symbol` | `erythro context {symbol,impls,expand} --symbol NAME` |
 | Outline or find a name | `rust_context`: `outline` + `path`; `search_api` + `query` | `erythro context outline PATH`; `erythro context search QUERY` |
+| Up to 16 read-only lookups; check each `ok` | `rust_context { kind: "batch", queries: [...] }` | `erythro context batch symbol:Config refs:Config::secret` |
 | Preview rename | `rust_context { kind: "rename", symbol: "old", new_name: "new" }` | `erythro context rename --symbol old --to new` |
 | Effects | `rust_context { kind: "effects", symbol: "load" }` | `erythro effects --symbol load` |
 | Capabilities or crates | `rust_docs` action: `capabilities`, `crates` | `erythro docs --self`, `--rust`, `--crates` |

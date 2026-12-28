@@ -6,7 +6,7 @@ mod output;
 mod setup;
 
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -37,8 +37,10 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     root: Option<PathBuf>,
     /// Print JSON (compact by default).
-    #[arg(long, global = true, conflicts_with = "pretty")]
-    json: bool,
+    // Clap propagates the local `context batch --json ARRAY` value back up
+    // to this global. Elsewhere --json is still a flag with no argument.
+    #[arg(long, global = true, num_args = 0, conflicts_with = "pretty")]
+    json: Option<Option<String>>,
     /// Return the full, unmodified daemon result instead of compact JSON.
     #[arg(long, global = true, conflicts_with = "pretty")]
     full: bool,
@@ -626,45 +628,64 @@ struct Target {
 }
 
 impl Target {
-    fn normalize(mut self) -> Result<Self> {
+    fn normalize(mut self, effects: bool) -> Result<Self> {
         ensure!(
             self.file.is_none() || self.positional_file.is_none(),
             "provide FILE or --file, not both"
         );
         self.file = self.file.or(self.positional_file.take());
-        ensure!(
-            self.file
-                .as_ref()
-                .is_none_or(|p| !p.to_string_lossy().trim().is_empty()),
-            "file must not be empty"
-        );
-        ensure!(
-            self.symbol.as_ref().is_none_or(|s| !s.trim().is_empty()),
-            "symbol must not be empty"
-        );
-        ensure!(
-            self.col.is_none() || self.line.is_some(),
-            "col requires line"
-        );
-        ensure!(
-            self.line.is_none() || self.file.is_some(),
-            "line requires file"
-        );
+        validate_target(
+            self.file.as_deref(),
+            self.line.map(NonZeroU32::get),
+            self.col.map(NonZeroU32::get),
+            self.symbol.as_deref(),
+            effects,
+        )?;
         Ok(self)
     }
+}
 
-    fn navigation_target(self) -> Result<Self> {
-        let target = self.normalize()?;
+fn nonempty(name: &str, value: &str) -> Result<()> {
+    ensure!(!value.trim().is_empty(), "{name} must not be empty");
+    Ok(())
+}
+
+fn validate_target(
+    file: Option<&Path>,
+    line: Option<u32>,
+    col: Option<u32>,
+    symbol: Option<&str>,
+    effects: bool,
+) -> Result<()> {
+    if let Some(path) = file {
+        nonempty("file", &path.to_string_lossy())?;
+    }
+    if let Some(name) = symbol {
+        nonempty("symbol", name)?;
+    }
+    ensure!(
+        line != Some(0) && col != Some(0),
+        "line and col are 1-based"
+    );
+    ensure!(col.is_none() || line.is_some(), "col requires line");
+    ensure!(line.is_none() || file.is_some(), "line requires file");
+    if effects {
+        // Effects also supports a file alone or a position filtered by name.
         ensure!(
-            target.symbol.is_none() || target.col.is_none(),
+            file.is_some() || symbol.is_some(),
+            "effects requires a file or symbol"
+        );
+    } else {
+        ensure!(
+            symbol.is_none() || col.is_none(),
             "use a symbol or exact file, line and col, not both"
         );
         ensure!(
-            target.symbol.is_some() || target.col.is_some(),
+            symbol.is_some() || col.is_some(),
             "provide a symbol (--symbol NAME) or 1-based file, line and col"
         );
-        Ok(target)
     }
+    Ok(())
 }
 
 #[derive(Args, Deserialize)]
@@ -687,7 +708,7 @@ impl Position {
     fn target(mut self) -> Result<Target> {
         self.target.line = self.target.line.or(self.positional_line);
         self.target.col = self.target.col.or(self.positional_col);
-        self.target.navigation_target()
+        self.target.normalize(false)
     }
 }
 
@@ -770,7 +791,7 @@ impl Rename {
         }
         .context("rename requires new_name (--to NEW_NAME)")?;
         ensure!(!new_name.trim().is_empty(), "new_name must not be empty");
-        let target = target.navigation_target()?;
+        let target = target.normalize(false)?;
         request(
             "context.rename",
             ContextRenameParams {
@@ -786,9 +807,120 @@ impl Rename {
     }
 }
 
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct Batch {
+    /// Read-only lookups, e.g. symbol:Config refs:Config::secret impls:Handler.
+    /// Also accepts outline:PATH, search:QUERY, expand:MACRO and effects:NAME.
+    #[arg(value_name = "SPECS", value_parser = batch_spec)]
+    specs: Vec<Value>,
+    /// Use a JSON array of query objects instead of shorthand lookups.
+    #[arg(long, value_name = "JSON_ARRAY")]
+    json: Option<String>,
+    /// Read the JSON array from standard input.
+    #[arg(long)]
+    stdin: bool,
+}
+
+fn batch_spec(spec: &str) -> Result<Value> {
+    let (kind, target) = spec.split_once(':').context("expected KIND:TARGET")?;
+    let (kind, key) = match kind {
+        "outline" => ("outline", "path"),
+        "search" | "search_api" => ("search_api", "query"),
+        "refs" | "references" => ("references", "symbol"),
+        "impls" | "implementations" => ("implementations", "symbol"),
+        "expand" | "expand_macro" => ("expand_macro", "symbol"),
+        "symbol" | "effects" => (kind, "symbol"),
+        _ => anyhow::bail!("unknown read-only context kind: {kind}"),
+    };
+    Ok(json!({"kind":kind, (key):target}))
+}
+
+impl Batch {
+    fn request(self, ctx: ClientContext, stdin: impl std::io::Read) -> Result<RpcRequest> {
+        let queries = if self.stdin {
+            serde_json::from_reader(stdin)?
+        } else if let Some(json) = self.json {
+            serde_json::from_str(&json)?
+        } else {
+            Value::Array(self.specs)
+        };
+        batch_request(ctx, queries)
+    }
+}
+
+fn batch_request(ctx: ClientContext, queries: Value) -> Result<RpcRequest> {
+    let Value::Array(queries) = queries else {
+        anyhow::bail!("queries must be a JSON array");
+    };
+    ensure!(
+        (1..=MAX_CONTEXT_BATCH).contains(&queries.len()),
+        "expected 1 to {MAX_CONTEXT_BATCH} queries"
+    );
+    let queries = queries
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| {
+            batch_query(value).map_err(|error| anyhow::anyhow!("queries[{i}]: {error}"))
+        })
+        .collect::<Result<_>>()?;
+    request("context.batch", ContextBatchParams { ctx, queries })
+}
+
+fn batch_query(value: Value) -> Result<ContextBatchQuery> {
+    use ContextBatchQuery as Q;
+    let item: Q = serde_json::from_value(value)?;
+    match &item {
+        Q::Outline { path } => nonempty("path", &path.to_string_lossy())?,
+        Q::SearchApi { query, .. } => nonempty("query", query)?,
+        Q::Symbol {
+            file,
+            line,
+            col,
+            symbol,
+        }
+        | Q::References {
+            file,
+            line,
+            col,
+            symbol,
+            ..
+        }
+        | Q::Implementations {
+            file,
+            line,
+            col,
+            symbol,
+            ..
+        }
+        | Q::ExpandMacro {
+            file,
+            line,
+            col,
+            symbol,
+        }
+        | Q::Effects {
+            file,
+            line,
+            col,
+            symbol,
+        } => validate_target(
+            file.as_deref(),
+            *line,
+            *col,
+            symbol.as_deref(),
+            matches!(item, Q::Effects { .. }),
+        )?,
+    }
+    Ok(item)
+}
+
 #[derive(Subcommand, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Context {
+    /// Run up to 16 read-only lookups in one request.
+    #[serde(skip)]
+    Batch(Batch),
     /// List declarations in a Rust source file.
     Outline { path: PathBuf },
     /// Search symbols, including locked dependencies by default.
@@ -821,22 +953,27 @@ enum Context {
 impl Context {
     fn request(self, ctx: ClientContext) -> Result<RpcRequest> {
         match self {
+            Self::Batch(batch) => batch.request(ctx, std::io::stdin().lock()),
             Self::Outline { path } => {
+                nonempty("path", &path.to_string_lossy())?;
                 request("context.outline", ContextOutlineParams { ctx, path })
             }
             Self::SearchApi {
                 query,
                 include_deps,
                 limit,
-            } => request(
-                "context.search_api",
-                ContextSearchApiParams {
-                    ctx,
-                    query,
-                    include_deps: include_deps.unwrap_or(true),
-                    limit,
-                },
-            ),
+            } => {
+                nonempty("query", &query)?;
+                request(
+                    "context.search_api",
+                    ContextSearchApiParams {
+                        ctx,
+                        query,
+                        include_deps: include_deps.unwrap_or(true),
+                        limit,
+                    },
+                )
+            }
             Self::Symbol(pos) => {
                 let p = pos.target()?;
                 request(
@@ -867,12 +1004,7 @@ impl Context {
             }
             Self::Rename(rename) => rename.request(ctx),
             Self::Effects(target) => {
-                // Effects also supports a file alone or a position filtered by name.
-                let p = target.normalize()?;
-                ensure!(
-                    p.file.is_some() || p.symbol.is_some(),
-                    "effects requires a file or symbol"
-                );
+                let p = target.normalize(true)?;
                 request(
                     "effects.inspect",
                     EffectsInspectParams {
@@ -1031,7 +1163,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     // clap checks conflicts within each subcommand before propagating globals.
     // Also reject flags split across levels, e.g. --pretty check --full.
-    if cli.pretty && (cli.full || cli.json) {
+    if cli.pretty && (cli.full || matches!(cli.json, Some(None))) {
         Cli::command()
             .error(
                 clap::error::ErrorKind::ArgumentConflict,
@@ -1105,8 +1237,14 @@ mod tests {
         assert_eq!(rpc("logs --job-id 8 --tail 10").params["tail_lines"], 10);
         assert_eq!(rpc("cancel --job-id 8").params["job_id"], "8");
         assert!(parse("check --json --full").full);
+        assert_eq!(parse("--json check").json, Some(None));
+        assert_eq!(
+            parse("context refs --symbol Config --json").json,
+            Some(None)
+        );
         assert!(parse("--full context outline lib.rs").full);
         assert!(Cli::try_parse_from(["erythro", "check", "--pretty", "--full"]).is_err());
+        assert!(Cli::try_parse_from(["erythro", "check", "--json", "--pretty"]).is_err());
     }
 
     #[test]
@@ -1174,6 +1312,121 @@ mod tests {
             "src/lib.rs"
         );
         assert!(Cli::try_parse_from(["erythro", "context", "symbol", "lib.rs", "0", "1"]).is_err());
+    }
+
+    #[test]
+    fn context_batch_shorthand_preserves_order_names_and_aliases() {
+        let req = rpc(
+            "--root /repo context batch symbol:DaemonConfig refs:DaemonConfig::max_pss_mb impls:SemanticBackend outline:src/lib.rs search:Watch expand:my_macro effects:load",
+        );
+        assert_eq!(req.method, "context.batch");
+        assert_eq!(req.params["root"], "/repo");
+        let q = &req.params["queries"];
+        assert_eq!(q[0]["symbol"], "DaemonConfig");
+        assert_eq!(q[1]["symbol"], "DaemonConfig::max_pss_mb");
+        assert_eq!(q[2]["symbol"], "SemanticBackend");
+        assert_eq!(q[3]["path"], "src/lib.rs");
+        assert_eq!(q[4]["query"], "Watch");
+        assert_eq!(q[4]["include_deps"], true);
+        assert_eq!(q[5]["symbol"], "my_macro");
+        assert_eq!(q[6]["symbol"], "load");
+        let canonical = rpc(
+            "context batch symbol:DaemonConfig references:DaemonConfig::max_pss_mb implementations:SemanticBackend outline:src/lib.rs search_api:Watch expand_macro:my_macro effects:load",
+        );
+        assert_eq!(canonical.params["queries"], *q);
+        let p: ContextBatchParams = serde_json::from_value(req.params).unwrap();
+        let kinds: Vec<_> = p.queries.iter().map(ContextBatchQuery::kind_name).collect();
+        assert_eq!(
+            kinds,
+            [
+                "symbol",
+                "references",
+                "implementations",
+                "outline",
+                "search_api",
+                "expand_macro",
+                "effects"
+            ]
+        );
+    }
+
+    #[test]
+    fn context_batch_json_and_stdin_accept_structured_queries() {
+        let data = r#"[{"kind":"references","file":"my lib.rs","line":2,"col":9,"limit":3},{"kind":"search_api","query":"Foo","include_deps":false}]"#;
+        let cli = Cli::try_parse_from(["erythro", "context", "batch", "--json", data, "--pretty"])
+            .unwrap();
+        assert!(cli.pretty);
+        assert_eq!(cli.json, Some(Some(data.into())));
+        let req = cli.command.request(ClientContext::default()).unwrap();
+        assert_eq!(req.method, "context.batch");
+        let q = &req.params["queries"];
+        assert_eq!(q[0]["file"], "my lib.rs");
+        assert_eq!(q[0]["line"], 2);
+        assert_eq!(q[0]["col"], 9);
+        assert_eq!(q[0]["limit"], 3);
+        assert_eq!(q[1]["include_deps"], false);
+        let Command::Context(Context::Batch(batch)) = parse("context batch --stdin").command else {
+            panic!("expected batch");
+        };
+        let from_stdin = batch
+            .request(ClientContext::default(), data.as_bytes())
+            .unwrap();
+        assert_eq!(from_stdin.params, req.params);
+    }
+
+    #[test]
+    fn context_batch_requires_exactly_one_source_and_valid_read_only_lookups() {
+        for args in [
+            "",
+            "symbol:Config --stdin",
+            "--json [] --stdin",
+            "refs:x --json []",
+            "--json",
+            "rename:old",
+            "batch:other",
+            "missing_colon",
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    ["erythro", "context", "batch"]
+                        .into_iter()
+                        .chain(args.split_whitespace())
+                )
+                .is_err(),
+                "{args}"
+            );
+        }
+        for args in [
+            "--json []",
+            "--json {}",
+            "--json not-json",
+            "refs:x outline:",
+            "search:",
+            "effects:",
+            r#"--json [{"kind":"symbol","symbol":"x","line":1}]"#,
+            r#"--json [{"kind":"references","file":"a.rs","line":1,"col":0}]"#,
+            r#"--json [{"kind":"rename","symbol":"x","new_name":"y"}]"#,
+        ] {
+            assert!(
+                parse(&format!("context batch {args}"))
+                    .command
+                    .request(ClientContext::default())
+                    .is_err(),
+                "{args}"
+            );
+        }
+        let specs = "symbol:Config ".repeat(MAX_CONTEXT_BATCH);
+        let at_limit = rpc(&format!("context batch {specs}"));
+        assert_eq!(
+            at_limit.params["queries"].as_array().unwrap().len(),
+            MAX_CONTEXT_BATCH
+        );
+        assert!(
+            parse(&format!("context batch {specs}symbol:Config"))
+                .command
+                .request(ClientContext::default())
+                .is_err()
+        );
     }
 
     #[test]

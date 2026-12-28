@@ -231,6 +231,32 @@ pub enum SemanticState {
     Degraded,
 }
 
+/// Live cold-start and indexing progress reported by `rust-analyzer`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SemanticProgress {
+    /// Active LSP progress stage/title (e.g. `"Fetching"`, `"Indexing"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// Most recent progress or server status detail message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Optional completion percentage (`0..=100`) when reported by `rust-analyzer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percentage: Option<u32>,
+    /// Number of currently active LSP work-done progress tokens.
+    #[serde(default)]
+    pub active_tasks: usize,
+    /// Whether `rust-analyzer` has reported `quiescent: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiescent: Option<bool>,
+    /// Health reported by `experimental/serverStatus` (`"ok"`, `"warning"`, `"error"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    /// Milliseconds elapsed since the semantic worker started.
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckLevel {

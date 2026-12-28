@@ -158,6 +158,8 @@ pub struct WorkspaceOverviewResponse {
     pub revision_id: RevisionId,
     pub toolchain_identity: ToolchainIdentity,
     pub semantic_state: SemanticState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_progress: Option<SemanticProgress>,
     pub crates: Vec<CrateInfo>,
 }
 
@@ -174,6 +176,8 @@ pub struct WorkspaceStatusResponse {
     pub trusted: bool,
     pub revision_id: RevisionId,
     pub semantic_state: SemanticState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_progress: Option<SemanticProgress>,
     pub active_jobs: Vec<JobId>,
     pub lane_states: Vec<LaneStatus>,
     pub total_pss_mb: u64,
@@ -464,6 +468,132 @@ pub struct ContextRenameResponse {
     pub files_changed: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edits: Vec<TextEditItem>,
+}
+
+/// Maximum number of read-only semantic queries in a single `context.batch` call.
+pub const MAX_CONTEXT_BATCH: usize = 16;
+
+/// One read-only semantic query inside `context.batch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ContextBatchQuery {
+    Outline {
+        path: PathBuf,
+    },
+    SearchApi {
+        query: String,
+        #[serde(default = "default_true")]
+        include_deps: bool,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    Symbol {
+        #[serde(default)]
+        file: Option<PathBuf>,
+        #[serde(default)]
+        line: Option<u32>,
+        #[serde(default)]
+        col: Option<u32>,
+        #[serde(default)]
+        symbol: Option<String>,
+    },
+    References {
+        #[serde(default)]
+        file: Option<PathBuf>,
+        #[serde(default)]
+        line: Option<u32>,
+        #[serde(default)]
+        col: Option<u32>,
+        #[serde(default)]
+        symbol: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    Implementations {
+        #[serde(default)]
+        file: Option<PathBuf>,
+        #[serde(default)]
+        line: Option<u32>,
+        #[serde(default)]
+        col: Option<u32>,
+        #[serde(default)]
+        symbol: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    ExpandMacro {
+        #[serde(default)]
+        file: Option<PathBuf>,
+        #[serde(default)]
+        line: Option<u32>,
+        #[serde(default)]
+        col: Option<u32>,
+        #[serde(default)]
+        symbol: Option<String>,
+    },
+    Effects {
+        #[serde(default)]
+        file: Option<PathBuf>,
+        #[serde(default)]
+        line: Option<u32>,
+        #[serde(default)]
+        col: Option<u32>,
+        #[serde(default)]
+        symbol: Option<String>,
+    },
+}
+
+impl ContextBatchQuery {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Outline { .. } => "outline",
+            Self::SearchApi { .. } => "search_api",
+            Self::Symbol { .. } => "symbol",
+            Self::References { .. } => "references",
+            Self::Implementations { .. } => "implementations",
+            Self::ExpandMacro { .. } => "expand_macro",
+            Self::Effects { .. } => "effects",
+        }
+    }
+
+    pub fn method_name(&self) -> &'static str {
+        match self {
+            Self::Outline { .. } => "context.outline",
+            Self::SearchApi { .. } => "context.search_api",
+            Self::Symbol { .. } => "context.symbol",
+            Self::References { .. } => "context.references",
+            Self::Implementations { .. } => "context.implementations",
+            Self::ExpandMacro { .. } => "context.expand_macro",
+            Self::Effects { .. } => "effects.inspect",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContextBatchParams {
+    #[serde(flatten)]
+    pub ctx: ClientContext,
+    pub queries: Vec<ContextBatchQuery>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextBatchEntry {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<SymbolItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextBatchResponse {
+    pub revision_id: RevisionId,
+    pub results: Vec<ContextBatchEntry>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -132,8 +132,10 @@ erythro verify discover
 **Navigate Rust by symbol name.** Prefer `erythro context` (MCP: `rust_context`)
 over `rg` for definitions, callers and trait implementations. No column counting
 is needed. In a trusted workspace, the daemon warms up rust-analyzer in the
-background automatically. To disable this, set `ERYTHRO_PREWARM_SEMANTIC=0`
-in the daemon's environment before it starts.
+background automatically. `erythro status` shows live `semantic_progress` during
+warmup. MCP clients that send `_meta.progressToken` with a `rust_context` call
+receive `notifications/progress` while waiting. To disable background warmup,
+set `ERYTHRO_PREWARM_SEMANTIC=0` in the daemon's environment before it starts.
 
 ```sh
 erythro context symbol --symbol VerifyKind
@@ -157,6 +159,26 @@ still works; `refs`, `impls` and `expand` take the same arguments. Lines and
 character columns start at 1. To inspect effects, use `erythro effects --symbol load`
 or `erythro effects FILE --line N --col N`. Effects are best-effort review
 hints. An empty footprint is not evidence of purity.
+
+**Batch up to 16 read-only lookups.** For example, request a definition and
+its references together:
+
+```sh
+erythro context batch symbol:VerifyKind refs:VerifyKind
+```
+
+For MCP, call `rust_context` with:
+
+```json
+{"kind":"batch","queries":[
+  {"kind":"symbol","symbol":"VerifyKind"},
+  {"kind":"references","symbol":"VerifyKind"}
+]}
+```
+
+For file hints or limits, pass just the `queries` array to `erythro context batch`
+via `--json` or `--stdin`. Check each `ok` in the ordered `results`: an ambiguous
+lookup can return `candidates` alongside other successful lookups.
 
 **Preview a semantic rename.** Start with `refs` and use `impls` on relevant
 traits. For example, in a project with a function named `load`:

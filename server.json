@@ -1,0 +1,31 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.stalkerg/erythro",
+  "title": "erythro",
+  "description": "Background Rust checks, affected tests, rust-analyzer navigation, and locked crate docs.",
+  "websiteUrl": "https://github.com/stalkerg/erythro",
+  "repository": {
+    "url": "https://github.com/stalkerg/erythro",
+    "source": "github"
+  },
+  "version": "0.7.0",
+  "packages": [
+    {
+      "registryType": "cargo",
+      "registryBaseUrl": "https://crates.io",
+      "identifier": "erythro",
+      "version": "0.7.0",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "isRequired": true,
+          "description": "Run erythro as a stdio MCP server"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
