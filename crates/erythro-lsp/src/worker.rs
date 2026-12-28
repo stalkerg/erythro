@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use erythro_protocol::{
-    BackendError, CAPTURED_ENV_KEYS, Diagnostic, SemanticProgress, SemanticState,
-    ToolchainIdentity, canonical_hash,
+    BackendError, Diagnostic, SemanticProgress, SemanticState, ToolchainIdentity, canonical_hash,
+    isolated_command,
 };
 use serde_json::{Value, json};
 use tokio::process::{Child, ChildStdin, Command};
@@ -34,16 +34,7 @@ struct ProcessGroup {
 }
 
 fn command(program: &Path, root: &Path, env: &BTreeMap<String, String>) -> Command {
-    let mut cmd = Command::new(program);
-    // Match Cargo's client snapshot semantics. A key omitted by a new
-    // session must not inherit a previous client's flags from the daemon.
-    if env.contains_key("PATH") {
-        for key in CAPTURED_ENV_KEYS {
-            cmd.env_remove(key);
-        }
-    }
-    cmd.current_dir(root).envs(env).kill_on_drop(true);
-    cmd
+    isolated_command(program, root, env)
 }
 
 impl ProcessGroup {

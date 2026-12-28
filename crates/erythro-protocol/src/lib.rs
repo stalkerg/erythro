@@ -3,10 +3,12 @@
 
 pub mod backends;
 pub mod diff;
+pub mod host;
 pub mod rpc;
 pub mod types;
 
 pub use backends::*;
 pub use diff::*;
+pub use host::*;
 pub use rpc::*;
 pub use types::*;

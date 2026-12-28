@@ -1,11 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
-use erythro_protocol::{BackendError, CrateInfo, TargetInfo, ToolchainIdentity};
+use erythro_protocol::{BackendError, CrateInfo, TargetInfo, ToolchainIdentity, isolated_command};
 use serde::Deserialize;
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -14,45 +11,8 @@ use crate::{lanes::Lease, process::Job};
 
 type Env = BTreeMap<String, String>;
 
-// Only these host defaults may cross the daemon boundary. In particular, a
-// missing client PATH must not enable inheritance of the entire daemon env.
-const HOST_DEFAULTS: &[&str] = &[
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "TMPDIR",
-    "TMP",
-    "TEMP",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "SHELL",
-    "TERM",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_RUNTIME_DIR",
-    "SSH_AUTH_SOCK",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "PATH",
-];
-
 pub(crate) fn command(program: impl AsRef<OsStr>, root: &Path, env: &Env) -> Command {
-    let mut cmd = Command::new(program);
-    cmd.env_clear();
-    for &key in HOST_DEFAULTS {
-        if !env.contains_key(key)
-            && let Some(value) = std::env::var_os(key)
-        {
-            cmd.env(key, value);
-        }
-    }
-    cmd.current_dir(root)
-        .envs(env)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    cmd
+    isolated_command(program, root, env)
 }
 
 /// Cargo gives encoded flags precedence. Append to the effective client flags,
@@ -120,34 +80,12 @@ pub(crate) async fn resolve_workspace_root(path: &Path) -> Result<PathBuf, Backe
     nearest.map(Path::to_owned).ok_or_else(missing)
 }
 
-fn executable(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
-}
-
 pub(crate) fn find_program(name: &str, root: &Path, env: &Env) -> Option<PathBuf> {
-    let path = env
-        .get("PATH")
-        .map(OsString::from)
-        .or_else(|| std::env::var_os("PATH"))?;
-    std::env::split_paths(&path)
-        .map(|dir| root.join(dir).join(name))
-        .find(|path| executable(path))
+    erythro_protocol::find_program(name, Some(root), Some(env))
 }
 
 fn resolved_tool(name: &str, root: &Path, env: &Env, sysroot: &Path) -> Option<PathBuf> {
-    let path = find_program(name, root, env)?;
-    // Canonicalizing a rustup proxy alone returns the rustup executable, which
-    // loses argv[0] dispatch. Recognize both symlink and hardlink installations.
-    let is_proxy = path.canonicalize().is_ok_and(|p| p.ends_with("rustup"))
-        || fs::metadata(path.with_file_name("rustup")).is_ok_and(|proxy| {
-            fs::metadata(&path)
-                .is_ok_and(|file| (file.dev(), file.ino()) == (proxy.dev(), proxy.ino()))
-        });
-    if is_proxy {
-        let component = sysroot.join("bin").join(name);
-        return executable(&component).then_some(component);
-    }
-    Some(path)
+    erythro_protocol::resolve_rustup_tool(name, Some(root), Some(env), Some(sysroot))
 }
 
 async fn rustc(root: &Path, env: &Env, args: &[&str]) -> Result<String, BackendError> {

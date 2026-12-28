@@ -67,15 +67,7 @@ impl Tool {
     }
 
     fn hint(self) -> &'static str {
-        match self {
-            Self::Miri => "rustup toolchain install nightly && rustup +nightly component add miri",
-            Self::Asan | Self::Tsan => {
-                "rustup toolchain install nightly && rustup +nightly component add rust-src"
-            }
-            Self::Mutants => "cargo install --locked cargo-mutants",
-            Self::Kani => "cargo install --locked kani-verifier && cargo kani setup",
-            Self::Proptest | Self::Loom => "install Cargo and add it to PATH",
-        }
+        erythro_protocol::tool_install_hint(self.name())
     }
 }
 

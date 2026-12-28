@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use erythro_protocol::*;
 use tokio::sync::{Mutex, RwLock};
 
@@ -256,187 +256,6 @@ fn docs_paths(root: &Path, dirty: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     paths
 }
 
-/// Only the fields that can change the boundary of a Cargo workspace.
-#[derive(Default)]
-struct Manifest {
-    workspace: bool,
-    package_workspace: Option<PathBuf>,
-    members: Vec<PathBuf>,
-    exclude: Vec<PathBuf>,
-}
-
-impl Manifest {
-    async fn read(dir: &Path) -> Result<Option<Self>> {
-        let path = dir.join("Cargo.toml");
-        match tokio::fs::metadata(&path).await {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            meta => ensure!(meta?.is_file(), "not a regular file: {}", path.display()),
-        }
-        let text = tokio::fs::read_to_string(&path).await?;
-        Self::inspect(&text)
-            .with_context(|| format!("cannot determine workspace boundary in {}", path.display()))
-            .map(Some)
-    }
-
-    fn inspect(text: &str) -> Result<Self> {
-        let mut manifest = Self::default();
-        let mut table = None;
-        let mut rest = text.trim_start_matches('\u{feff}');
-        while !rest.is_empty() {
-            let tokens = statement(&mut rest)?;
-            let name;
-            let (section, fields) = match tokens.as_slice() {
-                ["[", name, suffix @ ..] => {
-                    let name = unquote(name)?;
-                    manifest.workspace |= name == "workspace";
-                    // A nested table cannot set package.workspace or workspace.exclude.
-                    table = Some(if suffix == ["]"] { name } else { String::new() });
-                    continue;
-                }
-                // Dotted keys and inline tables are equivalent to table headers.
-                [key, ".", fields @ ..] | [key, "=", "{", fields @ .., "}"] if table.is_none() => {
-                    name = unquote(key)?;
-                    (name.as_str(), fields)
-                }
-                fields => (table.as_deref().unwrap_or_default(), fields),
-            };
-            if !matches!(section, "workspace" | "package" | "project") {
-                continue;
-            }
-            manifest.workspace |= section == "workspace";
-            let mut depth = 0usize;
-            for field in fields.split(|&token| {
-                match token {
-                    "[" | "{" => depth += 1,
-                    "]" | "}" => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-                depth == 0 && token == ","
-            }) {
-                let [key, "=", value @ ..] = field else {
-                    continue;
-                };
-                let paths = match (section, unquote(key)?.as_str()) {
-                    ("package" | "project", "workspace") => {
-                        let path = value.first().context("missing package.workspace")?;
-                        manifest.package_workspace = Some(unquote(path)?.into());
-                        continue;
-                    }
-                    ("workspace", "members") => &mut manifest.members,
-                    ("workspace", "exclude") => &mut manifest.exclude,
-                    _ => continue,
-                };
-                for token in value {
-                    if !matches!(*token, "[" | "]" | ",") {
-                        paths.push(unquote(token)?.into());
-                    }
-                }
-            }
-        }
-        Ok(manifest)
-    }
-
-    fn excludes(&self, dir: &Path, package: &Path) -> bool {
-        // Cargo gives explicit member paths precedence over exclusions.
-        // A members glob does not override a literal excluded directory.
-        let covers = |path: &PathBuf| package.starts_with(dir.join(path));
-        self.exclude.iter().any(covers) && !self.members.iter().any(covers)
-    }
-}
-
-fn unquote(token: &str) -> Result<String> {
-    for delimiter in ["'''", "\"\"\""] {
-        if let Some(text) = token
-            .strip_prefix(delimiter)
-            .and_then(|s| s.strip_suffix(delimiter))
-        {
-            // Do not guess at escaped multiline paths in a trust decision.
-            ensure!(
-                delimiter == "'''" || !text.contains('\\'),
-                "unsupported workspace path escape"
-            );
-            return Ok(text
-                .strip_prefix("\r\n")
-                .or_else(|| text.strip_prefix('\n'))
-                .unwrap_or(text)
-                .to_owned());
-        }
-    }
-    if token.starts_with('"') {
-        return Ok(serde_json::from_str(token)?);
-    }
-    Ok(token
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-        .unwrap_or(token)
-        .to_owned())
-}
-
-// Split a logical TOML statement, not physical lines: comments may occur
-// inside arrays and quoted strings may themselves contain '#' or '[workspace]'.
-fn statement<'a>(rest: &mut &'a str) -> Result<Vec<&'a str>> {
-    let mut tokens = Vec::new();
-    let mut depth = 0usize;
-    while !rest.is_empty() {
-        *rest = rest.trim_start_matches([' ', '\t', '\r']);
-        let bytes = rest.as_bytes();
-        let Some(&first) = bytes.first() else { break };
-        let len = match first {
-            b'\n' => {
-                *rest = &rest[1..];
-                if depth == 0 {
-                    break;
-                }
-                continue;
-            }
-            b'#' => {
-                *rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
-                continue;
-            }
-            b'[' | b'{' => {
-                depth += 1;
-                1
-            }
-            b']' | b'}' => {
-                depth = depth.saturating_sub(1);
-                1
-            }
-            b'=' | b',' | b'.' => 1,
-            b'"' | b'\'' => {
-                let width = if bytes.starts_with(&[first; 3]) { 3 } else { 1 };
-                let mut end = width;
-                while end < bytes.len() && !bytes[end..].starts_with(&bytes[..width]) {
-                    end += if first == b'"' && bytes[end] == b'\\' {
-                        2
-                    } else {
-                        1
-                    };
-                }
-                ensure!(end < bytes.len(), "unterminated string");
-                end += width;
-                if width == 3 {
-                    // One or two literal quotes can precede the closing triple.
-                    for _ in 0..2 {
-                        if bytes.get(end) == Some(&first) {
-                            end += 1;
-                        }
-                    }
-                }
-                end
-            }
-            _ => rest
-                .find([
-                    ' ', '\t', '\r', '\n', '#', '[', ']', '{', '}', '=', ',', '.',
-                ])
-                .unwrap_or(rest.len()),
-        };
-        let (token, tail) = rest.split_at(len);
-        tokens.push(token);
-        *rest = tail;
-    }
-    Ok(tokens)
-}
-
 /// Never run Cargo (including rustup proxies) to decide whether to grant trust.
 pub(crate) async fn verify_workspace_root(root: &Path) -> Result<()> {
     let actual = cargo_root(root, false).await?;
@@ -478,29 +297,10 @@ pub(crate) async fn discover_root(ctx: &ClientContext) -> Result<PathBuf> {
 }
 
 async fn cargo_root(dir: &Path, implicit: bool) -> Result<PathBuf> {
-    let mut nearest = None;
-    for ancestor in dir.ancestors() {
-        if let Some(manifest) = Manifest::read(ancestor).await? {
-            let package = *nearest.get_or_insert(ancestor);
-            // A manifest may redirect Cargo to an unrelated directory. Use
-            // that only to reject a mismatch, never to redirect a trust grant.
-            if !implicit
-                && package == ancestor
-                && let Some(path) = manifest.package_workspace
-            {
-                return Ok(tokio::fs::canonicalize(package.join(path)).await?);
-            }
-            if manifest.workspace {
-                if manifest.excludes(ancestor, package) {
-                    return Ok(package.to_owned());
-                }
-                return Ok(ancestor.to_owned());
-            }
-        }
-        // Git bounds implicit discovery, but not Cargo's membership search.
-        if implicit && tokio::fs::try_exists(ancestor.join(".git")).await? {
-            break;
-        }
-    }
-    Ok(nearest.unwrap_or(dir).to_owned())
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        erythro_protocol::discover_cargo_workspace_root(&dir, implicit)
+    })
+    .await?
+    .map_err(Into::into)
 }

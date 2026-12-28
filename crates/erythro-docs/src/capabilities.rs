@@ -1,11 +1,11 @@
 //! Host discovery and optional trusted workspace capabilities.
 
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use erythro_protocol::{
     CapabilityEntry, DocsCapabilitiesResponse, HostToolStatus, RustCapabilities, ToolchainIdentity,
+    find_program, is_executable, resolve_rustup_tool,
 };
 
 use crate::metadata::{INSTALL, std_src};
@@ -54,20 +54,8 @@ fn rules() -> Vec<String> {
     ].into_iter().map(str::to_owned).collect()
 }
 
-fn executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
-}
-
 fn program(env: &Env, name: &str) -> Option<PathBuf> {
-    let path = env
-        .get("PATH")
-        .map(Into::into)
-        .or_else(|| std::env::var_os("PATH"))?;
-    std::env::split_paths(&path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(name))
-        .find(|p| executable(p))
+    find_program(name, None, Some(env))
 }
 
 async fn probe(env: &Env, args: &[&str]) -> Option<String> {
@@ -82,21 +70,7 @@ async fn probe(env: &Env, args: &[&str]) -> Option<String> {
 }
 
 fn tools(env: &Env, sysroot: Option<&Path>, host: Option<&str>) -> Vec<HostToolStatus> {
-    let find = |name: &str| {
-        let path = program(env, name)?;
-        // A rustup symlink or hardlink is not proof that a component is installed.
-        let file = path.metadata().ok()?;
-        if path.canonicalize().is_ok_and(|p| p.ends_with("rustup"))
-            || path
-                .with_file_name("rustup")
-                .metadata()
-                .is_ok_and(|r| (r.dev(), r.ino()) == (file.dev(), file.ino()))
-        {
-            let real = sysroot?.join("bin").join(name);
-            return executable(&real).then_some(real);
-        }
-        Some(path)
-    };
+    let find = |name: &str| resolve_rustup_tool(name, None, Some(env), sysroot);
     let status = |name: &str, path: Option<PathBuf>| HostToolStatus {
         name: name.into(),
         available: path.is_some(),
@@ -123,7 +97,7 @@ fn tools(env: &Env, sysroot: Option<&Path>, host: Option<&str>) -> Vec<HostToolS
         let bundled = sysroot
             .zip(host)
             .map(|(s, h)| s.join("lib/rustlib").join(h).join("bin/rust-lld"))
-            .filter(|p| executable(p));
+            .filter(|p| is_executable(p));
         result.push(status(
             "lld",
             find("ld.lld").or_else(|| find("lld")).or(bundled),

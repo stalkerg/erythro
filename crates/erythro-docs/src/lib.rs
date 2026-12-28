@@ -10,13 +10,12 @@ mod query;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use erythro_protocol::{
-    BackendError, CAPTURED_ENV_KEYS, DocOrigin, DocsBackend, DocsCapabilitiesResponse,
-    DocsCratesResponse, DocsItemResponse, DocsItemsResponse, DocsSearchResponse, ToolchainIdentity,
+    BackendError, DocOrigin, DocsBackend, DocsCapabilitiesResponse, DocsCratesResponse,
+    DocsItemResponse, DocsItemsResponse, DocsSearchResponse, ToolchainIdentity, isolated_command,
 };
 use tokio::process::Command;
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -61,17 +60,8 @@ impl Default for DocsBackendConfig {
 }
 
 fn command(program: &Path, dir: &Path, env: &Env) -> Command {
-    let mut cmd = Command::new(program);
-    if env.contains_key("PATH") {
-        for key in CAPTURED_ENV_KEYS {
-            cmd.env_remove(key);
-        }
-    }
-    cmd.current_dir(dir)
-        .envs(env)
-        .env("RUSTUP_AUTO_INSTALL", "0")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    let mut cmd = isolated_command(program, dir, env);
+    cmd.env("RUSTUP_AUTO_INSTALL", "0");
     cmd
 }
 

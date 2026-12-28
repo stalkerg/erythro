@@ -231,7 +231,7 @@ impl Action {
     }
 }
 
-// Mirror the daemon's filesystem-only discovery without starting it for setup.
+// Share the daemon's filesystem-only discovery without starting it for setup.
 // --root is an exact trust boundary, never a starting point for ancestor search.
 fn workspace(root: Option<&Path>) -> Result<PathBuf> {
     if let Some(root) = root {
@@ -240,23 +240,7 @@ fn workspace(root: Option<&Path>) -> Result<PathBuf> {
         return Ok(root);
     }
     let cwd = env::current_dir()?;
-    let mut nearest = None;
-    for dir in cwd.ancestors() {
-        let manifest = dir.join("Cargo.toml");
-        if manifest.is_file() {
-            nearest.get_or_insert(dir);
-            if fs::read_to_string(manifest)?
-                .lines()
-                .any(|line| line.trim_start().starts_with("[workspace]"))
-            {
-                return Ok(dir.to_owned());
-            }
-        }
-        if dir.join(".git").try_exists()? {
-            break;
-        }
-    }
-    Ok(nearest.unwrap_or(&cwd).to_owned())
+    Ok(erythro_protocol::discover_cargo_workspace_root(&cwd, true)?)
 }
 
 fn shell_word(word: &str) -> String {

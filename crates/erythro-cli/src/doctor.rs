@@ -1,12 +1,11 @@
 //! Local setup checks. Do not load a workspace, install tools or auto-start a daemon.
-use std::env;
 use std::fmt::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{ExitCode, Stdio};
 use std::time::Duration;
 
 use anyhow::Result;
+use erythro_protocol::{find_program, is_executable, tool_install_hint};
 use serde::Serialize;
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -31,15 +30,8 @@ fn tool(name: &'static str, level: &'static str, available: bool, install: &str)
     }
 }
 
-fn executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
 fn on_path(name: &str) -> bool {
-    env::var_os("PATH").is_some_and(|paths| {
-        env::split_paths(&paths).any(|dir| dir.is_absolute() && executable(&dir.join(name)))
-    })
+    find_program(name, None, None).is_some()
 }
 
 fn cargo_install(package: &str) -> String {
@@ -102,7 +94,7 @@ async fn tools() -> Vec<Tool> {
     let bundled_lld = libdir
         .as_deref()
         .and_then(|dir| Path::new(dir).parent())
-        .is_some_and(|dir| executable(&dir.join("bin/rust-lld")));
+        .is_some_and(|dir| is_executable(&dir.join("bin/rust-lld")));
     // /usr/bin/ld and clang can be stubs even without the Command Line Tools.
     #[cfg(target_os = "macos")]
     let apple_tools = probe("xcode-select", &["-p"]).await.is_some();
@@ -113,7 +105,7 @@ async fn tools() -> Vec<Tool> {
             })
         })
     };
-    let rust = "rustup toolchain install stable --profile minimal";
+    let rust = tool_install_hint("rustc");
     vec![
         tool("rustc", "required", libdir.is_some(), rust),
         tool("cargo", "required", cargo.is_some(), rust),
@@ -121,13 +113,13 @@ async fn tools() -> Vec<Tool> {
             "cargo-clippy",
             "required",
             clippy.is_some(),
-            "rustup component add clippy",
+            tool_install_hint("cargo-clippy"),
         ),
         tool(
             "rust-analyzer",
             "required",
             analyzer.is_some(),
-            "rustup component add rust-analyzer",
+            tool_install_hint("rust-analyzer"),
         ),
         tool(
             "cargo-nextest",
@@ -175,13 +167,13 @@ async fn tools() -> Vec<Tool> {
             "wild",
             "optional",
             on_path("wild") || on_path("ld.wild"),
-            "cargo install --locked wild-linker",
+            tool_install_hint("wild"),
         ),
         tool(
             "nightly",
             "optional",
             component("rustc"),
-            "rustup toolchain install nightly",
+            tool_install_hint("nightly"),
         ),
         tool(
             "miri",
@@ -193,7 +185,7 @@ async fn tools() -> Vec<Tool> {
             "rustc-codegen-cranelift",
             "optional",
             component("rustc-codegen-cranelift"),
-            "rustup toolchain install nightly --component rustc-codegen-cranelift-preview",
+            tool_install_hint("rustc-codegen-cranelift"),
         ),
         tool(
             "cargo-mutants",
@@ -205,7 +197,7 @@ async fn tools() -> Vec<Tool> {
             "cargo-kani",
             "optional",
             on_path("cargo-kani"),
-            "cargo install --locked kani-verifier && cargo kani setup",
+            tool_install_hint("cargo-kani"),
         ),
     ]
 }

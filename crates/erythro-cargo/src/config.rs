@@ -1,12 +1,13 @@
-//! Strict subset of TOML for the workspace's L3 test defaults.
-use std::collections::{BTreeMap, BTreeSet};
+//! Strict `.erythro.toml` parsing for the workspace's L3 test defaults.
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read};
+use std::ops::Range;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::str::{Chars, Lines};
 
 use erythro_protocol::BackendError;
+use toml_edit::{ImDocument, Item, TableLike};
 
 use crate::{MAX_SMALL_CONFIG_BYTES, blocking};
 
@@ -22,6 +23,23 @@ pub(crate) struct TestConfig {
 
 fn error(message: impl std::fmt::Display) -> BackendError {
     BackendError::Execution(format!(".erythro.toml: {message}"))
+}
+
+fn line_at(input: &str, offset: usize) -> usize {
+    let clamped = offset.min(input.len());
+    1 + input.as_bytes()[..clamped]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+}
+
+fn line_error(
+    input: &str,
+    span: Option<Range<usize>>,
+    msg: impl std::fmt::Display,
+) -> BackendError {
+    let line = span.map_or(1, |r| line_at(input, r.start));
+    error(format!("line {line}: {msg}"))
 }
 
 /// Called only by L3 after the daemon has admitted a trusted workspace.
@@ -56,249 +74,163 @@ pub(crate) async fn load(root: &Path) -> Result<TestConfig, BackendError> {
     parse(&text)
 }
 
+fn check_string(input: &str, span: Option<Range<usize>>, s: &str) -> Result<String, BackendError> {
+    if s.contains('\0') {
+        return Err(line_error(input, span, "invalid NUL character in string"));
+    }
+    Ok(s.to_owned())
+}
+
+fn parse_string_array(
+    input: &str,
+    item: &Item,
+    fallback: Option<Range<usize>>,
+) -> Result<Vec<String>, BackendError> {
+    let span = item.span().or(fallback);
+    let arr = item
+        .as_array()
+        .ok_or_else(|| line_error(input, span.clone(), "expected an array of strings"))?;
+    let mut values = Vec::with_capacity(arr.len());
+    for entry in arr.iter() {
+        let entry_span = entry.span().or_else(|| span.clone());
+        let s = entry
+            .as_str()
+            .ok_or_else(|| line_error(input, entry_span.clone(), "expected a quoted string"))?;
+        values.push(check_string(input, entry_span, s)?);
+    }
+    Ok(values)
+}
+
+fn parse_env(
+    input: &str,
+    table: &dyn TableLike,
+    env: &mut BTreeMap<String, String>,
+) -> Result<(), BackendError> {
+    for (key, item) in table.iter() {
+        let key_span = table
+            .key(key)
+            .and_then(|k| k.span())
+            .or_else(|| item.span());
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return Err(line_error(
+                input,
+                key_span,
+                "invalid environment variable name",
+            ));
+        }
+        let val_span = item.span().or(key_span);
+        let value = item
+            .as_str()
+            .ok_or_else(|| line_error(input, val_span.clone(), "expected a quoted string"))?;
+        env.insert(key.to_owned(), check_string(input, val_span, value)?);
+    }
+    Ok(())
+}
+
 fn parse(input: &str) -> Result<TestConfig, BackendError> {
-    let mut parser = Parser {
-        lines: input.lines(),
-        line: 0,
-        rest: "",
-    };
-    parser
-        .document()
-        .map_err(|e| error(format!("line {}: {e}", parser.line)))
-}
+    let doc = ImDocument::parse(input).map_err(|e| line_error(input, e.span(), e.message()))?;
+    let mut config = TestConfig::default();
 
-type Parsed<T> = Result<T, String>;
-
-/// Only arrays may continue onto another line. Consume comments between
-/// tokens, never by splitting a line that may contain a quoted '#'.
-struct Parser<'a> {
-    lines: Lines<'a>,
-    line: usize,
-    rest: &'a str,
-}
-
-impl Parser<'_> {
-    fn document(&mut self) -> Parsed<TestConfig> {
-        let mut test = TestConfig::default();
-        let mut seen = BTreeSet::new();
-        let mut table = "";
-        while self.next_line()? {
-            if self.eat('[') {
-                if self.key()? != "test" {
-                    return Err("unknown table; expected [test] or [test.env]".into());
+    for (key, item) in doc.as_table().iter() {
+        let key_span = doc
+            .as_table()
+            .key(key)
+            .and_then(|k| k.span())
+            .or_else(|| item.span());
+        if key != "test" {
+            return Err(line_error(
+                input,
+                key_span,
+                "unknown table; expected [test] or [test.env]",
+            ));
+        }
+        let test_table = item
+            .as_table_like()
+            .ok_or_else(|| line_error(input, key_span.clone(), "expected [test] or [test.env]"))?;
+        for (field, value) in test_table.iter() {
+            let field_span = test_table
+                .key(field)
+                .and_then(|k| k.span())
+                .or_else(|| value.span());
+            match field {
+                "test_threads" => {
+                    let n = value
+                        .as_integer()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| {
+                            line_error(
+                                input,
+                                value.span().or(field_span),
+                                "test_threads must be a positive integer",
+                            )
+                        })?;
+                    config.test_threads = Some(n);
                 }
-                table = if self.eat('.') {
-                    if self.key()? != "env" {
-                        return Err("unknown table; expected [test.env]".into());
+                "nextest_profile" => {
+                    let s = value.as_str().ok_or_else(|| {
+                        line_error(
+                            input,
+                            value.span().or(field_span.clone()),
+                            "expected a quoted string",
+                        )
+                    })?;
+                    let profile = check_string(input, value.span().or(field_span.clone()), s)?;
+                    if profile.is_empty() {
+                        return Err(line_error(
+                            input,
+                            value.span().or(field_span),
+                            "nextest_profile must not be empty",
+                        ));
                     }
-                    "env"
-                } else {
-                    "test"
-                };
-                self.expect(']')?;
-                // An inline env table cannot be extended with [test.env].
-                let key = if table == "env" { "env" } else { "[test]" };
-                if !seen.insert(key.to_owned()) {
-                    return Err(format!("duplicate {key} table"));
+                    config.nextest_profile = Some(profile);
                 }
-            } else if table == "env" {
-                self.env_entry(&mut test.env)?;
-            } else if table == "test" {
-                let key = self.key()?;
-                self.expect('=')?;
-                if !seen.insert(key.clone()) {
-                    return Err(format!("duplicate test.{key}"));
+                "extra_args" => {
+                    config.extra_args = parse_string_array(input, value, field_span)?;
                 }
-                match key.as_str() {
-                    "test_threads" => test.test_threads = Some(self.positive_integer()?),
-                    "nextest_profile" => {
-                        let profile = self.string()?;
-                        if profile.is_empty() {
-                            return Err("nextest_profile must not be empty".into());
-                        }
-                        test.nextest_profile = Some(profile);
+                "setup" => {
+                    let argv = parse_string_array(input, value, field_span.clone())?;
+                    if argv.first().is_some_and(String::is_empty) {
+                        return Err(line_error(
+                            input,
+                            value.span().or(field_span),
+                            "hook executable must not be empty",
+                        ));
                     }
-                    "extra_args" => test.extra_args = self.array()?,
-                    "setup" => test.setup = self.command()?,
-                    "teardown" => test.teardown = self.command()?,
-                    "env" => self.inline_env(&mut test.env)?,
-                    _ => return Err(format!("unknown key test.{key}")),
+                    config.setup = argv;
                 }
-            } else {
-                return Err("expected [test] or [test.env]".into());
-            }
-            if !self.at_end() {
-                return Err("unexpected trailing input".into());
-            }
-        }
-        Ok(test)
-    }
-
-    fn next_line(&mut self) -> Parsed<bool> {
-        for line in self.lines.by_ref() {
-            self.line += 1;
-            if line.bytes().any(|b| (b < b' ' && b != b'\t') || b == 0x7f) {
-                return Err("invalid control character".into());
-            }
-            self.rest = line.trim_start_matches([' ', '\t']);
-            if !self.rest.is_empty() && !self.rest.starts_with('#') {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    fn at_end(&self) -> bool {
-        self.rest.is_empty() || self.rest.starts_with('#')
-    }
-
-    fn eat(&mut self, token: char) -> bool {
-        if let Some(rest) = self.rest.strip_prefix(token) {
-            self.rest = rest.trim_start_matches([' ', '\t']);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn expect(&mut self, token: char) -> Parsed<()> {
-        if !self.eat(token) {
-            return Err(format!("expected '{token}'"));
-        }
-        Ok(())
-    }
-
-    fn key(&mut self) -> Parsed<String> {
-        if self.rest.starts_with(['"', '\'']) {
-            return self.string();
-        }
-        let len = self
-            .rest
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            .count();
-        if len == 0 {
-            return Err("expected a key".into());
-        }
-        let (key, rest) = self.rest.split_at(len);
-        self.rest = rest.trim_start_matches([' ', '\t']);
-        Ok(key.into())
-    }
-
-    fn string(&mut self) -> Parsed<String> {
-        let mut chars = self.rest.chars();
-        let Some(quote @ ('"' | '\'')) = chars.next() else {
-            return Err("expected a quoted string".into());
-        };
-        let mut value = String::new();
-        while let Some(ch) = chars.next() {
-            if ch == quote {
-                self.rest = chars.as_str().trim_start_matches([' ', '\t']);
-                return Ok(value);
-            }
-            if quote == '"' && ch == '\\' {
-                value.push(escape(&mut chars)?);
-            } else {
-                value.push(ch);
+                "teardown" => {
+                    let argv = parse_string_array(input, value, field_span.clone())?;
+                    if argv.first().is_some_and(String::is_empty) {
+                        return Err(line_error(
+                            input,
+                            value.span().or(field_span),
+                            "hook executable must not be empty",
+                        ));
+                    }
+                    config.teardown = argv;
+                }
+                "env" => {
+                    let env_table = value.as_table_like().ok_or_else(|| {
+                        line_error(
+                            input,
+                            value.span().or(field_span),
+                            "expected a table for test.env",
+                        )
+                    })?;
+                    parse_env(input, env_table, &mut config.env)?;
+                }
+                _ => {
+                    return Err(line_error(
+                        input,
+                        field_span,
+                        format!("unknown key test.{field}"),
+                    ));
+                }
             }
         }
-        Err("unterminated string".into())
     }
-
-    fn positive_integer(&mut self) -> Parsed<usize> {
-        let invalid = || "test_threads must be a positive integer".to_owned();
-        let end = self.rest.find([' ', '\t', '#']).unwrap_or(self.rest.len());
-        let (raw, rest) = self.rest.split_at(end);
-        self.rest = rest.trim_start_matches([' ', '\t']);
-        let digits = raw.strip_prefix('+').unwrap_or(raw);
-        if digits.starts_with('0')
-            || digits
-                .split('_')
-                .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return Err(invalid());
-        }
-        digits.replace('_', "").parse().map_err(|_| invalid())
-    }
-
-    fn command(&mut self) -> Parsed<Vec<String>> {
-        let argv = self.array()?;
-        if argv.first().is_some_and(String::is_empty) {
-            return Err("hook executable must not be empty".into());
-        }
-        Ok(argv)
-    }
-
-    fn array(&mut self) -> Parsed<Vec<String>> {
-        self.expect('[')?;
-        let mut values = Vec::new();
-        let mut need_comma = false;
-        loop {
-            if self.at_end() && !self.next_line()? {
-                return Err("unterminated array".into());
-            }
-            if self.eat(']') {
-                return Ok(values);
-            }
-            if need_comma {
-                self.expect(',')?;
-            } else {
-                values.push(self.string()?);
-            }
-            need_comma = !need_comma;
-        }
-    }
-
-    fn env_entry(&mut self, env: &mut BTreeMap<String, String>) -> Parsed<()> {
-        let key = self.key()?;
-        if key.is_empty() || key.contains('=') {
-            return Err("invalid environment variable name".into());
-        }
-        self.expect('=')?;
-        if env.insert(key.clone(), self.string()?).is_some() {
-            return Err(format!("duplicate test.env.{key}"));
-        }
-        Ok(())
-    }
-
-    fn inline_env(&mut self, env: &mut BTreeMap<String, String>) -> Parsed<()> {
-        self.expect('{')?;
-        if self.eat('}') {
-            return Ok(());
-        }
-        loop {
-            self.env_entry(env)?;
-            if self.eat('}') {
-                return Ok(());
-            }
-            self.expect(',')?;
-        }
-    }
-}
-
-fn escape(chars: &mut Chars<'_>) -> Parsed<char> {
-    Ok(match chars.next() {
-        Some('b') => '\u{8}',
-        Some('t') => '\t',
-        Some('n') => '\n',
-        Some('f') => '\u{c}',
-        Some('r') => '\r',
-        Some(c @ ('"' | '\\')) => c,
-        Some(c @ ('u' | 'U')) => {
-            let mut value = 0;
-            for _ in 0..if c == 'u' { 4 } else { 8 } {
-                let Some(digit) = chars.next().and_then(|d| d.to_digit(16)) else {
-                    return Err("invalid Unicode escape".into());
-                };
-                value = value * 16 + digit;
-            }
-            // All values are eventually passed to exec as argv or env.
-            char::from_u32(value)
-                .filter(|c| *c != '\0')
-                .ok_or("invalid Unicode scalar or NUL")?
-        }
-        _ => return Err("invalid string escape".into()),
-    })
+    Ok(config)
 }
 
 #[cfg(test)]
