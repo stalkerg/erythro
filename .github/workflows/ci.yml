@@ -57,7 +57,7 @@ jobs:
 
       - name: Verify crates.io package contents
         run: |
-          cargo package --list --locked | python3 - <<'PY'
+          cargo package --list --locked | python3 -c '
           import sys
           files = [line.strip() for line in sys.stdin if line.strip()]
           assert "skills/erythro/SKILL.md" in files, "SKILL.md missing from crate package"
@@ -65,7 +65,8 @@ jobs:
           assert "src/main.rs" in files, "src/main.rs missing from crate package"
           forbidden = [f for f in files if f.startswith(("benchmarks/", "docs/", "tests/"))]
           assert not forbidden, f"unexpected files in crate package: {forbidden[:10]}"
-          PY
+          print(f"crate package clean: {len(files)} files")
+          '
           cargo package --locked --offline
 
       - name: Verify benchmark fixtures
@@ -118,7 +119,7 @@ jobs:
 
       - name: Verify crates.io package contents
         run: |
-          cargo package --list --locked | python3 - <<'PY'
+          cargo package --list --locked | python3 -c '
           import sys
           files = [line.strip() for line in sys.stdin if line.strip()]
           assert "skills/erythro/SKILL.md" in files, "SKILL.md missing from crate package"
@@ -126,7 +127,8 @@ jobs:
           assert "src/main.rs" in files, "src/main.rs missing from crate package"
           forbidden = [f for f in files if f.startswith(("benchmarks/", "docs/", "tests/"))]
           assert not forbidden, f"unexpected files in crate package: {forbidden[:10]}"
-          PY
+          print(f"crate package clean: {len(files)} files")
+          '
           cargo package --locked --offline
 
       - name: Verify benchmark fixtures
