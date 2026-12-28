@@ -56,7 +56,7 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --locked -p erythro-cli --bin erythro
+        run: cargo build --release --locked -p erythro --bin erythro
 
       - name: Package tarball
         env:

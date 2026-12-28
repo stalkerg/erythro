@@ -1,5 +1,5 @@
 [package]
-name = "erythro-cli"
+name = "erythro"
 description = "Local Rust verification and code-intelligence daemon, CLI, and MCP server for coding agents"
 version.workspace = true
 edition.workspace = true
@@ -9,6 +9,11 @@ repository.workspace = true
 readme = "../../README.md"
 keywords = ["rust", "cargo", "mcp", "rust-analyzer", "ai-agents"]
 categories = ["development-tools", "command-line-utilities"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
 
 [[bin]]
 name = "erythro"

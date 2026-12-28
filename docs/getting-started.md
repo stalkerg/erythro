@@ -10,6 +10,14 @@ Use Linux (x86-64 or ARM64) or macOS on Apple Silicon. You'll need Cargo,
 Rust and a native build toolchain for the projects you check. On macOS,
 install the Xcode Command Line Tools with `xcode-select --install` if needed.
 
+**From crates.io (recommended).** With Rust 1.95 or newer:
+
+```sh
+cargo install erythro --locked          # or: cargo binstall erythro
+rustup component add rust-analyzer clippy rust-src
+erythro doctor --pretty
+```
+
 **Prebuilt binary.** Download the matching `.tar.gz` from
 [GitHub Releases](https://github.com/stalkerg/erythro/releases):
 `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` or
@@ -23,7 +31,7 @@ export PATH="$HOME/.local/bin:$PATH"
 erythro doctor --pretty
 ```
 
-**Build from source.** With Rust 1.95 or newer and Cargo on `PATH`:
+**Build from a git checkout.**
 
 ```sh
 git clone https://github.com/stalkerg/erythro.git
@@ -204,7 +212,7 @@ erythro check --workspace --wait-ms 120000
 erythro test --mode workspace --doctests
 ```
 
-For focused tests, try `erythro test --mode filter -p erythro-cli --filter verify`.
+For focused tests, try `erythro test --mode filter -p erythro --filter verify`.
 For faster iteration, try `erythro test --mode affected --touched tests/parse.rs --linker auto`
 (MCP `rust_test`: `"linker":"auto"`). On Linux, auto selects the first
 available option: [Wild](https://github.com/wild-linker/wild) with Clang,

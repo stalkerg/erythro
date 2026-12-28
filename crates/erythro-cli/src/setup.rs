@@ -16,7 +16,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 use crate::{Command, client};
 
-const SKILL: &str = include_str!("../../../skills/erythro/SKILL.md");
+const SKILL: &str = include_str!("../assets/SKILL.md");
 
 #[derive(Args)]
 pub struct Setup {

@@ -2,6 +2,12 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.5.2] - 2026-12-28
+
+### Changed
+
+- **Published to `crates.io` as `erythro`**: renamed the CLI crate package from `erythro-cli` to `erythro` so users can install via `cargo install erythro --locked` or `cargo binstall erythro` (added `[package.metadata.binstall]` pointing to prebuilt GitHub Release tarballs), added explicit versions for internal workspace dependencies, and packaged `SKILL.md` cleanly inside the crate.
+
 ## [0.5.1] - 2026-12-28
 
 ### Fixed

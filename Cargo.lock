@@ -206,25 +206,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "erythro-cargo"
-version = "0.5.1"
-dependencies = [
- "anyhow",
- "async-trait",
- "blake3",
- "erythro-protocol",
- "libc",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "walkdir",
-]
-
-[[package]]
-name = "erythro-cli"
-version = "0.5.1"
+name = "erythro"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -242,8 +225,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "erythro-cargo"
+version = "0.5.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "erythro-protocol",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "walkdir",
+]
+
+[[package]]
 name = "erythro-daemon"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "erythro-docs"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "blake3",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "erythro-lsp"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "erythro-protocol"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "blake3",
