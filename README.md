@@ -16,26 +16,25 @@ Inspired by [Blood](https://github.com/anomalyco/blood)'s sub-second feedback an
 
 ## What it saves
 
-Reproducible zero-pause workflows measured with [realistic_bench.py](benchmarks/scripts/realistic_bench.py) on `erythro` (6 crates) and `BurntSushi/ripgrep` `14.1.1` (10 crates):
+Measured with [realistic_bench.py](benchmarks/scripts/realistic_bench.py) on `erythro` (6 crates) and `BurntSushi/ripgrep` `14.1.1` (10 crates):
 
-| Task | Raw Cargo / `rg` | `erythro` | Why |
+| Task | Cargo / `rg` | `erythro` | Result |
 |---|---:|---:|---|
-| Find all callers of `CheckSpec::id` | `rg`: 282 lines (**95.4% noise**) · 28.2 KB | **13 exact refs** in **15 ms** · 1.3 KB | Compiler-resolved by symbol name (`--symbol CheckSpec::id`), **22× smaller** |
-| Find all impls of `Flag` (`ripgrep`) | `rg`: 129 lines (11.6% noise) · 8.6 KB | **104 exact impls** in **4.8 ms** · 6.8 KB | Instant trait-graph query via pre-warmed `rust-analyzer` |
-| Look up 6 locked crate APIs (no web) | `rg` over registry: 18 ms · 51.3 KB | **3.6 ms** · 8.7 KB (**6/6 resolved**) | One batched `erythro docs` call with exact `Cargo.lock` signatures & docs |
-| Look up `std::collections::HashMap::entry` | `rg` over `rust-src`: 5.0 ms · 32.6 KB | **3.8 ms** · 668 B | **49× smaller** context, exact signature & doc comment |
-| Cross-crate rename (`canonical_hash`) | Manual `rg` + multi-file edits | **151 ms** preview · **52 ms** apply | **9 edits / 5 files, 0 false edits** (comments/strings untouched) |
-| Warm edit → check → test (**0 s pause**) | `cargo check` + `nextest`: **7.98 s** · 29.8 KB | **0.95 s** · 214 B | **8.4× faster** with zero artificial pause; runs affected crates only (`--mode affected`) |
-| Warm edit → check (2 s agent turn) | `cargo check --workspace`: **251 ms** | **6.4 ms** · 107 B | Already finished in the background while the agent thought |
+| Find callers (`CheckSpec::id`) | 282 lines · 28.2 KB | 13 refs · 1.3 KB | **22× smaller**, 0% noise |
+| 6 locked crate APIs (offline) | 18 ms · 51.3 KB | 3.6 ms · 8.7 KB | **5× faster**, 6× smaller |
+| `std` API (`HashMap::entry`) | 5.0 ms · 32.6 KB | 3.8 ms · 668 B | **49× smaller** |
+| Cross-crate rename (5 files) | Manual `rg` + edits | 203 ms · 9 edits | **0 false edits** |
+| Edit → check → test (0 s pause) | 7.98 s · 29.8 KB | 0.95 s · 214 B | **8.4× faster**, **139× smaller** |
+| Edit → check (2 s agent turn) | 251 ms | 6.4 ms · 107 B | **39× faster** (background) |
 
-**Live coding-agent A/B test (`gpt-6.3-astra`, isolated worktrees):** when given `erythro` v0.5 without being told which tool to pick, the agent organically dropped **`rg` calls from 5–6 → 0**, switched 100% to by-symbol `erythro context` (`refs`, `impls`, `rename --apply`), and resolved 4 locked dependency APIs in one batched `erythro docs` call with zero web search.
+In a live A/B test (`gpt-6.3-astra`, isolated worktrees) with no tool hints, giving the agent `erythro` dropped **`rg` calls from 5–6 → 0** and resolved 4 locked dependency APIs in one offline call.
 
-*Full numbers, cold-start costs, memory (PSS), and reproducible commands: [Realistic benchmarks & A/B eval](docs/realistic-benchmarks.md) · [Baseline](docs/benchmarks.md) · [Multi-crate replay](docs/p1-benchmarks.md).*
+*Full data, trait-impl benchmarks (`ripgrep`), cold starts, and RAM (PSS): [Realistic benchmarks & A/B eval](docs/realistic-benchmarks.md) · [Baseline](docs/benchmarks.md) · [Multi-crate replay](docs/p1-benchmarks.md).*
 
 ## What it does
 
 - **Docs (`erythro docs`)** — Query exact APIs, methods, macro-generated types, and doc comments across your workspace, `Cargo.lock` dependencies, and `std` (single or batch `erythro docs PATH1 PATH2`) — plus `erythro docs --self` so coding agents discover `erythro`'s tools and your project's Rust edition/features in one call.
-- **Navigate & Rename (`rust-analyzer`)** — Query definitions, references, trait impls, macro expansion, and cross-crate semantic rename **by symbol name** (`erythro context refs --symbol Config::secret`, `impls --symbol Handler`, `rename --symbol old_fn --to new_fn`) — zero line/column counting. `rust-analyzer` pre-warms in the background after `trust` (RAM-capped; `ERYTHRO_PREWARM_SEMANTIC=0` to disable) and idle workers shut down automatically to free all RAM.
+- **Navigate & Rename (`rust-analyzer`)** — Query definitions, references, trait impls, macro expansion, and cross-crate semantic rename **by symbol name** (`erythro context refs --symbol Config::secret`, `impls --symbol Handler`, `rename --symbol old_fn --to new_fn`) — or batch up to 16 read-only lookups in one call (`erythro context batch`) — zero line/column counting. `rust-analyzer` pre-warms in the background with live progress in `erythro status` (RAM-capped; `ERYTHRO_PREWARM_SEMANTIC=0` to disable) and idle workers shut down automatically to free all RAM.
 - **Check (`cargo check` & `clippy`)** — Starts checking the moment edits land on disk. By the time your agent asks, the result is already waiting — or it joins the in-flight build instead of fighting locks.
 - **Test (`nextest` / `cargo test`)** — Inspects the Cargo graph *before compiling* and runs only affected crates and targets (`--test`, `--bin`, `--lib`), with optional `.erythro.toml` setup/teardown hooks, custom env, and `--test-threads` for integration suites.
 - **Verify (`miri`, sanitizers, `cargo-mutants`, `proptest`, `loom`, `kani`)** — Deep verification on demand behind the same CLI and MCP tools.
