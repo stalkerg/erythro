@@ -57,10 +57,13 @@ enum Command {
     Doctor,
     /// Install the embedded skill and configure a coding agent's MCP server.
     Setup(setup::Setup),
-    /// Allow build scripts and proc macros for this workspace, or revoke trust.
+    /// Allow build scripts and proc macros for this workspace or a parent directory, or revoke trust.
     Trust {
         #[arg(long)]
         untrust: bool,
+        /// Trust or untrust all workspaces under this parent directory (e.g. ~/projects).
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
     },
     /// Show the crate graph, toolchain and semantic state.
     Overview,
@@ -1058,13 +1061,35 @@ enum Daemon {
 impl Command {
     fn request(self, ctx: ClientContext) -> Result<RpcRequest> {
         match self {
-            Self::Trust { untrust } => request(
-                "workspace.trust",
-                WorkspaceTrustParams {
-                    ctx,
-                    trusted: !untrust,
-                },
-            ),
+            Self::Trust { untrust, dir } => {
+                let mut ctx = ctx;
+                let prefix = if let Some(dir) = dir {
+                    ensure!(
+                        ctx.root.is_none(),
+                        "pass --dir PATH or --root PATH, not both"
+                    );
+                    ensure!(
+                        !dir.to_string_lossy().trim().is_empty(),
+                        "--dir must not be empty"
+                    );
+                    let base = ctx
+                        .cwd
+                        .clone()
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                    ctx.root = Some(base.join(dir));
+                    true
+                } else {
+                    false
+                };
+                request(
+                    "workspace.trust",
+                    WorkspaceTrustParams {
+                        ctx,
+                        trusted: !untrust,
+                        prefix,
+                    },
+                )
+            }
             Self::Overview => request("workspace.overview", WorkspaceOverviewParams { ctx }),
             Self::Docs(docs) => docs.request(ctx),
             Self::Status => request("workspace.status", WorkspaceStatusParams { ctx }),
@@ -1828,6 +1853,32 @@ mod tests {
             assert!(req.params["line"].is_null() && req.params["col"].is_null());
         }
         assert!(Cli::try_parse_from(["erythro", "effects", "lib.rs", "--line", "0"]).is_err());
+    }
+
+    #[test]
+    fn trust_supports_prefix_dir_and_rejects_root_conflict() {
+        let req = rpc("trust --dir /work/projects");
+        assert_eq!(req.method, "workspace.trust");
+        assert_eq!(req.params["trusted"], true);
+        assert_eq!(req.params["prefix"], true);
+        assert_eq!(req.params["root"], "/work/projects");
+
+        let revoke = rpc("trust --dir /work/projects --untrust");
+        assert_eq!(revoke.params["trusted"], false);
+        assert_eq!(revoke.params["prefix"], true);
+
+        let regular = rpc("trust");
+        assert_eq!(regular.params["trusted"], true);
+        assert_eq!(regular.params["prefix"], false);
+
+        let conflict =
+            Cli::try_parse_from(["erythro", "--root", "/a", "trust", "--dir", "/b"]).unwrap();
+        let ctx = ClientContext {
+            root: conflict.root,
+            cwd: Some(PathBuf::from("/")),
+            env: Default::default(),
+        };
+        assert!(conflict.command.request(ctx).is_err());
     }
 
     #[test]

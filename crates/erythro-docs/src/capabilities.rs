@@ -28,7 +28,7 @@ fn entries(test_config: bool) -> Vec<CapabilityEntry> {
         ("logs", "jobs", "logs", Some("rust_logs"),
          "Read a job's log tail by ID or cancel a job with erythro cancel."),
         ("workspace", "workspace", "status/trust/overview", Some("rust_workspace"),
-         "Inspect jobs and toolchains, grant or revoke trust, and list workspace crates. Trust allows build scripts and proc macros. Trusted workspaces warm up rust-analyzer automatically in the background (disable with ERYTHRO_PREWARM_SEMANTIC=0). See live semantic_progress in erythro status (workspace.status)."),
+         "Inspect jobs and toolchains, grant or revoke trust (linked git worktrees inherit trust from a trusted main checkout; CLI also supports `erythro trust --dir PATH` for a parent folder), and list workspace crates. Trusted workspaces warm up rust-analyzer automatically in the background (disable with ERYTHRO_PREWARM_SEMANTIC=0). See live semantic_progress in erythro status (workspace.status)."),
         ("setup", "setup", "setup", None,
          "Install the agent skill and configure an MCP client."),
         ("doctor", "setup", "doctor", None,

@@ -123,7 +123,7 @@ tool_timeout_sec = 600
 
 ### Use from your terminal
 
-Inside any Rust workspace, grant trust once (the daemon starts automatically on demand and never builds untrusted repos):
+Inside any Rust workspace, grant trust once (the daemon starts automatically on demand and never builds untrusted repos; linked git worktrees inherit trust from a trusted main repo, or run `erythro trust --dir ~/projects` once for a whole folder):
 
 ```sh
 erythro trust

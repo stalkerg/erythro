@@ -978,6 +978,8 @@ impl Fixture {
         Self::launch_with(DaemonConfig {
             debounce_ms,
             prewarm_semantic: false,
+            auto_trust: false,
+            trusted_dirs: vec![],
             ..Default::default()
         })
         .await
@@ -4010,7 +4012,7 @@ async fn independent_trust_stores_serialize_grants_and_revocations_on_a_stable_l
         .unwrap();
     lock.lock().unwrap();
     let update = |root: PathBuf, grant| {
-        let mut store = crate::trust::TrustStore::load(file.clone()).unwrap();
+        let mut store = crate::trust::TrustStore::load(file.clone(), false, vec![]).unwrap();
         tokio::task::spawn_blocking(move || store.set_trusted(&root, grant))
     };
     let revoke = update(first.root.clone(), false);
@@ -4051,5 +4053,98 @@ async fn external_trust_file_updates_are_reloaded_by_running_daemon() {
         false
     );
     assert_eq!(c.check(json!({})).await["status"], "untrusted_workspace");
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn linked_worktree_inherits_trust_and_revocation_from_main_repo() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let main_repo = &fixture.client;
+    let wt_client = Fixture::client(&fixture.dir, "wt-1", &fixture.config.socket_path);
+    let wt_gitdir = main_repo.root.join(".git/worktrees/wt-1");
+    fs::create_dir_all(&wt_gitdir).unwrap();
+    let wt_dot_git = wt_client.root.join(".git");
+    if wt_dot_git.is_dir() {
+        fs::remove_dir_all(&wt_dot_git).unwrap();
+    }
+    fs::write(&wt_dot_git, format!("gitdir: {}\n", wt_gitdir.display())).unwrap();
+    fs::write(
+        wt_gitdir.join("gitdir"),
+        format!("{}\n", wt_dot_git.display()),
+    )
+    .unwrap();
+    fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+
+    assert_eq!(
+        wt_client.call("workspace.status", json!({})).await["trusted"],
+        false
+    );
+
+    main_repo.trust().await;
+    assert_eq!(
+        wt_client.call("workspace.status", json!({})).await["trusted"],
+        true
+    );
+    assert_eq!(wt_client.check(json!({})).await["status"], "ok");
+
+    // Revoking trust on the main repo immediately revokes linked worktrees too.
+    assert_eq!(
+        main_repo
+            .call("workspace.trust", json!({"trusted": false}))
+            .await["trusted"],
+        false
+    );
+    assert_eq!(
+        wt_client.call("workspace.status", json!({})).await["trusted"],
+        false
+    );
+    assert_eq!(
+        wt_client.check(json!({})).await["status"],
+        "untrusted_workspace"
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn prefix_trust_authorizes_workspaces_under_directory_and_revokes_cleanly() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let group_dir = fixture.dir.join("group");
+    fs::create_dir_all(&group_dir).unwrap();
+    let child = Fixture::client(&group_dir, "child", &fixture.config.socket_path);
+    assert_eq!(
+        child.call("workspace.status", json!({})).await["trusted"],
+        false
+    );
+
+    let grant = fixture
+        .client
+        .call(
+            "workspace.trust",
+            json!({"root": group_dir, "trusted": true, "prefix": true}),
+        )
+        .await;
+    assert_eq!(grant["trusted"], true);
+    assert_eq!(
+        child.call("workspace.status", json!({})).await["trusted"],
+        true
+    );
+    assert_eq!(child.check(json!({})).await["status"], "ok");
+
+    let revoke = fixture
+        .client
+        .call(
+            "workspace.trust",
+            json!({"root": group_dir, "trusted": false, "prefix": true}),
+        )
+        .await;
+    assert_eq!(revoke["trusted"], false);
+    assert_eq!(
+        child.call("workspace.status", json!({})).await["trusted"],
+        false
+    );
+    assert_eq!(
+        child.check(json!({})).await["status"],
+        "untrusted_workspace"
+    );
     fixture.stop().await;
 }

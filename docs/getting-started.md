@@ -109,6 +109,19 @@ worktree gets a watcher; after edits settle, it starts a locked workspace
 check. A matching pull can join or reuse that check. A Clippy run is separate.
 Use `erythro trust --untrust` to revoke trust for this root.
 
+**Git worktrees and trusted project folders.** Linked `git worktree` checkouts
+automatically inherit trust from a trusted main repository (verified two-way
+via `.git` and `commondir`, with zero subprocesses). To authorize all projects
+under a parent folder once (for example `~/projects` or `~/.t3/worktrees`), run:
+
+```sh
+erythro trust --dir ~/projects
+```
+
+You can also pass colon-separated prefixes via `ERYTHRO_TRUST_DIRS` or set
+`ERYTHRO_AUTO_TRUST=1` in the daemon environment for personal dev machines.
+Revoke a prefix with `erythro trust --dir ~/projects --untrust`.
+
 - Default socket: `$XDG_RUNTIME_DIR/erythro.sock`, or
   `$HOME/.local/state/erythro/erythro.sock` without an XDG runtime directory.
   Override with `ERYTHRO_SOCKET` or `--socket PATH` on both clients and daemon.

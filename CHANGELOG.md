@@ -2,6 +2,17 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.7.1] - 2026-12-28
+
+### Added
+
+- **Worktree-aware trust inheritance (`erythro-daemon`)**: linked `git worktree` checkouts (including monorepo subdirectories) automatically inherit trust and revocation from their main repository via filesystem-only two-way `.git`/`commondir` verification (anti-spoofing, zero subprocesses).
+- **Parent-directory prefix trust & daemon env policy (`erythro trust --dir PATH`)**: authorize all workspaces under a parent folder once with `erythro trust --dir ~/projects` (revoke with `--untrust`), or configure daemon-level `ERYTHRO_TRUST_DIRS` / `ERYTHRO_AUTO_TRUST=1`. Kept CLI/daemon-only (never widened via MCP).
+
+### Changed
+
+- **Frictionless agent trust guidance (`SKILL.md`, `README.md`, `docs/getting-started.md`)**: updated the embedded skill so coding agents authorized to edit/check/test a workspace grant trust and use `erythro` instead of interrupting on every fresh worktree or silently falling back to `cargo`/`rg`.
+
 ## [0.7.0] - 2026-12-28
 
 ### Added

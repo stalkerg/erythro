@@ -180,7 +180,11 @@ fn tool_request(
                     .map(|v| v.as_bool().context("trusted must be a boolean"))
                     .transpose()?
                     .unwrap_or(true);
-                Command::Trust { untrust: !trusted }.request(ctx)
+                Command::Trust {
+                    untrust: !trusted,
+                    dir: None,
+                }
+                .request(ctx)
             }
             Some("overview") => Command::Overview.request(ctx),
             Some("status") => Command::Status.request(ctx),

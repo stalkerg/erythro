@@ -127,6 +127,9 @@ pub struct WorkspaceTrustParams {
     pub ctx: ClientContext,
     #[serde(default = "default_true")]
     pub trusted: bool,
+    /// When true, trust/untrust a parent directory prefix instead of a single Cargo workspace root.
+    #[serde(default)]
+    pub prefix: bool,
 }
 
 fn default_true() -> bool {

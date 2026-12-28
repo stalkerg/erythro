@@ -34,6 +34,8 @@ impl DaemonServer {
         let daemon = Arc::new(Coordinator {
             trust: Arc::new(AsyncMutex::new(TrustStore::load(
                 self.config.trust_file.clone(),
+                self.config.auto_trust,
+                self.config.trusted_dirs.clone(),
             )?)),
             scheduler: Scheduler::new(self.cargo.clone(), self.config.global_cpu_budget),
             trees: Mutex::default(),
@@ -239,6 +241,37 @@ impl Coordinator {
     }
 
     async fn trust(self: &Arc<Self>, p: WorkspaceTrustParams) -> Result<WorkspaceTrustResponse> {
+        if p.prefix {
+            let input = match p.ctx.root.as_ref().or(p.ctx.cwd.as_ref()) {
+                Some(path) => path.clone(),
+                None => std::env::current_dir()?,
+            };
+            let dir = tokio::fs::canonicalize(input).await?;
+            ensure!(
+                tokio::fs::metadata(&dir).await?.is_dir(),
+                "trusted prefix must be a directory: {}",
+                dir.display()
+            );
+            let dir_for_store = dir.clone();
+            let mut store = self.trust.clone().lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                store.set_prefix_trusted(&dir_for_store, p.trusted)
+            })
+            .await??;
+            if !p.trusted {
+                let open_trees: Vec<_> = self.trees.lock().unwrap().values().cloned().collect();
+                for tree in open_trees {
+                    if !self.trust.lock().await.is_trusted(&tree.root) {
+                        self.close_if_revoked(&tree).await?;
+                    }
+                }
+            }
+            return Ok(WorkspaceTrustResponse {
+                worktree_id: worktree_id_for_path(&dir),
+                root: dir,
+                trusted: p.trusted,
+            });
+        }
         let root = discover_root(&p.ctx).await?;
         // Revocation must still work for old, now-invalid member grants.
         if p.trusted {
@@ -265,6 +298,14 @@ impl Coordinator {
             self.maybe_prewarm_semantic(&tree, p.ctx);
         } else {
             self.stop_session(&tree, &mut session).await?;
+            drop(session);
+            // Revoking a main checkout also revokes linked worktrees that inherited its trust.
+            let open_trees: Vec<_> = self.trees.lock().unwrap().values().cloned().collect();
+            for other in open_trees {
+                if other.root != tree.root && !self.trust.lock().await.is_trusted(&other.root) {
+                    self.close_if_revoked(&other).await?;
+                }
+            }
         }
         Ok(WorkspaceTrustResponse {
             worktree_id: tree.id.clone(),

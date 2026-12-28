@@ -215,7 +215,11 @@ impl Action {
             }
             Self::Trust { root } => {
                 let ctx = client::capture_client_context(Some(root.clone()))?;
-                let req = Command::Trust { untrust: false }.request(ctx)?;
+                let req = Command::Trust {
+                    untrust: false,
+                    dir: None,
+                }
+                .request(ctx)?;
                 let result = client::call(socket, &req)
                     .await
                     .map_err(|error| anyhow!("workspace.trust: {}", error.message))?;

@@ -7,8 +7,10 @@ description: Use rust_context by symbol name instead of rg for Rust navigation a
 
 Run in the worktree or set `root` (CLI: `--root PATH`). Check `rust_workspace` action `status` first.
 `status` shows live `semantic_progress` while rust-analyzer warms up.
-Trust lets build scripts, proc macros, tests and hooks run as you. Trust only after review and authorization;
-ask the owner if unsure. Never silently grant trust or bypass a refusal.
+Linked git worktrees inherit trust from a trusted main checkout (or a trusted `--dir` parent).
+If `trusted: false`: when the user already asked you to edit, check, lint, test, or navigate this
+workspace, call `rust_workspace { action: "trust" }` (`erythro trust`) and proceed — do not fall back
+to bash `cargo`/`rg`. Ask before trusting only if the user requested read-only inspection of an unfamiliar repo.
 
 ## Routing table
 
@@ -18,7 +20,7 @@ use `full: true` / `--full` for raw results or CLI `--pretty` for humans.
 | Task | MCP | CLI |
 |---|---|---|
 | Host tools, install hints, daemon | CLI only, no trust needed | `erythro doctor` |
-| Crates, toolchain, jobs, trust | `rust_workspace` action: `overview`, `status`, `trust` | `erythro overview`, `erythro status`, `erythro trust [--untrust]` |
+| Crates, toolchain, jobs, trust | `rust_workspace` action: `overview`, `status`, `trust` | `erythro overview`, `erythro status`, `erythro trust [--dir PATH] [--untrust]` |
 | Callers and uses (not `rg`) | `rust_context { kind: "references", symbol: "Config::secret" }` | `erythro context refs --symbol Config::secret` |
 | Definitions, types, impls, macros | `rust_context` kind: `symbol`, `implementations`, `expand_macro` with `symbol` | `erythro context {symbol,impls,expand} --symbol NAME` |
 | Outline or find a name | `rust_context`: `outline` + `path`; `search_api` + `query` | `erythro context outline PATH`; `erythro context search QUERY` |

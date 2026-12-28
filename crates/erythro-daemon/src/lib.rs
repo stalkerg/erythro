@@ -26,6 +26,8 @@ mod tests;
 pub struct DaemonConfig {
     pub socket_path: PathBuf,
     pub trust_file: PathBuf,
+    pub auto_trust: bool,
+    pub trusted_dirs: Vec<PathBuf>,
     pub debounce_ms: u64,
     pub global_cpu_budget: usize,
     pub max_semantic_workers: usize,
@@ -46,9 +48,24 @@ impl Default for DaemonConfig {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
+        let auto_trust = std::env::var("ERYTHRO_AUTO_TRUST").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        });
+        let trusted_dirs = std::env::var_os("ERYTHRO_TRUST_DIRS")
+            .map(|raw| {
+                std::env::split_paths(&raw)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .filter_map(|p| p.canonicalize().ok())
+                    .filter(|p| p.is_dir() && p.parent().is_some())
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             socket_path: default_socket_path(),
             trust_file: config_dir.join("erythro").join("trusted.json"),
+            auto_trust,
+            trusted_dirs,
             debounce_ms: 250,
             global_cpu_budget: cpus.clamp(2, 16),
             max_semantic_workers: 2,
