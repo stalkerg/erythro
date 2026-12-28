@@ -49,6 +49,12 @@ pub fn isolated_command(
         if !env.contains_key(key)
             && let Some(value) = std::env::var_os(key)
         {
+            if matches!(key, "TMPDIR" | "TMP" | "TEMP") {
+                let path = Path::new(&value);
+                if !path.is_absolute() || !path.is_dir() {
+                    continue;
+                }
+            }
             cmd.env(key, value);
         }
     }
@@ -282,4 +288,99 @@ pub fn find_child_cargo_roots(dir: &Path, max_depth: usize, limit: usize) -> Vec
     }
     found.sort_unstable();
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command_env(cmd: &Command, key: &str) -> Option<OsString> {
+        cmd.as_std()
+            .get_envs()
+            .find_map(|(k, v)| (k == key).then(|| v.map(OsStr::to_os_string)).flatten())
+    }
+
+    #[test]
+    fn isolated_command_filters_stale_or_invalid_host_temp_dirs() {
+        let base = std::env::var_os("TMPDIR")
+            .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join("tmp"));
+        if std::env::var_os("ERYTHRO_HOST_TMPDIR_CHILD").is_none() {
+            fs::create_dir_all(&base).unwrap();
+            let root = base.join(format!("erythro-host-tmp-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let live_dir = root.join("live");
+            let file_path = root.join("not-a-dir");
+            fs::create_dir_all(&live_dir).unwrap();
+            fs::write(&file_path, b"x").unwrap();
+
+            let cases = [
+                ("live", live_dir.as_os_str(), OsStr::new(""), OsStr::new("")),
+                (
+                    "invalid",
+                    OsStr::new("relative/tmp"),
+                    OsStr::new(""),
+                    file_path.as_os_str(),
+                ),
+            ];
+            for (mode, tmpdir, tmp, temp) in cases {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "host::tests::isolated_command_filters_stale_or_invalid_host_temp_dirs",
+                    ])
+                    .env("ERYTHRO_HOST_TMPDIR_CHILD", mode)
+                    .env("TMPDIR", tmpdir)
+                    .env("TMP", tmp)
+                    .env("TEMP", temp)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success()
+                        && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                    "mode={mode}: {out:?}"
+                );
+            }
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let mode = std::env::var("ERYTHRO_HOST_TMPDIR_CHILD").unwrap();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let empty = BTreeMap::new();
+        match mode.as_str() {
+            "live" => {
+                let live = PathBuf::from(std::env::var_os("TMPDIR").unwrap());
+                assert!(live.is_absolute() && live.is_dir());
+                let cmd = isolated_command("true", dir, &empty);
+                assert_eq!(
+                    command_env(&cmd, "TMPDIR").as_deref(),
+                    Some(live.as_os_str())
+                );
+                assert_eq!(command_env(&cmd, "TMP"), None);
+                assert_eq!(command_env(&cmd, "TEMP"), None);
+
+                // Once the directory is removed, subsequent commands drop the stale host TMPDIR.
+                fs::remove_dir_all(&live).unwrap();
+                let stale = isolated_command("true", dir, &empty);
+                assert_eq!(command_env(&stale, "TMPDIR"), None);
+
+                // Explicit caller overrides are preserved verbatim.
+                let explicit = BTreeMap::from([("TMPDIR".into(), "/explicit/missing".into())]);
+                let overridden = isolated_command("true", dir, &explicit);
+                assert_eq!(
+                    command_env(&overridden, "TMPDIR").as_deref(),
+                    Some(OsStr::new("/explicit/missing"))
+                );
+            }
+            "invalid" => {
+                let cmd = isolated_command("true", dir, &empty);
+                assert_eq!(command_env(&cmd, "TMPDIR"), None);
+                assert_eq!(command_env(&cmd, "TMP"), None);
+                assert_eq!(command_env(&cmd, "TEMP"), None);
+            }
+            other => panic!("unexpected mode: {other}"),
+        }
+    }
 }

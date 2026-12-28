@@ -2,6 +2,12 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.8.3] - 2026-12-28
+
+### Fixed
+
+- **Drop stale or invalid host `TMPDIR`/`TMP`/`TEMP` in daemon child commands**: `host::isolated_command` now checks `path.is_absolute() && path.is_dir()` before forwarding `TMPDIR`, `TMP`, or `TEMP` from the daemon's host environment into Cargo, `nextest`, `rustdoc`, `rust-analyzer`, hooks, and verification tools. If the daemon was auto-started from a shell with an ephemeral temporary directory that was later deleted, subsequent workspaces no longer fail with `ENOENT` in `tempfile` or `rustdoc`, while live persistent temp directories and explicit overrides remain preserved.
+
 ## [0.8.2] - 2026-12-28
 
 ### Fixed
