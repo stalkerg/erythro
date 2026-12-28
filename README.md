@@ -16,7 +16,7 @@ Inspired by [Blood](https://github.com/anomalyco/blood)'s sub-second feedback an
 
 ## What it saves
 
-Measured with [realistic_bench.py](benchmarks/scripts/realistic_bench.py) on `erythro` (6 crates) and `BurntSushi/ripgrep` `14.1.1` (10 crates):
+Measured with [realistic_bench.py](benchmarks/scripts/realistic_bench.py) on `erythro` `v0.5` (6-crate workspace; consolidated into a single crate in `v0.8.0`) and `BurntSushi/ripgrep` `14.1.1` (10 crates):
 
 | Task | Cargo / `rg` | `erythro` | Result |
 |---|---:|---:|---|

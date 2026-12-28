@@ -271,7 +271,13 @@ class Bench:
         names = {p["name"] for p in self.members.values()}
         self.profile = args.suite_profile
         if self.profile == "auto":
-            self.profile = "erythro" if "erythro-protocol" in names else "ripgrep" if "ripgrep" in names else "generic"
+            self.profile = (
+                "erythro"
+                if ("erythro-protocol" in names or "erythro" in names)
+                else "ripgrep"
+                if "ripgrep" in names
+                else "generic"
+            )
         self.outlines = {}
         self.guard_lock()
 

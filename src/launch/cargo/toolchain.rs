@@ -1,0 +1,255 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+use crate::backends::BackendError;
+use crate::host::isolated_command;
+use crate::protocol::{CrateInfo, TargetInfo, ToolchainIdentity};
+use serde::Deserialize;
+use tokio::process::Command;
+use tokio::sync::watch;
+
+use crate::launch::cargo::{lanes::Lease, process::Job};
+
+type Env = BTreeMap<String, String>;
+
+pub(crate) fn command(program: impl AsRef<OsStr>, root: &Path, env: &Env) -> Command {
+    isolated_command(program, root, env)
+}
+
+/// Cargo gives encoded flags precedence. Append to the effective client flags,
+/// preserving argument boundaries (e.g. a linker path containing whitespace).
+pub(crate) fn append_rustflags(env: &mut Env, extra: &[String]) {
+    if env.contains_key("CARGO_ENCODED_RUSTFLAGS") || extra.iter().any(|s| s.contains(' ')) {
+        let mut flags = env
+            .get("CARGO_ENCODED_RUSTFLAGS")
+            .cloned()
+            .unwrap_or_else(|| {
+                env.get("RUSTFLAGS")
+                    .map(|s| s.split_whitespace().collect::<Vec<_>>().join("\x1f"))
+                    .unwrap_or_default()
+            });
+        for arg in extra {
+            if !flags.is_empty() {
+                flags.push('\x1f');
+            }
+            flags.push_str(arg);
+        }
+        env.insert("CARGO_ENCODED_RUSTFLAGS".into(), flags);
+    } else {
+        let flags = env.entry("RUSTFLAGS".into()).or_default();
+        if !flags.is_empty() {
+            flags.push(' ');
+        }
+        flags.push_str(&extra.join(" "));
+    }
+}
+
+pub(crate) fn find_program(name: &str, root: &Path, env: &Env) -> Option<PathBuf> {
+    crate::host::find_program(name, Some(root), Some(env))
+}
+
+fn resolved_tool(name: &str, root: &Path, env: &Env, sysroot: &Path) -> Option<PathBuf> {
+    crate::host::resolve_rustup_tool(name, Some(root), Some(env), Some(sysroot))
+}
+
+async fn rustc(root: &Path, env: &Env, args: &[&str]) -> Result<String, BackendError> {
+    let output = command("rustc", root, env)
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| BackendError::Toolchain(format!("rustc: {e}")))?;
+    if !output.status.success() {
+        return Err(BackendError::Toolchain(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|e| BackendError::Toolchain(e.to_string()))
+}
+
+pub(crate) async fn resolve_toolchain(
+    root: &Path,
+    env: &Env,
+) -> Result<ToolchainIdentity, BackendError> {
+    let version = rustc(root, env, &["-vV"]).await?;
+    let sysroot = PathBuf::from(rustc(root, env, &["--print", "sysroot"]).await?.trim_end());
+    if sysroot.as_os_str().is_empty() {
+        return Err(BackendError::Toolchain(
+            "rustc returned an empty sysroot".into(),
+        ));
+    }
+    let field = |key: &str| {
+        version
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| BackendError::Toolchain(format!("missing {key} in rustc -vV")))
+    };
+    let tool = |name| resolved_tool(name, root, env, &sysroot);
+    let required =
+        |name| tool(name).ok_or_else(|| BackendError::Toolchain(format!("cannot locate {name}")));
+    Ok(ToolchainIdentity {
+        rustc_path: required("rustc")?,
+        cargo_path: required("cargo")?,
+        clippy_path: tool("cargo-clippy"),
+        rust_analyzer_path: tool("rust-analyzer"),
+        nextest_path: find_program("cargo-nextest", root, env),
+        rustc_version: version.lines().next().unwrap_or_default().to_owned(),
+        commit_hash: field("commit-hash:")?,
+        host: field("host:")?,
+        sysroot,
+    })
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
+    workspace_members: BTreeSet<String>,
+    #[serde(default)]
+    workspace_default_members: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    id: String,
+    name: String,
+    version: String,
+    manifest_path: String,
+    targets: Vec<Target>,
+    features: BTreeMap<String, serde::de::IgnoredAny>,
+    dependencies: Vec<Dependency>,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    name: String,
+    kind: Vec<String>,
+    src_path: String,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    name: String,
+    path: Option<PathBuf>,
+}
+
+pub(crate) struct WorkspaceMetadata {
+    pub crates: Vec<CrateInfo>,
+    pub default_members: BTreeSet<String>,
+    pub sys_dependents: BTreeSet<String>,
+}
+
+pub(crate) async fn load_metadata(
+    root: &Path,
+    env: &Env,
+    run: Option<(&mut Job, &Lease)>,
+) -> Result<WorkspaceMetadata, BackendError> {
+    let mut cmd = command("cargo", root, env);
+    cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
+    let mut standalone;
+    let job = if let Some((job, lease)) = run {
+        lease.configure(&mut cmd);
+        job
+    } else {
+        standalone = Job::new(watch::channel(false).1, None);
+        &mut standalone
+    };
+    let mut json = String::new();
+    let log = job
+        .run("metadata", &mut cmd, |line| json.push_str(line), |_| {})
+        .await?;
+    if log.exit_code != Some(0) {
+        return Err(BackendError::Execution(log.stderr_tail));
+    }
+    parse_metadata(&json)
+}
+
+fn parse_metadata(json: &str) -> Result<WorkspaceMetadata, BackendError> {
+    let mut metadata: Metadata = serde_json::from_str(json)
+        .map_err(|e| BackendError::Execution(format!("invalid cargo metadata: {e}")))?;
+    metadata
+        .packages
+        .retain(|p| metadata.workspace_members.contains(&p.id));
+    let default_members = metadata
+        .packages
+        .iter()
+        .filter(|p| metadata.workspace_default_members.contains(&p.id))
+        .map(|p| p.name.clone())
+        .collect();
+    // --no-deps identifies members by package ID but has no resolve.nodes.
+    // Match local edges by manifest path, never the dependency's rename.
+    // Keep normal, dev, optional, target-specific and build edges: any may
+    // participate in a test build, and repeated dev edges need only one visit.
+    let members: BTreeMap<_, _> = metadata
+        .packages
+        .iter()
+        .map(|p| (PathBuf::from(&p.manifest_path), p.name.clone()))
+        .collect();
+    let names: BTreeSet<_> = members.values().collect();
+    // Cargo reports the original name even for a renamed or inherited dependency.
+    // Keep this evidence separately; CrateInfo exposes workspace edges only.
+    let sys_dependents = metadata
+        .packages
+        .iter()
+        .filter(|p| p.dependencies.iter().any(|d| d.name.ends_with("-sys")))
+        .map(|p| p.name.clone())
+        .collect();
+    let mut crates: Vec<_> = metadata
+        .packages
+        .into_iter()
+        .map(|p| {
+            let dependencies: BTreeSet<_> = p
+                .dependencies
+                .into_iter()
+                .filter_map(|d| match d.path {
+                    Some(path) => members.get(&path.join("Cargo.toml")).cloned(),
+                    // A [patch] may resolve a registry name to a member; without
+                    // the resolved graph prefer an extra reverse edge to a miss.
+                    None => names.contains(&d.name).then_some(d.name),
+                })
+                .collect();
+            CrateInfo {
+                name: p.name,
+                version: p.version,
+                manifest_path: p.manifest_path,
+                features: p.features.into_keys().collect(),
+                targets: p
+                    .targets
+                    .into_iter()
+                    .map(|t| TargetInfo {
+                        name: t.name,
+                        kinds: t.kind,
+                        src_path: t.src_path,
+                    })
+                    .collect(),
+                dependencies: dependencies.into_iter().collect(),
+            }
+        })
+        .collect();
+    crates.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(WorkspaceMetadata {
+        crates,
+        default_members,
+        sys_dependents,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renamed_registry_sys_dependency_is_ffi_but_not_a_workspace_edge() {
+        let json = r#"{"workspace_members":["a","b"],"packages":[
+            {"id":"a","name":"pure","version":"1","manifest_path":"/a/Cargo.toml",
+             "targets":[],"features":{},"dependencies":[{"name":"system"}]},
+            {"id":"b","name":"bindings","version":"1","manifest_path":"/b/Cargo.toml",
+             "targets":[],"features":{},"dependencies":[{"name":"z-sys","rename":"z"}]}
+        ]}"#;
+        let meta = parse_metadata(json).unwrap();
+        assert_eq!(meta.sys_dependents, BTreeSet::from(["bindings".into()]));
+        assert!(meta.crates.iter().all(|c| c.dependencies.is_empty()));
+    }
+}

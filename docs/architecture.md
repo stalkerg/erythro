@@ -20,6 +20,17 @@ The project is inspired by the agent-oriented properties of the **Blood** langua
 - We **do not embed** `ra_ap_*` inside the main daemon process in P0 — semantic analysis is isolated in a managed child process per worktree behind a `SemanticBackend` interface.
 - We **do not write** a custom per-function codegen backend or linker. Instead we orchestrate standard ecosystem tools (`rust-analyzer`, `cargo`/`rustc`, `clippy`, `cargo-nextest`, `rust-lld`/`mold`, and optionally `cranelift`/`wild` if proven by benchmarks). Upstream Rust progress (*Incremental Systems Rethought*, `fine-grain-locking`, `shared-object-storage`) is integrated through toolchain and artifact-lane policies rather than a custom compiler backend.
 
+### Crate Packaging & Internal Module Boundaries
+
+Since `v0.8.0`, `erythro` ships as a **single binary-only Cargo package** (`erythro`, no public `lib.rs` API), replacing the six internal `0.5.x–0.7.2` crates (`erythro-{protocol,cargo,lsp,docs,daemon}` remain frozen at `0.7.2` on crates.io). Internal architectural layering is enforced by Rust module privacy and an automated import-boundary test in `src/main.rs`:
+
+- `src/protocol/` — wire types, JSON-RPC payloads, canonical hashing, diagnostic diffing.
+- `src/backends.rs` — `CargoBackend`, `SemanticBackend`, and `DocsBackend` traits plus internal execution request/result types.
+- `src/host.rs` — isolated process environment construction, host tool discovery, and filesystem-only Cargo workspace discovery.
+- `src/daemon/` — coordinator, trust store, watcher, speculative scheduler, and context/rename/docs routing (depends only on `backends`, `protocol`, `host`; cannot import concrete backends).
+- `src/launch/` — composition root wiring private child modules `cargo`, `lsp`, and `docs` into `DaemonServer` (inaccessible from `daemon` and `cli` at compile time).
+- `src/cli/` — CLI, Unix-socket client, MCP stdio server, `doctor`, `setup`, and compact/pretty projections (depends only on `protocol`, `host`, and `launch::start_daemon`).
+
 ---
 
 ## 2. Two-Layer Daemon Architecture

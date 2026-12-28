@@ -1,1 +1,0 @@
-../../../skills/erythro/SKILL.md

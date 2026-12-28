@@ -43,8 +43,8 @@ jobs:
       - name: Verify MCP server.json
         run: |
           python3 - <<'PY'
-          import json, pathlib, re
-          ws = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path("Cargo.toml").read_text(), re.M).group(1)
+          import json, pathlib, tomllib
+          ws = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"]
           s = json.loads(pathlib.Path("server.json").read_text())
           assert s["name"] == "io.github.stalkerg/erythro"
           assert len(s["description"]) <= 100
@@ -54,6 +54,19 @@ jobs:
           assert s["packages"][0]["version"] == ws
           assert "mcp-name: io.github.stalkerg/erythro" in pathlib.Path("README.md").read_text()
           PY
+
+      - name: Verify crates.io package contents
+        run: |
+          cargo package --list --locked | python3 - <<'PY'
+          import sys
+          files = [line.strip() for line in sys.stdin if line.strip()]
+          assert "skills/erythro/SKILL.md" in files, "SKILL.md missing from crate package"
+          assert "README.md" in files, "README.md missing from crate package"
+          assert "src/main.rs" in files, "src/main.rs missing from crate package"
+          forbidden = [f for f in files if f.startswith(("benchmarks/", "docs/", "tests/"))]
+          assert not forbidden, f"unexpected files in crate package: {forbidden[:10]}"
+          PY
+          cargo package --locked --offline
 
       - name: Verify benchmark fixtures
         run: |
@@ -91,8 +104,8 @@ jobs:
       - name: Verify MCP server.json
         run: |
           python3 - <<'PY'
-          import json, pathlib, re
-          ws = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path("Cargo.toml").read_text(), re.M).group(1)
+          import json, pathlib, tomllib
+          ws = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"]
           s = json.loads(pathlib.Path("server.json").read_text())
           assert s["name"] == "io.github.stalkerg/erythro"
           assert len(s["description"]) <= 100
@@ -102,6 +115,19 @@ jobs:
           assert s["packages"][0]["version"] == ws
           assert "mcp-name: io.github.stalkerg/erythro" in pathlib.Path("README.md").read_text()
           PY
+
+      - name: Verify crates.io package contents
+        run: |
+          cargo package --list --locked | python3 - <<'PY'
+          import sys
+          files = [line.strip() for line in sys.stdin if line.strip()]
+          assert "skills/erythro/SKILL.md" in files, "SKILL.md missing from crate package"
+          assert "README.md" in files, "README.md missing from crate package"
+          assert "src/main.rs" in files, "src/main.rs missing from crate package"
+          forbidden = [f for f in files if f.startswith(("benchmarks/", "docs/", "tests/"))]
+          assert not forbidden, f"unexpected files in crate package: {forbidden[:10]}"
+          PY
+          cargo package --locked --offline
 
       - name: Verify benchmark fixtures
         run: |

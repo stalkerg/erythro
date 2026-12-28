@@ -1,0 +1,530 @@
+//! Isolated per-worktree private `rust-analyzer` LSP client implementing `SemanticBackend`.
+
+mod effects;
+mod enrich;
+mod framing;
+#[cfg(test)]
+mod integration;
+mod mapping;
+mod session;
+mod source;
+mod uri;
+mod worker;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::backends::*;
+use crate::protocol::*;
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, RwLock};
+
+use source::Source;
+use worker::LspWorker;
+
+/// Configuration for `RustAnalyzerBackend`.
+#[derive(Debug, Clone)]
+pub struct LspBackendConfig {
+    pub max_workers: usize,
+    pub idle_timeout_secs: u64,
+    pub request_timeout_ms: u64,
+}
+
+impl Default for LspBackendConfig {
+    fn default() -> Self {
+        Self {
+            max_workers: 2,
+            idle_timeout_secs: 600,
+            request_timeout_ms: 10_000,
+        }
+    }
+}
+
+/// Manages one private `rust-analyzer` child process per active worktree.
+pub struct RustAnalyzerBackend {
+    pub config: LspBackendConfig,
+    workers: RwLock<HashMap<WorktreeId, Arc<LspWorker>>>,
+    // Serialize admission and eviction without holding a map lock over process I/O.
+    lifecycle: Mutex<()>,
+}
+
+impl RustAnalyzerBackend {
+    pub fn new(config: LspBackendConfig) -> Self {
+        Self {
+            config,
+            workers: RwLock::default(),
+            lifecycle: Mutex::new(()),
+        }
+    }
+
+    async fn running_worker(
+        &self,
+        id: &str,
+        root: &Path,
+    ) -> Result<Option<Arc<LspWorker>>, BackendError> {
+        let worker = self
+            .workers
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .filter(|worker| worker.state() != SemanticState::Stopped);
+        let Some(worker) = worker else {
+            return Ok(None);
+        };
+        if worker.root() != root && tokio::fs::canonicalize(root).await? != worker.root() {
+            return Err(BackendError::SemanticUnavailable(format!(
+                "worktree root mismatch for {id}"
+            )));
+        }
+        worker.touch();
+        Ok(Some(worker))
+    }
+
+    async fn worker(&self, id: &str, root: &Path) -> Result<Arc<LspWorker>, BackendError> {
+        self.running_worker(id, root)
+            .await?
+            .ok_or_else(|| BackendError::SemanticUnavailable(format!("no running worker for {id}")))
+    }
+
+    async fn ready(&self, id: &str, root: &Path) -> Result<Arc<LspWorker>, BackendError> {
+        let worker = self.worker(id, root).await?;
+        worker.wait_ready().await?;
+        Ok(worker)
+    }
+
+    async fn at_position(
+        &self,
+        id: &str,
+        root: &Path,
+        file: &Path,
+        line: u32,
+        col: u32,
+    ) -> Result<(Arc<LspWorker>, Value, Source), BackendError> {
+        if line == 0 || col == 0 {
+            return Err(BackendError::Execution(
+                "line and column must be one-based".into(),
+            ));
+        }
+        let worker = self.ready(id, root).await?;
+        let (uri, source) = worker.sync_source(file).await?;
+        let position = source
+            .to_lsp((line, col))
+            .ok_or_else(|| BackendError::Execution("position outside source".into()))?;
+        Ok((worker, position.params(&uri), source))
+    }
+
+    /// Called under `lifecycle`. Evict stopped sessions first, then the least recently used.
+    async fn victims(&self, idle_secs: u64, max_workers: usize) -> Vec<Arc<LspWorker>> {
+        self.select_victims(idle_secs, max_workers, max_workers == 0)
+            .await
+    }
+
+    // Admission can also leave zero slots (max_workers = 1). Only an explicit
+    // emergency reap may interrupt requests holding a running worker.
+    async fn select_victims(
+        &self,
+        idle_secs: u64,
+        capacity: usize,
+        force: bool,
+    ) -> Vec<Arc<LspWorker>> {
+        let mut workers = self.workers.write().await;
+        let mut ordered: Vec<_> = workers
+            .iter()
+            .map(|(id, w)| {
+                (
+                    w.state() != SemanticState::Stopped,
+                    w.last_used(),
+                    id.clone(),
+                )
+            })
+            .collect();
+        ordered.sort_unstable();
+        let mut victims = Vec::new();
+        for (running, last_used, id) in ordered {
+            if !running
+                || force
+                || (Arc::strong_count(&workers[&id]) == 1
+                    && (workers.len() > capacity
+                        || last_used.elapsed() >= Duration::from_secs(idle_secs)))
+            {
+                victims.push(workers.remove(&id).unwrap());
+            }
+        }
+        victims
+    }
+}
+
+async fn find_references(worker: &LspWorker, mut params: Value) -> Result<Value, BackendError> {
+    params["context"] = json!({"includeDeclaration":false});
+    worker.request("textDocument/references", params).await
+}
+
+#[async_trait]
+impl SemanticBackend for RustAnalyzerBackend {
+    async fn ensure_started(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        toolchain: &ToolchainIdentity,
+        env: &BTreeMap<String, String>,
+    ) -> Result<SemanticState, BackendError> {
+        if self.config.max_workers == 0 {
+            return Err(BackendError::SemanticUnavailable(
+                "semantic workers disabled".into(),
+            ));
+        }
+        let root = tokio::fs::canonicalize(root).await?;
+        let identity = canonical_hash(&(toolchain, env));
+        let _lifecycle = self.lifecycle.lock().await;
+        let previous = {
+            let mut workers = self.workers.write().await;
+            if let Some(worker) = workers.get(worktree_id)
+                && worker.state() != SemanticState::Stopped
+                && worker.root() == root
+                && worker.identity == identity
+            {
+                worker.touch();
+                return Ok(worker.state());
+            }
+            workers.remove(worktree_id)
+        };
+        if let Some(worker) = previous {
+            worker.stop().await?;
+        }
+        for worker in self
+            .select_victims(
+                self.config.idle_timeout_secs,
+                self.config.max_workers - 1,
+                false,
+            )
+            .await
+        {
+            worker.stop().await?;
+        }
+        if self.workers.read().await.len() >= self.config.max_workers {
+            return Err(BackendError::SemanticUnavailable(
+                "all semantic workers are busy".into(),
+            ));
+        }
+        let worker = LspWorker::start(
+            root,
+            toolchain,
+            env,
+            identity,
+            self.config.request_timeout_ms,
+        )
+        .await?;
+        let worker = Arc::new(worker);
+        worker.prime_library_index();
+        let state = worker.state();
+        self.workers
+            .write()
+            .await
+            .insert(worktree_id.to_owned(), worker);
+        Ok(state)
+    }
+
+    async fn state(&self, worktree_id: &str) -> SemanticState {
+        self.workers
+            .read()
+            .await
+            .get(worktree_id)
+            .map_or(SemanticState::Stopped, |w| w.state())
+    }
+
+    async fn progress(&self, worktree_id: &str) -> Option<SemanticProgress> {
+        // Status polling must not refresh the worker's idle deadline.
+        self.workers.read().await.get(worktree_id)?.progress()
+    }
+
+    async fn sync_files(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        paths: &[PathBuf],
+    ) -> Result<(), BackendError> {
+        let worker = self.worker(worktree_id, root).await?;
+        for path in paths {
+            worker.sync_changed(path).await?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_open_documents(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+    ) -> Result<(), BackendError> {
+        if let Some(worker) = self.running_worker(worktree_id, root).await? {
+            worker.refresh_open_documents().await?;
+        }
+        Ok(())
+    }
+
+    async fn file_diagnostics(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        paths: &[PathBuf],
+    ) -> Result<Vec<Diagnostic>, BackendError> {
+        let worker = self.ready(worktree_id, root).await?;
+        let mut diagnostics = Vec::new();
+        for path in paths {
+            if path.extension().is_some_and(|ext| ext == "rs") {
+                diagnostics.extend(worker.diagnostics(path).await?);
+            }
+        }
+        Ok(diagnostics)
+    }
+
+    async fn enrich_diagnostics(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        diagnostics: &mut [Diagnostic],
+    ) -> Result<(), BackendError> {
+        // L2 is authoritative. Do not even queue behind worker admission.
+        let worker = self.workers.try_read().ok().and_then(|workers| {
+            workers
+                .get(worktree_id)
+                .filter(|w| w.state() == SemanticState::Ready && w.root() == root)
+                .cloned()
+        });
+        if let Some(worker) = worker {
+            enrich::run(&worker, diagnostics).await;
+        }
+        Ok(())
+    }
+
+    async fn outline(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+    ) -> Result<Vec<SymbolItem>, BackendError> {
+        let worker = self.ready(worktree_id, root).await?;
+        let (uri, source) = worker.sync_source(file).await?;
+        let result = worker.document_symbols(&uri).await?;
+        Ok(mapping::outline(
+            &uri::display_path(worker.root(), file),
+            &result,
+            &source,
+        ))
+    }
+
+    async fn inspect_effects(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+        line: Option<u32>,
+        col: Option<u32>,
+        symbol: Option<&str>,
+    ) -> Result<EffectsInspectResponse, BackendError> {
+        let worker = self.ready(worktree_id, root).await?;
+        worker
+            .bounded(effects::inspect(&worker, file, line, col, symbol))
+            .await
+    }
+
+    async fn search_api(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        query: &str,
+        include_deps: bool,
+        limit: usize,
+    ) -> Result<Vec<SymbolItem>, BackendError> {
+        let worker = self.ready(worktree_id, root).await?;
+        let mut symbols = Vec::new();
+        // RA's '#' includes functions and methods. '*' searches the library
+        // index *instead* of the workspace, so query that index separately.
+        for prefix in ["#", "*#"] {
+            if symbols.len() == limit || (prefix.contains('*') && !include_deps) {
+                break;
+            }
+            let result = worker
+                .request(
+                    "workspace/symbol",
+                    json!({"query":format!("{prefix}{query}")}),
+                )
+                .await?;
+            symbols.extend(
+                mapping::workspace_symbols(
+                    worker.root(),
+                    &result,
+                    include_deps,
+                    limit - symbols.len(),
+                    worker.encoding,
+                )
+                .await,
+            );
+        }
+        Ok(symbols)
+    }
+
+    async fn symbol_info(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+        line: u32,
+        col: u32,
+    ) -> Result<ContextSymbolResponse, BackendError> {
+        let (worker, params, source) = self.at_position(worktree_id, root, file, line, col).await?;
+        let (hover, definition, references) = tokio::try_join!(
+            worker.request("textDocument/hover", params.clone()),
+            worker.request("textDocument/definition", params.clone()),
+            find_references(&worker, params)
+        )?;
+        let (signature, docs) = mapping::hover(&hover["contents"]);
+        Ok(ContextSymbolResponse {
+            revision_id: 0,
+            resolved: None,
+            signature,
+            docs,
+            definition: mapping::locations(worker.root(), &definition, 1, file, &source)
+                .await
+                .pop(),
+            callers_count: references.as_array().map_or(0, Vec::len),
+        })
+    }
+
+    async fn references(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+        line: u32,
+        col: u32,
+        limit: usize,
+    ) -> Result<Vec<LocationItem>, BackendError> {
+        let (worker, params, source) = self.at_position(worktree_id, root, file, line, col).await?;
+        let result = find_references(&worker, params).await?;
+        Ok(mapping::locations(worker.root(), &result, limit, file, &source).await)
+    }
+
+    async fn implementations(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+        line: u32,
+        col: u32,
+        limit: usize,
+    ) -> Result<Vec<LocationItem>, BackendError> {
+        let (worker, params, source) = self.at_position(worktree_id, root, file, line, col).await?;
+        let result = worker
+            .request("textDocument/implementation", params)
+            .await?;
+        Ok(mapping::locations(worker.root(), &result, limit, file, &source).await)
+    }
+
+    async fn expand_macro(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+        line: u32,
+        col: u32,
+    ) -> Result<ContextExpandMacroResponse, BackendError> {
+        let (worker, params, _) = self.at_position(worktree_id, root, file, line, col).await?;
+        let result = worker.request("rust-analyzer/expandMacro", params).await?;
+        Ok(ContextExpandMacroResponse {
+            revision_id: 0,
+            resolved: None,
+            name: result["name"].as_str().map(str::to_owned),
+            expanded: result["expansion"].as_str().map(str::to_owned),
+        })
+    }
+
+    async fn rename(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+        line: u32,
+        col: u32,
+        new_name: &str,
+    ) -> Result<ContextRenameResponse, BackendError> {
+        if new_name.is_empty()
+            || new_name
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(BackendError::Execution("invalid rename target".into()));
+        }
+        let (worker, mut params, source) =
+            self.at_position(worktree_id, root, file, line, col).await?;
+        let old_name = match worker
+            .optional_request("textDocument/prepareRename", params.clone())
+            .await?
+        {
+            Some(result) => mapping::prepared_name(&result, &source)?,
+            None => None,
+        };
+        params["newName"] = json!(new_name);
+        let result = worker.request("textDocument/rename", params).await?;
+        let edits = mapping::workspace_edits(worker.root(), &result, worker.encoding).await?;
+        let files_changed = edits.chunk_by(|a, b| a.file == b.file).count();
+        Ok(ContextRenameResponse {
+            revision_id: 0,
+            resolved: None,
+            old_name,
+            new_name: new_name.to_owned(),
+            applied: false,
+            files_changed,
+            edits,
+        })
+    }
+
+    async fn stop_worktree(&self, worktree_id: &str) -> Result<(), BackendError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let worker = self.workers.write().await.remove(worktree_id);
+        if let Some(worker) = worker {
+            worker.stop().await?;
+        }
+        Ok(())
+    }
+
+    async fn reap_idle(&self, idle_secs: u64, max_workers: usize) -> usize {
+        let _lifecycle = self.lifecycle.lock().await;
+        let victims = self
+            .victims(idle_secs, max_workers.min(self.config.max_workers))
+            .await;
+        let mut count = 0;
+        for worker in victims {
+            match worker.stop().await {
+                Ok(()) => count += 1,
+                Err(error) => tracing::warn!(%error, "failed to reap rust-analyzer worker"),
+            }
+        }
+        count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn progress_without_a_worker_does_not_start_one() {
+        let backend = RustAnalyzerBackend::new(LspBackendConfig::default());
+        assert_eq!(backend.progress("absent").await, None);
+        assert!(backend.workers.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn refresh_without_a_worker_does_not_require_a_workspace() {
+        let backend = RustAnalyzerBackend::new(LspBackendConfig::default());
+        backend
+            .refresh_open_documents("absent", Path::new("missing-root"))
+            .await
+            .unwrap();
+        assert!(backend.workers.read().await.is_empty());
+    }
+}

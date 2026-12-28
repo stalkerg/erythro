@@ -1,31 +1,45 @@
 [workspace]
 resolver = "3"
-members = [
-    "crates/erythro-protocol",
-    "crates/erythro-cargo",
-    "crates/erythro-lsp",
-    "crates/erythro-docs",
-    "crates/erythro-daemon",
-    "crates/erythro-cli",
-]
 exclude = [
     "benchmarks/fixtures/small-crate",
     "benchmarks/fixtures/erythro-bench-ws",
 ]
 
-[workspace.package]
-version = "0.7.2"
+[package]
+name = "erythro"
+description = "Local Rust verification and code-intelligence daemon, CLI, and MCP server for coding agents"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/stalkerg/erythro"
+readme = "README.md"
+keywords = ["rust", "cargo", "mcp", "rust-analyzer", "ai-agents"]
+categories = ["development-tools", "command-line-utilities"]
+include = [
+    "/src/**",
+    "/skills/erythro/SKILL.md",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/assets/banner.svg",
+]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+
+[[bin]]
+name = "erythro"
+path = "src/main.rs"
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
-[workspace.dependencies]
+[dependencies]
 anyhow = "1"
 async-trait = "0.1"
 blake3 = "1"
@@ -38,14 +52,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 syn = { version = "3", features = ["full", "parsing"] }
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml_edit = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 walkdir = "2"
-
-erythro-protocol = { version = "0.7.2", path = "crates/erythro-protocol" }
-erythro-cargo = { version = "0.7.2", path = "crates/erythro-cargo" }
-erythro-lsp = { version = "0.7.2", path = "crates/erythro-lsp" }
-erythro-docs = { version = "0.7.2", path = "crates/erythro-docs" }
-erythro-daemon = { version = "0.7.2", path = "crates/erythro-daemon" }

@@ -2,6 +2,18 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.8.0] - 2026-12-28
+
+### Changed
+
+- **Single binary-only Cargo crate (`erythro`)**: consolidated the six internal workspace crates (`erythro-protocol`, `erythro-cargo`, `erythro-lsp`, `erythro-docs`, `erythro-daemon`, and `erythro-cli`) into a single root binary package (`erythro`, no public `lib.rs` API). Releases now publish a single crate to `crates.io` with an explicit `package.include` allowlist (`src/**`, `skills/erythro/SKILL.md`, `README.md`, licenses, banner). The five legacy internal library crates remain frozen (not yanked) at `0.7.2`.
+- **Compile-time internal layering**: concrete Cargo, LSP, and Docs backends live as private child modules under `src/launch/{cargo,lsp,docs}`, keeping them inaccessible from `src/daemon/` and `src/cli/` at compile time while preserving `CargoBackend`, `SemanticBackend`, and `DocsBackend` trait boundaries for unit-test isolation, backed by an automated module-import architecture test and black-box `tests/cli.rs` executable tests.
+- **Dead-code & constructor cleanup**: simplified `DaemonServer::new(config, cargo, lsp, docs)`, removed `NoopDocsBackend`, removed legacy `CargoBackend::resolve_workspace_root` (superseded by filesystem-only `host::discover_cargo_workspace_root` in v0.6.0), and removed redundant `job_id` fields on internal execution results.
+
+### Fixed
+
+- **Supplemental `--doctests` on binary-only packages**: `erythro test --doctests` now inspects Cargo metadata for doctestable library targets (`lib`, `rlib`, `dylib`, `proc-macro`) among the selected packages before running the supplemental `cargo test --doc` stage, avoiding Cargo's exit-101 `no library targets found` failure on binary-only and `cdylib`-only packages while preserving the distinction between `doc_count: None` (not applicable) and `doc_count: Some(0)` (stage ran with 0 doctests).
+
 ## [0.7.2] - 2026-12-28
 
 ### Added

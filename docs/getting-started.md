@@ -36,7 +36,7 @@ erythro doctor --pretty
 ```sh
 git clone https://github.com/stalkerg/erythro.git
 cd erythro
-cargo install --path crates/erythro-cli --locked
+cargo install --path . --locked
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 erythro doctor --pretty
 ```
@@ -137,8 +137,8 @@ including manifests and generated files, by repeating `--touched PATH`.
 Paths below are relative to the workspace root.
 
 ```sh
-erythro check --retry-superseded --touched crates/erythro-cli/src/main.rs
-erythro test --mode affected --touched crates/erythro-cli/src/main.rs
+erythro check --retry-superseded --touched src/cli/mod.rs
+erythro test --mode affected --touched src/cli/mod.rs
 erythro verify discover
 ```
 
@@ -154,10 +154,10 @@ set `ERYTHRO_PREWARM_SEMANTIC=0` in the daemon's environment before it starts.
 erythro context symbol --symbol VerifyKind
 erythro context refs --symbol VerifyKind --limit 10
 erythro context impls --symbol SemanticBackend
-erythro context refs --symbol run --file crates/erythro-cli/src/main.rs
-erythro context outline crates/erythro-cli/src/main.rs
+erythro context refs --symbol run --file src/cli/mod.rs
+erythro context outline src/cli/mod.rs
 erythro context search VerifyKind
-erythro effects --symbol run crates/erythro-cli/src/main.rs
+erythro effects --symbol run src/cli/mod.rs
 ```
 
 Start with a name like `Handler` or `Config::secret`. If there are several
@@ -516,10 +516,11 @@ See the upstream setup notes for [Miri](https://github.com/rust-lang/miri),
 Proptest and Loom use harnesses and dependencies already in your project.
 
 ```sh
-erythro verify discover -p erythro-protocol
-erythro verify miri -p erythro-protocol --target check_spec_separates --timeout-ms 180000
-erythro verify sanitizer --sanitizer address -p erythro-protocol --target check_spec_separates --timeout-ms 180000
-erythro verify mutants -p erythro-protocol --file crates/erythro-protocol/src/types.rs --target scope_label --timeout-ms 300000
+# Example on the pure-Rust multi-crate fixture (packages with libc/FFI are excluded from Miri):
+erythro verify discover --root benchmarks/fixtures/erythro-bench-ws -p core
+erythro verify miri --root benchmarks/fixtures/erythro-bench-ws -p core --target scaled --timeout-ms 180000
+erythro verify sanitizer --root benchmarks/fixtures/erythro-bench-ws --sanitizer address -p core --target scaled --timeout-ms 180000
+erythro verify mutants --root benchmarks/fixtures/erythro-bench-ws -p core --file crates/core/src/lib.rs --target scaled --timeout-ms 300000
 ```
 
 Use `--sanitizer thread` for race checks. For harnesses, use the package,

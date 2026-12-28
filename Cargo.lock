@@ -207,100 +207,25 @@ dependencies = [
 
 [[package]]
 name = "erythro"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "blake3",
  "clap",
- "erythro-cargo",
- "erythro-daemon",
- "erythro-docs",
- "erythro-lsp",
- "erythro-protocol",
- "serde",
- "serde_json",
- "tokio",
- "toml_edit",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "erythro-cargo"
-version = "0.7.2"
-dependencies = [
- "anyhow",
- "async-trait",
- "blake3",
- "erythro-protocol",
  "libc",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "toml_edit",
- "tracing",
- "walkdir",
-]
-
-[[package]]
-name = "erythro-daemon"
-version = "0.7.2"
-dependencies = [
- "anyhow",
- "async-trait",
- "blake3",
- "erythro-protocol",
  "notify",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "erythro-docs"
-version = "0.7.2"
-dependencies = [
- "async-trait",
- "blake3",
- "erythro-protocol",
  "proc-macro2",
  "quote",
  "serde",
  "serde_json",
  "syn",
- "tokio",
- "tracing",
- "walkdir",
-]
-
-[[package]]
-name = "erythro-lsp"
-version = "0.7.2"
-dependencies = [
- "anyhow",
- "async-trait",
- "erythro-protocol",
- "libc",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "erythro-protocol"
-version = "0.7.2"
-dependencies = [
- "async-trait",
- "blake3",
- "serde",
- "serde_json",
  "thiserror",
  "tokio",
  "toml_edit",
+ "tracing",
+ "tracing-subscriber",
+ "walkdir",
 ]
 
 [[package]]

@@ -21,12 +21,10 @@ jobs:
       - name: Verify server.json matches workspace version and crates.io README
         run: |
           python3 - <<'PY'
-          import json, pathlib, re, time, urllib.request
+          import json, pathlib, time, tomllib, urllib.request
 
-          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
-          m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_toml, re.M)
-          assert m, "workspace version not found in Cargo.toml"
-          ws_version = m.group(1)
+          cargo_toml = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ws_version = cargo_toml["package"]["version"]
 
           server = json.loads(pathlib.Path("server.json").read_text(encoding="utf-8"))
           assert server["name"] == "io.github.stalkerg/erythro", server["name"]
