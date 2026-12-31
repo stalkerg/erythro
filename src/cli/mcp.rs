@@ -24,7 +24,7 @@ Use erythro whenever a Rust project has a Cargo.toml instead of running raw `car
 - Start with `rust_workspace { action: \"status\" }` (if `trusted: false` and the user asked to work on this repo, call `action: \"trust\"`).
 - Use `rust_check` (check/clippy, `deny_warnings: true` for `-D warnings`), `rust_test` (`mode: \"affected\"` while iterating, `mode: \"workspace\", include_doctests: true` before finishing), `rust_context` (by `symbol` name or `kind: \"batch\"`, plus `rename`/`effects`), `rust_docs` (workspace, exact `Cargo.lock` dependency APIs, and `std`), and `rust_verify` (miri/sanitizers/mutants/harnesses).
 - Pass all edited paths in `touched_paths`. Completed compile/test/verify failures return normal JSON (`isError: false`); always inspect the JSON verdict (`status`, `ok`, `complete`, `auth`).
-- If MCP tools are lazy/deferred or unavailable in a subagent, call the `erythro` CLI directly in the shell (`erythro check`, `erythro test`, `erythro context`, `erythro docs`) — it shares the same warm daemon.";
+- Prefer these MCP tools whenever `erythro` is configured (including as a deferred/lazy MCP namespace — load and call the `rust_*` tools). Fall back to the `erythro` CLI in the shell only when MCP is unavailable or for CLI-only `erythro doctor` (both share the same warm daemon).";
 
 fn tool(name: &str, description: &str, mut properties: Value, required: &[&str]) -> Value {
     properties["root"] = json!({"type": "string", "description": "Workspace root; defaults to the client workspace."});

@@ -2,6 +2,16 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.8.5] - 2026-12-31
+
+### Fixed
+
+- **Wider default client socket timeout for unbounded `tests.run` and `verify.run`**: `reply_timeout` now defaults to `600 s` (10 minutes) instead of `120 s` when `tests.run` or `verify.run` has no explicit `timeout_ms` (leaving `diagnostics.get` at `120 s` and preserving explicit `timeout_ms`/`wait_ms` clamping up to `900 s`), preventing client socket timeouts during cold builds of large crates such as Bevy while the daemon finishes compiling.
+
+### Changed
+
+- **Prefer deferred/lazy MCP tools over CLI fallback**: updated `skills/erythro/SKILL.md` and MCP `initialize` `instructions` so agents and subagents load and use deferred/lazy `erythro` MCP tools (`rust_*`) when an `erythro` MCP server is configured, falling back to the `erythro` CLI only when MCP is unavailable or for CLI-only `erythro doctor`.
+
 ## [0.8.4] - 2026-12-31
 
 ### Added

@@ -57,12 +57,17 @@ async fn connect(socket: &Path) -> io::Result<UnixStream> {
 
 fn reply_timeout(req: &RpcRequest) -> Duration {
     // Allow a cold build or analyzer startup, plus time for the daemon to
-    // return its own timeout verdict. Even an unbounded job has a socket cap.
-    let ms = req.params["wait_ms"]
+    // return its own timeout verdict. Unbounded test/verify runs get a wider
+    // default socket cap so large cold builds finish cleanly.
+    let explicit = req.params["wait_ms"]
         .as_u64()
-        .max(req.params["timeout_ms"].as_u64())
-        .unwrap_or_default();
-    Duration::from_millis(ms.saturating_add(30_000).clamp(120_000, 900_000))
+        .max(req.params["timeout_ms"].as_u64());
+    let ms = match explicit {
+        Some(ms) => ms.saturating_add(30_000).clamp(120_000, 900_000),
+        None if matches!(req.method.as_str(), "tests.run" | "verify.run") => 600_000,
+        None => 120_000,
+    };
+    Duration::from_millis(ms)
 }
 
 async fn read_reply(stream: UnixStream, budget: Duration) -> io::Result<RpcResponse> {
@@ -307,15 +312,24 @@ pub(crate) mod tests {
 
     #[test]
     fn reply_budget_adds_headroom_and_bounds_extreme_timeouts() {
-        for (params, expected_secs) in [
-            (json!({}), 120),
-            (json!({"wait_ms":10}), 120),
-            (json!({"wait_ms":150_000}), 180),
-            (json!({"timeout_ms":600_000}), 630),
-            (json!({"timeout_ms":u64::MAX}), 900),
+        for (method, params, expected_secs) in [
+            ("diagnostics.get", json!({}), 120),
+            ("diagnostics.get", json!({"wait_ms":10}), 120),
+            ("diagnostics.get", json!({"wait_ms":150_000}), 180),
+            ("tests.run", json!({}), 600),
+            ("tests.run", json!({"timeout_ms":null}), 600),
+            ("verify.run", json!({}), 600),
+            ("tests.run", json!({"timeout_ms":10}), 120),
+            ("tests.run", json!({"timeout_ms":600_000}), 630),
+            ("tests.run", json!({"timeout_ms":u64::MAX}), 900),
         ] {
-            let req = RpcRequest::new(1, "tests.run", params);
-            assert_eq!(reply_timeout(&req), Duration::from_secs(expected_secs));
+            let req = RpcRequest::new(1, method, params);
+            assert_eq!(
+                reply_timeout(&req),
+                Duration::from_secs(expected_secs),
+                "{method} {}",
+                req.params
+            );
         }
     }
 

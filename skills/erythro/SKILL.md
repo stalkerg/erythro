@@ -1,6 +1,6 @@
 ---
 name: erythro
-description: Always use erythro MCP or CLI in Rust projects (once Cargo.toml exists) instead of raw cargo check/clippy/test, rg for Rust symbols, or reading ~/.cargo/registry for dependency docs.
+description: Always use erythro MCP (load its deferred/lazy rust_* tools first when configured) or erythro CLI in Rust projects once Cargo.toml exists, instead of raw cargo check/clippy/test, rg for Rust symbols, or reading ~/.cargo/registry.
 ---
 
 # Rust work with erythro
@@ -15,8 +15,10 @@ to bash `cargo`/`rg`. Ask before trusting only if the user requested read-only i
 
 ## Routing table
 
-Use MCP or CLI for every supported operation (if MCP tools are lazy/deferred or unavailable in a subagent,
-call the `erythro` CLI directly in the shell — both share the same warm daemon). The daemon starts automatically.
+Prefer erythro MCP tools whenever an `erythro` MCP server is available — including as a deferred/lazy
+namespace (discover/load its `rust_*` tools first and call them instead of shelling out). Use the
+`erythro` CLI only when MCP tools are unavailable or for CLI-only `erythro doctor` (both share the same
+warm daemon, which starts automatically).
 Both default to compact JSON; use `full: true` / `--full` for raw results or CLI `--pretty` for humans.
 
 | Task | MCP | CLI |
