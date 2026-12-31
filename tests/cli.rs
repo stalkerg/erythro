@@ -111,6 +111,11 @@ fn mcp_initialize_and_tools_list_return_valid_jsonrpc_on_stdout() {
         lines[0]["result"]["serverInfo"]["version"],
         env!("CARGO_PKG_VERSION")
     );
+    assert!(
+        lines[0]["result"]["instructions"]
+            .as_str()
+            .is_some_and(|s| s.contains("rust_check") && s.contains("rust_docs"))
+    );
     assert_eq!(lines[1]["id"], 2);
     assert!(lines[1]["result"]["tools"].as_array().unwrap().len() >= 7);
 }

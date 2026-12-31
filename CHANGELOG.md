@@ -2,6 +2,16 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.8.4] - 2026-12-31
+
+### Added
+
+- **MCP server `instructions` in `initialize`**: `erythro mcp` now returns concise routing instructions in the standard MCP `initialize` payload so MCP clients and subagents automatically know to prefer `rust_check`, `rust_test`, `rust_context`, `rust_docs`, and `rust_verify` (or the `erythro` CLI when MCP tools are lazy/deferred) over raw `cargo check`/`clippy`/`test`, `rg` on Rust symbols, or reading `~/.cargo/registry`.
+
+### Changed
+
+- **Stronger skill discovery triggers (`skills/erythro/SKILL.md`)**: updated the skill frontmatter description and routing note to match raw `cargo check`/`clippy`/`test`, `~/.cargo/registry` dependency lookups, and direct CLI usage under lazy MCP harnesses.
+
 ## [0.8.3] - 2026-12-28
 
 ### Fixed

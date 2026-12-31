@@ -19,6 +19,13 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use crate::cli::client::{self, capture_client_context, request};
 use crate::cli::{Command, Context, DocsAction, output};
 
+const MCP_INSTRUCTIONS: &str = "\
+Use erythro whenever a Rust project has a Cargo.toml instead of running raw `cargo check`, `cargo clippy`, `cargo test`, grepping Rust symbols with `rg`, or reading `~/.cargo/registry`.
+- Start with `rust_workspace { action: \"status\" }` (if `trusted: false` and the user asked to work on this repo, call `action: \"trust\"`).
+- Use `rust_check` (check/clippy, `deny_warnings: true` for `-D warnings`), `rust_test` (`mode: \"affected\"` while iterating, `mode: \"workspace\", include_doctests: true` before finishing), `rust_context` (by `symbol` name or `kind: \"batch\"`, plus `rename`/`effects`), `rust_docs` (workspace, exact `Cargo.lock` dependency APIs, and `std`), and `rust_verify` (miri/sanitizers/mutants/harnesses).
+- Pass all edited paths in `touched_paths`. Completed compile/test/verify failures return normal JSON (`isError: false`); always inspect the JSON verdict (`status`, `ok`, `complete`, `auth`).
+- If MCP tools are lazy/deferred or unavailable in a subagent, call the `erythro` CLI directly in the shell (`erythro check`, `erythro test`, `erythro context`, `erythro docs`) — it shares the same warm daemon.";
+
 fn tool(name: &str, description: &str, mut properties: Value, required: &[&str]) -> Value {
     properties["root"] = json!({"type": "string", "description": "Workspace root; defaults to the client workspace."});
     properties["full"] = json!({"type":"boolean","default":false,"description":"Return the full daemon result instead of compact JSON."});
@@ -495,7 +502,8 @@ async fn dispatch(
             json!({
                 "protocolVersion":version,
                 "capabilities":{"tools":{}},
-                "serverInfo":{"name":"erythro","version":env!("CARGO_PKG_VERSION")}
+                "serverInfo":{"name":"erythro","version":env!("CARGO_PKG_VERSION")},
+                "instructions":MCP_INSTRUCTIONS
             })
         }
         "ping" => json!({}),
@@ -747,6 +755,19 @@ mod tests {
         assert_eq!(init["protocolVersion"], "2024-11-05");
         assert_eq!(init["serverInfo"]["name"], "erythro");
         assert_eq!(init["capabilities"], json!({"tools":{}}));
+        let instructions = init["instructions"].as_str().unwrap();
+        for needle in [
+            "Cargo.toml",
+            "rust_check",
+            "rust_test",
+            "rust_context",
+            "rust_docs",
+        ] {
+            assert!(
+                instructions.contains(needle),
+                "missing {needle} in {instructions}"
+            );
+        }
         assert!(
             handle(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
                 .await
