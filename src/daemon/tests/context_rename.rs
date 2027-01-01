@@ -763,14 +763,35 @@ async fn missing_symbols_suggest_only_nearby_workspace_items_and_never_guess() {
         .unwrap()
         .insert("Conf".into(), items);
     c.trust().await;
+    // Rename stays strictly workspace-only even when a dependency has an exact match.
+    let error = c
+        .rpc(
+            "context.rename",
+            json!({"symbol":"Conf", "new_name":"Renamed"}),
+        )
+        .await
+        .error
+        .unwrap();
+    assert!(error.message.contains("Config5"), "{error:?}");
+    assert!(!error.message.contains("Config6"), "{error:?}");
+    assert!(!error.message.contains("/deps"), "{error:?}");
+    // Read-only lookups keep workspace suggestions over fuzzy dependency hits.
+    fixture
+        .mock
+        .search_results
+        .lock()
+        .unwrap()
+        .get_mut("Conf")
+        .unwrap()[0]
+        .name = "ConfDep".into();
     let error = c
         .rpc("context.symbol", json!({"symbol":"Conf"}))
         .await
         .error
         .unwrap();
-    assert!(error.message.contains("Config5"));
-    assert!(!error.message.contains("Config6"));
-    assert!(!error.message.contains("/deps"));
+    assert!(error.message.contains("Config5"), "{error:?}");
+    assert!(!error.message.contains("Config6"), "{error:?}");
+    assert!(!error.message.contains("/deps"), "{error:?}");
     let error = c
         .rpc("context.references", json!({"file":file, "symbol":"Conf"}))
         .await
@@ -1608,5 +1629,125 @@ async fn prefix_trust_authorizes_workspaces_under_directory_and_revokes_cleanly(
         child.check(json!({})).await["status"],
         "untrusted_workspace"
     );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn external_dependency_symbols_resolve_for_readonly_navigation_but_never_rename() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    fixture.client.trust().await;
+    // Simulate two Cargo registry crates re-exporting and defining SpotLight.
+    let reg = fixture.dir.join("registry");
+    let light_dir = reg.join("bevy_light-0.20.1/src");
+    let pbr_dir = reg.join("bevy_pbr-0.20.1/src");
+    fs::create_dir_all(&light_dir).unwrap();
+    fs::create_dir_all(&pbr_dir).unwrap();
+    let def_file = light_dir.join("spot_light.rs");
+    let reexport_light = light_dir.join("lib.rs");
+    let reexport_pbr = pbr_dir.join("lib.rs");
+    fs::write(&def_file, "pub struct SpotLight;\n").unwrap();
+    fs::write(&reexport_light, "pub use spot_light::SpotLight;\n").unwrap();
+    fs::write(&reexport_pbr, "pub use bevy_light::SpotLight;\n").unwrap();
+    let def_canon = def_file.canonicalize().unwrap();
+    let def_str = def_canon.display().to_string();
+    let re_light_str = reexport_light.canonicalize().unwrap().display().to_string();
+    let re_pbr_str = reexport_pbr.canonicalize().unwrap().display().to_string();
+
+    let sym = |file: &str, line: u32, col: u32| SymbolItem {
+        name: "SpotLight".into(),
+        kind: "struct".into(),
+        file: file.into(),
+        line,
+        col,
+        container: None,
+        detail: None,
+    };
+    fixture.mock.search_results.lock().unwrap().insert(
+        "SpotLight".into(),
+        vec![
+            sym(&re_pbr_str, 1, 21),
+            sym(&re_light_str, 1, 21),
+            sym(&def_str, 1, 12),
+        ],
+    );
+    let canonical_loc = LocationItem {
+        file: def_str.clone(),
+        line: 1,
+        col: 12,
+        preview: Some("pub struct SpotLight;".into()),
+    };
+    {
+        let mut defs = fixture.mock.definitions.lock().unwrap();
+        defs.insert((re_pbr_str.clone(), 1, 21), canonical_loc.clone());
+        defs.insert((re_light_str.clone(), 1, 21), canonical_loc.clone());
+        defs.insert((def_str.clone(), 1, 12), canonical_loc.clone());
+    }
+
+    // 1. Unqualified external symbol collapses re-exports and resolves references.
+    let refs = fixture
+        .client
+        .call("context.references", json!({"symbol": "SpotLight"}))
+        .await;
+    assert_eq!(refs["resolved"]["file"], def_str);
+    assert_eq!(refs["resolved"]["line"], 1);
+    assert_eq!(refs["resolved"]["col"], 12);
+    assert!(
+        fixture
+            .mock
+            .sync
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|paths| !paths.iter().any(|p| p == &def_canon)),
+        "external dependency files must not be passed to workspace sync_files"
+    );
+
+    // 2. Qualified Cargo crate-version path matches bevy_light-0.20.1.
+    let sym_info = fixture
+        .client
+        .call("context.symbol", json!({"symbol": "bevy_light::SpotLight"}))
+        .await;
+    assert_eq!(sym_info["resolved"]["file"], def_str);
+
+    let impls = fixture
+        .client
+        .call(
+            "context.implementations",
+            json!({"symbol": "bevy_light::SpotLight"}),
+        )
+        .await;
+    assert_eq!(impls["resolved"]["file"], def_str);
+
+    // 3. Rename must NEVER resolve external dependency symbols.
+    let rename_err = fixture
+        .client
+        .rpc(
+            "context.rename",
+            json!({"symbol": "SpotLight", "new_name": "BeamLight"}),
+        )
+        .await
+        .error
+        .unwrap()
+        .message;
+    assert!(
+        rename_err.contains("not found in workspace"),
+        "{rename_err}"
+    );
+
+    // 4. Workspace definition of the same name wins over dependency symbols.
+    fixture
+        .mock
+        .search_results
+        .lock()
+        .unwrap()
+        .get_mut("SpotLight")
+        .unwrap()
+        .push(sym("src/lib.rs", 1, 1));
+    let ws_refs = fixture
+        .client
+        .call("context.references", json!({"symbol": "SpotLight"}))
+        .await;
+    assert_eq!(ws_refs["resolved"]["file"], "src/lib.rs");
+
     fixture.stop().await;
 }

@@ -8,13 +8,13 @@
     "url": "https://github.com/stalkerg/erythro",
     "source": "github"
   },
-  "version": "0.8.5",
+  "version": "0.8.6",
   "packages": [
     {
       "registryType": "cargo",
       "registryBaseUrl": "https://crates.io",
       "identifier": "erythro",
-      "version": "0.8.5",
+      "version": "0.8.6",
       "packageArguments": [
         {
           "type": "positional",

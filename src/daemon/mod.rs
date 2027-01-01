@@ -72,7 +72,7 @@ impl Default for DaemonConfig {
             prewarm_semantic: !std::env::var("ERYTHRO_PREWARM_SEMANTIC")
                 .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")),
             semantic_idle_secs: 600,
-            max_pss_mb: 16 * 1024,
+            max_pss_mb: crate::host::env_positive_u64("ERYTHRO_MAX_PSS_MB", 16 * 1024),
         }
     }
 }

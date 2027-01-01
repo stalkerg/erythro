@@ -285,6 +285,18 @@ pub trait SemanticBackend: Send + Sync {
         col: u32,
     ) -> Result<ContextSymbolResponse, BackendError>;
 
+    /// Canonical definition location (`textDocument/definition`) without scanning callers.
+    async fn definition(
+        &self,
+        _worktree_id: &str,
+        _root: &Path,
+        _file: &Path,
+        _line: u32,
+        _col: u32,
+    ) -> Result<Option<LocationItem>, BackendError> {
+        Ok(None)
+    }
+
     /// Concrete `file:line` references (`textDocument/references`).
     async fn references(
         &self,

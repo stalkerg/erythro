@@ -71,6 +71,7 @@ struct Mock {
     refreshes: AtomicUsize,
     refresh_fails: AtomicBool,
     search_results: Mutex<BTreeMap<String, Vec<SymbolItem>>>,
+    definitions: Mutex<BTreeMap<(String, u32, u32), LocationItem>>,
     outline_items: Mutex<Vec<SymbolItem>>,
     locations: Mutex<Vec<LocationItem>>,
     semantic_calls: Mutex<Vec<Value>>,
@@ -115,6 +116,7 @@ impl Default for Mock {
             refreshes: AtomicUsize::default(),
             refresh_fails: AtomicBool::default(),
             search_results: Mutex::default(),
+            definitions: Mutex::default(),
             outline_items: Mutex::default(),
             locations: Mutex::default(),
             semantic_calls: Mutex::default(),
@@ -593,15 +595,34 @@ impl SemanticBackend for Mock {
         limit: usize,
     ) -> Backend<Vec<SymbolItem>> {
         self.record(json!(["search", query, include_deps, limit]));
-        let mut items = self
+        let mut items: Vec<_> = self
             .search_results
             .lock()
             .unwrap()
             .get(query)
             .cloned()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| include_deps || !Path::new(&item.file).is_absolute())
+            .collect();
         items.truncate(limit);
         Ok(items)
+    }
+
+    async fn definition(
+        &self,
+        _: &str,
+        _: &Path,
+        file: &Path,
+        line: u32,
+        col: u32,
+    ) -> Backend<Option<LocationItem>> {
+        Ok(self
+            .definitions
+            .lock()
+            .unwrap()
+            .get(&(file.display().to_string(), line, col))
+            .cloned())
     }
 
     async fn symbol_info(

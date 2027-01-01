@@ -44,6 +44,8 @@ Both default to compact JSON; use `full: true` / `--full` for raw results or CLI
 ## Navigate and edit
 
 - **Use `rust_context` by symbol name instead of `rg` for Rust code navigation.** Reserve `rg` for raw text.
+  Read-only `symbol`, `references` and `implementations` also resolve imported dependency types (e.g.
+  `SpotLight` or `serde_json::Value`) and filter returned locations to workspace files; `rename` stays workspace-only.
   Disambiguate with `file` and optional `line` (`--file PATH --line N`); check `at` (full: `resolved`).
   Exact positions use 1-based `file`, `line`, `col`. For `truncated: true`, raise `limit` (`--limit`) before counting uses.
 - Review rename edits; write only when requested (`apply: true` / `--apply`). Check examples and doctests,

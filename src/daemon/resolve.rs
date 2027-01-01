@@ -9,11 +9,36 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::daemon::workspace::Workspace;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResolveMode {
+    ReadOnlyWithDeps,
+    WorkspaceOnly,
+    StrictRename,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub(super) struct Ambiguous {
     message: String,
     pub candidates: Vec<SymbolItem>,
+}
+
+/// Validate a read-only dependency file returned by rust-analyzer's library index.
+async fn dependency_file(file: &Path) -> Result<PathBuf> {
+    ensure!(
+        file.is_absolute() && !file.components().any(|part| part == Component::ParentDir),
+        "invalid dependency file path: {}",
+        file.display()
+    );
+    let path = tokio::fs::canonicalize(file)
+        .await
+        .with_context(|| format!("cannot resolve dependency file: {}", file.display()))?;
+    ensure!(
+        tokio::fs::metadata(&path).await?.is_file(),
+        "not a regular file: {}",
+        file.display()
+    );
+    Ok(path)
 }
 
 /// Check before passing a caller-supplied path to the scan and LSP sync barrier.
@@ -83,6 +108,25 @@ fn in_container(item: &SymbolItem, expected: &str) -> bool {
         .is_some_and(|name| ident(name.strip_prefix("impl ").unwrap_or(name)) == expected)
 }
 
+fn matches_segment(part: &str, expected: &str) -> bool {
+    if part == expected || (part.contains('-') && part.replace('-', "_") == expected) {
+        return true;
+    }
+    // Cargo registry directories are "<crate>-<semver>" (e.g. "bevy_light-0.20.1"
+    // or "proc-macro2-1.0.112"). Match the crate name prefix before "-<digits>.".
+    part.match_indices('-').any(|(idx, _)| {
+        let rest = &part[idx + 1..];
+        let Some((major, _)) = rest.split_once('.') else {
+            return false;
+        };
+        if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let stem = &part[..idx];
+        stem == expected || (stem.contains('-') && stem.replace('-', "_") == expected)
+    })
+}
+
 fn matches_prefix(item: &SymbolItem, prefix: &[&str]) -> bool {
     let Some((parent, earlier)) = prefix.split_last() else {
         return true;
@@ -96,9 +140,7 @@ fn matches_prefix(item: &SymbolItem, prefix: &[&str]) -> bool {
         .flat_map(Path::iter)
         .chain(path.file_stem())
         .filter_map(|part| part.to_str());
-    let mut component = |name: &str| {
-        parts.any(|part| part == name || (part.contains('-') && part.replace('-', "_") == name))
-    };
+    let mut component = |name: &str| parts.any(|part| matches_segment(part, name));
     earlier.iter().all(|segment| component(segment))
         && (in_container(item, parent) || component(parent))
 }
@@ -184,16 +226,22 @@ fn unique(
     symbol: &str,
     mut items: Vec<SymbolItem>,
     suggestions: &[SymbolItem],
+    searched_deps: bool,
 ) -> Result<SymbolItem> {
     let mut seen = HashSet::new();
     items.retain(|item| seen.insert((item.file.clone(), item.line, item.col)));
     if items.is_empty() {
+        let scope = if searched_deps {
+            "workspace or dependencies"
+        } else {
+            "workspace"
+        };
         let hint = if suggestions.is_empty() {
             String::new()
         } else {
             format!("; did you mean: {}?", describe(suggestions))
         };
-        bail!("symbol '{symbol}' not found in workspace{hint}");
+        bail!("symbol '{symbol}' not found in {scope}{hint}");
     }
     if items.len() > 1 {
         items.truncate(10);
@@ -218,14 +266,72 @@ fn workspace_item(item: &SymbolItem) -> bool {
     file.is_relative() && !file.components().any(|part| part == Component::ParentDir)
 }
 
+async fn dependency_matches(
+    lsp: &dyn SemanticBackend,
+    id: &str,
+    root: &Path,
+    name: &Name<'_>,
+    workspace_count: usize,
+) -> Result<(Vec<SymbolItem>, Vec<SymbolItem>)> {
+    let mut matches = Vec::new();
+    let mut suggestions = Vec::new();
+
+    // Try qualified lookup first so rust-analyzer can narrow directly to a crate/module
+    // even when the leaf name has many fuzzy hits across dependencies.
+    if !name.prefix.is_empty() {
+        let raw = lsp.search_api(id, root, name.full, true, 64).await?;
+        for item in raw.into_iter().filter(|item| !workspace_item(item)) {
+            if name.matches_leaf(&item.name) && matches_prefix(&item, &name.prefix) {
+                matches.push(item);
+            }
+        }
+    }
+
+    if matches.is_empty() {
+        // Reserve room beyond workspace hits so the '*#' library query is not starved.
+        let budget = workspace_count.saturating_add(256);
+        let raw = lsp.search_api(id, root, name.leaf, true, budget).await?;
+        for item in raw.into_iter().filter(|item| !workspace_item(item)) {
+            if name.matches_leaf(&item.name) && matches_prefix(&item, &name.prefix) {
+                matches.push(item);
+            } else if suggestions.len() < 5 {
+                suggestions.push(item);
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    matches.retain(|item| seen.insert((item.file.clone(), item.line, item.col)));
+
+    // Collapse pub-use re-export chains (e.g. bevy_pbr / bevy_light / tokio::net)
+    // onto their single canonical declaration so references/impls resolve cleanly.
+    if matches.len() <= 16 {
+        for item in &mut matches {
+            if let Ok(Some(def)) = lsp
+                .definition(id, root, Path::new(&item.file), item.line, item.col)
+                .await
+                && def.line > 0
+                && def.col > 0
+            {
+                item.file = def.file;
+                item.line = def.line;
+                item.col = def.col;
+            }
+        }
+    }
+
+    Ok((matches, suggestions))
+}
+
 pub(super) async fn workspace_position(
     lsp: &dyn SemanticBackend,
     tree: &Workspace,
     name: &Name<'_>,
-    strict_for_rename: bool,
+    mode: ResolveMode,
 ) -> Result<PositionTarget> {
     let id = &tree.id;
     let root = &tree.root;
+    let strict_for_rename = mode == ResolveMode::StrictRename;
     let truncated_error = || {
         anyhow!(
             "workspace symbol list was truncated while resolving '{}'; narrow the search with file or use file:line:col",
@@ -240,11 +346,12 @@ pub(super) async fn workspace_position(
             return Err(truncated_error());
         }
         raw.truncate(limit);
-        Ok((raw.into_iter().filter(workspace_item), truncated))
+        let raw_len = raw.len();
+        Ok((raw.into_iter().filter(workspace_item), truncated, raw_len))
     };
     let mut matches = Vec::new();
     let mut suggestions = Vec::new();
-    let (items, mut truncated) = search(name.leaf, 256).await?;
+    let (items, mut truncated, workspace_count) = search(name.leaf, 256).await?;
     for item in items {
         if name.matches_leaf(&item.name) && matches_prefix(&item, &name.prefix) {
             matches.push(item);
@@ -260,7 +367,7 @@ pub(super) async fn workspace_position(
         && let Some((container, prefix)) = name.prefix.split_last()
     {
         let mut files = HashSet::new();
-        let (parents, parents_truncated) = search(container, 64).await?;
+        let (parents, parents_truncated, _) = search(container, 64).await?;
         truncated = parents_truncated;
         for parent in parents {
             if ident(&parent.name) != *container || !matches_prefix(&parent, prefix) {
@@ -273,7 +380,7 @@ pub(super) async fn workspace_position(
             if files.len() > 5 {
                 // A single hit from a truncated search is not a unique target.
                 if !matches.is_empty() {
-                    unique(name.full, matches, &[])?;
+                    unique(name.full, matches, &[], false)?;
                 } else if truncated {
                     return Err(truncated_error());
                 }
@@ -292,12 +399,29 @@ pub(super) async fn workspace_position(
     if truncated && matches.is_empty() {
         return Err(truncated_error());
     }
-    let item = unique(name.full, matches, &suggestions)?;
-    let file = workspace_file(root, Path::new(&item.file)).await?;
-    // The workspace scan already covered Rust sources, but this file
-    // was not an explicit input to the initial LSP sync.
-    lsp.sync_files(id, root, std::slice::from_ref(&file))
-        .await?;
+
+    let mut searched_deps = false;
+    if matches.is_empty() && mode == ResolveMode::ReadOnlyWithDeps {
+        searched_deps = true;
+        let (dep_matches, dep_suggestions) =
+            dependency_matches(lsp, id, root, name, workspace_count).await?;
+        matches = dep_matches;
+        if suggestions.is_empty() {
+            suggestions = dep_suggestions;
+        }
+    }
+
+    let item = unique(name.full, matches, &suggestions, searched_deps)?;
+    let file = if workspace_item(&item) {
+        let file = workspace_file(root, Path::new(&item.file)).await?;
+        // The workspace scan already covered Rust sources, but this file
+        // was not an explicit input to the initial LSP sync.
+        lsp.sync_files(id, root, std::slice::from_ref(&file))
+            .await?;
+        file
+    } else {
+        dependency_file(Path::new(&item.file)).await?
+    };
     Ok(PositionTarget {
         file,
         line: item.line,
@@ -313,7 +437,7 @@ pub(super) async fn resolve_target(
     line: Option<u32>,
     col: Option<u32>,
     name: Option<&Name<'_>>,
-    strict_for_rename: bool,
+    mode: ResolveMode,
 ) -> Result<(PositionTarget, Option<LocationItem>)> {
     let Some(name) = name else {
         let (Some(file), Some(line), Some(col)) = (file, line, col) else {
@@ -355,7 +479,7 @@ pub(super) async fn resolve_target(
                 name.full,
                 file.display()
             );
-            let item = unique(name.full, matches, &[])?;
+            let item = unique(name.full, matches, &[], false)?;
             (
                 PositionTarget {
                     file: file.clone(),
@@ -365,10 +489,7 @@ pub(super) async fn resolve_target(
                 None,
             )
         }
-        (None, None) => (
-            workspace_position(lsp, tree, name, strict_for_rename).await?,
-            None,
-        ),
+        (None, None) => (workspace_position(lsp, tree, name, mode).await?, None),
         (None, Some(_)) => bail!("line requires file; pass a symbol alone for workspace search"),
     };
     let preview = match preview {

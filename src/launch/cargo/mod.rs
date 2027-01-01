@@ -44,7 +44,7 @@ impl Default for CargoBackendConfig {
             });
         Self {
             lanes_root: base.join("erythro").join("lanes"),
-            max_disk_mb: 32 * 1024,
+            max_disk_mb: crate::host::env_positive_u64("ERYTHRO_MAX_DISK_MB", 32 * 1024),
             lane_idle_ttl_secs: 7 * 24 * 3600,
         }
     }

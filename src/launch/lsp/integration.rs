@@ -162,6 +162,34 @@ async fn real_rust_analyzer_navigation_diagnostics_and_stop() -> Result<()> {
         deps.iter()
             .any(|s| s.name == "VecDeque" && Path::new(&s.file).is_absolute())
     );
+    let ext_vec = backend
+        .search_api(id, root, "alloc::vec::Vec", true, 5)
+        .await?
+        .into_iter()
+        .find(|s| s.name == "Vec" && Path::new(&s.file).is_absolute())
+        .context("missing alloc::vec::Vec in library index")?;
+    let ext_path = PathBuf::from(&ext_vec.file);
+    let ext_def = backend
+        .definition(id, root, &ext_path, ext_vec.line, ext_vec.col)
+        .await?
+        .context("missing definition for external Vec")?;
+    let ext_def_path = PathBuf::from(&ext_def.file);
+    let ext_refs = backend
+        .references(id, root, &ext_def_path, ext_def.line, ext_def.col, 50)
+        .await?;
+    assert!(
+        ext_refs.iter().any(|r| r.file == "crates/core/src/lib.rs"),
+        "expected workspace reference to Vec in crates/core/src/lib.rs, got {ext_refs:#?}"
+    );
+    assert!(
+        ext_refs.iter().all(|r| !Path::new(&r.file).is_absolute()),
+        "external references should filter to workspace files: {ext_refs:#?}"
+    );
+    let ext_info = backend
+        .symbol_info(id, root, &ext_def_path, ext_def.line, ext_def.col)
+        .await?;
+    assert!(ext_info.signature.is_some());
+    assert_eq!(ext_info.callers_count, ext_refs.len());
 
     let info = backend
         .symbol_info(id, root, core, function.line, function.col)

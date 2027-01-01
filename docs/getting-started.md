@@ -125,6 +125,10 @@ Revoke a prefix with `erythro trust --dir ~/projects --untrust`.
 - Default socket: `$XDG_RUNTIME_DIR/erythro.sock`, or
   `$HOME/.local/state/erythro/erythro.sock` without an XDG runtime directory.
   Override with `ERYTHRO_SOCKET` or `--socket PATH` on both clients and daemon.
+- Resource budgets in the daemon environment: `ERYTHRO_MAX_PSS_MB` (default
+  `16384`, 16 GiB RAM ceiling across the daemon + rust-analyzer tree) and
+  `ERYTHRO_MAX_DISK_MB` (default `32768`, 32 GiB LRU/TTL cache cap for
+  `~/.cache/erythro/lanes`).
 - Trust store: `${XDG_CONFIG_HOME:-$HOME/.config}/erythro/trusted.json`.
 - `erythro daemon status` pings without starting a daemon. Before upgrading,
   wait for shared jobs to finish, then use `erythro daemon stop`; the next
@@ -160,8 +164,12 @@ erythro context search VerifyKind
 erythro effects --symbol run src/cli/mod.rs
 ```
 
-Start with a name like `Handler` or `Config::secret`. If there are several
-matches, add a file (positional or `--file PATH`) and, if needed, `--line N`.
+Start with a name like `Handler`, `Config::secret`, or an external dependency
+type like `SpotLight` / `serde_json::Value` (read-only `symbol`, `references`,
+and `implementations` fall back to the rust-analyzer library index and scope
+returned references/implementations to workspace files; `rename` stays strictly
+workspace-only). If there are several matches, add a file (positional or
+`--file PATH`) and, if needed, `--line N`.
 For example, `erythro context refs --symbol secret src/config.rs --line 42`
 targets the occurrence on that line. The MCP equivalent is
 `rust_context {"kind":"references","symbol":"secret","file":"src/config.rs","line":42}`.

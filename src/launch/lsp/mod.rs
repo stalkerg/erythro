@@ -376,22 +376,47 @@ impl SemanticBackend for RustAnalyzerBackend {
         col: u32,
     ) -> Result<ContextSymbolResponse, BackendError> {
         let (worker, params, source) = self.at_position(worktree_id, root, file, line, col).await?;
+        let workspace_only = !worker.root().join(file).starts_with(worker.root());
         let (hover, definition, references) = tokio::try_join!(
             worker.request("textDocument/hover", params.clone()),
             worker.request("textDocument/definition", params.clone()),
             find_references(&worker, params)
         )?;
         let (signature, docs) = mapping::hover(&hover["contents"]);
+        let callers_count = if workspace_only {
+            mapping::targets(worker.root(), &references)
+                .filter(|target| !Path::new(&target.file).is_absolute())
+                .count()
+        } else {
+            references.as_array().map_or(0, Vec::len)
+        };
         Ok(ContextSymbolResponse {
             revision_id: 0,
             resolved: None,
             signature,
             docs,
-            definition: mapping::locations(worker.root(), &definition, 1, file, &source)
+            definition: mapping::locations(worker.root(), &definition, 1, file, &source, false)
                 .await
                 .pop(),
-            callers_count: references.as_array().map_or(0, Vec::len),
+            callers_count,
         })
+    }
+
+    async fn definition(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+        line: u32,
+        col: u32,
+    ) -> Result<Option<LocationItem>, BackendError> {
+        let (worker, params, source) = self.at_position(worktree_id, root, file, line, col).await?;
+        let definition = worker.request("textDocument/definition", params).await?;
+        Ok(
+            mapping::locations(worker.root(), &definition, 1, file, &source, false)
+                .await
+                .pop(),
+        )
     }
 
     async fn references(
@@ -404,8 +429,9 @@ impl SemanticBackend for RustAnalyzerBackend {
         limit: usize,
     ) -> Result<Vec<LocationItem>, BackendError> {
         let (worker, params, source) = self.at_position(worktree_id, root, file, line, col).await?;
+        let workspace_only = !worker.root().join(file).starts_with(worker.root());
         let result = find_references(&worker, params).await?;
-        Ok(mapping::locations(worker.root(), &result, limit, file, &source).await)
+        Ok(mapping::locations(worker.root(), &result, limit, file, &source, workspace_only).await)
     }
 
     async fn implementations(
@@ -418,10 +444,11 @@ impl SemanticBackend for RustAnalyzerBackend {
         limit: usize,
     ) -> Result<Vec<LocationItem>, BackendError> {
         let (worker, params, source) = self.at_position(worktree_id, root, file, line, col).await?;
+        let workspace_only = !worker.root().join(file).starts_with(worker.root());
         let result = worker
             .request("textDocument/implementation", params)
             .await?;
-        Ok(mapping::locations(worker.root(), &result, limit, file, &source).await)
+        Ok(mapping::locations(worker.root(), &result, limit, file, &source, workspace_only).await)
     }
 
     async fn expand_macro(

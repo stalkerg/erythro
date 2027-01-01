@@ -119,16 +119,15 @@ impl Coordinator {
         let lsp = &self.server.lsp;
         let id = &tree.id;
         let root = &tree.root;
+        let mode = match query {
+            Query::Symbol(_) | Query::References(_) | Query::Implementations(_) => {
+                resolve::ResolveMode::ReadOnlyWithDeps
+            }
+            Query::Rename(_) => resolve::ResolveMode::StrictRename,
+            _ => resolve::ResolveMode::WorkspaceOnly,
+        };
         let position = |line, col| {
-            resolve::resolve_target(
-                lsp.as_ref(),
-                tree,
-                file,
-                line,
-                col,
-                name.as_ref(),
-                matches!(query, Query::Rename(_)),
-            )
+            resolve::resolve_target(lsp.as_ref(), tree, file, line, col, name.as_ref(), mode)
         };
         Ok(match query {
             Query::Outline(_) => to_value(ContextOutlineResponse {
@@ -208,7 +207,13 @@ impl Coordinator {
                     lsp.inspect_effects(id, root, file, p.line, p.col, p.symbol.as_deref())
                         .await?
                 } else if let Some(name) = name {
-                    let at = resolve::workspace_position(lsp.as_ref(), tree, &name, false).await?;
+                    let at = resolve::workspace_position(
+                        lsp.as_ref(),
+                        tree,
+                        &name,
+                        resolve::ResolveMode::WorkspaceOnly,
+                    )
+                    .await?;
                     lsp.inspect_effects(
                         id,
                         root,

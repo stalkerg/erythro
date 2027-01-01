@@ -461,6 +461,12 @@ impl LspWorker {
             let _guard = self.sync_lock.lock().await;
             let path = self.root().join(file);
             let uri = file_uri(&path)?;
+            if !path.starts_with(self.root()) {
+                // External dependency/sysroot files are read-only; read from disk
+                // without registering them in open_documents or sending didSave.
+                let text = tokio::fs::read_to_string(&path).await?;
+                return Ok(Some((uri, Source::new(text, self.encoding))));
+            }
             let text = self.sync_document(&path, &uri, None).await?;
             Ok(text.map(|text| (uri, Source::new(text, self.encoding))))
         })

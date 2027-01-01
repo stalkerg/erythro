@@ -399,11 +399,15 @@ pub async fn locations(
     limit: usize,
     file: &Path,
     source: &Source,
+    workspace_only: bool,
 ) -> Vec<LocationItem> {
     let mut locations = Vec::new();
     let mut sources = Sources::default();
     let synced = root.join(file);
-    for target in targets(root, result).take(limit) {
+    for target in targets(root, result)
+        .filter(|target| !workspace_only || !Path::new(&target.file).is_absolute())
+        .take(limit)
+    {
         let path = root.join(&target.file);
         let source = if path == synced {
             Some(source)
@@ -598,7 +602,7 @@ mod tests {
             {"uri":absent, "range":range},
             {"uri":target, "range":edit(99,12,17)["range"]}
         ]);
-        let hits = locations(&root, &refs, 3, &path, &source).await;
+        let hits = locations(&root, &refs, 3, &path, &source, false).await;
         assert_eq!((hits[0].line, hits[0].col), (3, 12));
         assert!(hits[0].preview.as_deref().unwrap().contains("entry"));
         for hit in &hits[1..] {
@@ -612,6 +616,14 @@ mod tests {
         let result = diagnostics(&root, &path, &source, &items).await;
         let span = &result[0].related_spans[0];
         assert_eq!((span.col_start, span.col_end), (12, 17));
+        let external = file_uri(&root.parent().unwrap().join("Cargo.toml"))?;
+        let mixed = json!([
+            {"uri":external, "range":range},
+            {"uri":target, "range":range},
+        ]);
+        let ws_only = locations(&root, &mixed, 1, &path, &source, true).await;
+        assert_eq!(ws_only.len(), 1);
+        assert_eq!(ws_only[0].file, "src/launch/lsp/fixtures/positions.rs");
         Ok(())
     }
 

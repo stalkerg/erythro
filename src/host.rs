@@ -65,6 +65,17 @@ pub fn isolated_command(
     cmd
 }
 
+/// Parse a positive integer environment override (ignoring empty, zero, or non-numeric values).
+pub fn env_positive_u64(key: &str, default: u64) -> u64 {
+    parse_positive_u64(std::env::var(key).ok().as_deref(), default)
+}
+
+fn parse_positive_u64(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&value| value > 0)
+        .unwrap_or(default)
+}
+
 /// Return true if `path` exists as a regular executable file.
 pub fn is_executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
@@ -382,5 +393,16 @@ mod tests {
             }
             other => panic!("unexpected mode: {other}"),
         }
+    }
+
+    #[test]
+    fn parses_positive_u64_overrides_or_keeps_default() {
+        assert_eq!(parse_positive_u64(Some("4096"), 16_384), 4096);
+        assert_eq!(parse_positive_u64(Some(" 8192\n"), 16_384), 8192);
+        assert_eq!(parse_positive_u64(Some("0"), 16_384), 16_384);
+        assert_eq!(parse_positive_u64(Some("-1"), 16_384), 16_384);
+        assert_eq!(parse_positive_u64(Some("abc"), 16_384), 16_384);
+        assert_eq!(parse_positive_u64(Some(""), 16_384), 16_384);
+        assert_eq!(parse_positive_u64(None, 16_384), 16_384);
     }
 }

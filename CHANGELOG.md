@@ -2,6 +2,13 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.8.6] - 2027-01-01
+
+### Added
+
+- **External dependency symbol lookup in `rust_context` (`symbol`, `references`, `implementations`)**: when a symbol name (such as `SpotLight` or `serde_json::Value`) is not declared in the workspace, read-only navigation now falls back to `rust-analyzer`'s library index, matches Cargo `<crate>-<semver>` path prefixes, collapses `pub use` re-export chains onto their canonical declaration via `textDocument/definition`, reads external files without polluting workspace `open_documents`, and filters returned `references`, `implementations`, and `callers_count` to workspace files before applying `limit`. Workspace definitions always take precedence, and `rename` / `effects` / `expand_macro` remain strictly workspace-only.
+- **Configurable daemon RAM and disk cache budgets**: added `ERYTHRO_MAX_PSS_MB` (default `16384`, 16 GiB) and `ERYTHRO_MAX_DISK_MB` (default `32768`, 32 GiB) environment variable overrides for the daemon's PSS ceiling and artifact lane LRU/TTL garbage collector.
+
 ## [0.8.5] - 2026-12-31
 
 ### Fixed
