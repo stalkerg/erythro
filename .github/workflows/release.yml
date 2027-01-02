@@ -67,7 +67,7 @@ jobs:
           STAGE="dist/${NAME}"
           mkdir -p "${STAGE}/skills/erythro"
           cp target/release/erythro "${STAGE}/"
-          cp README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "${STAGE}/"
+          cp README.md LICENSE CHANGELOG.md "${STAGE}/"
           cp skills/erythro/SKILL.md "${STAGE}/skills/erythro/"
           chmod +x "${STAGE}/erythro"
           "${STAGE}/erythro" --version

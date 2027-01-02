@@ -141,6 +141,6 @@ erythro test --mode workspace --doctests
 [Getting started](docs/getting-started.md) · [Architecture](docs/architecture.md) ·
 [Realistic benchmarks](docs/realistic-benchmarks.md) · [Baseline benchmarks](docs/benchmarks.md) · [Changelog](CHANGELOG.md) · [Agent skill](skills/erythro/SKILL.md)
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+Licensed under the [MIT License](LICENSE).
 
 MCP Registry: `mcp-name: io.github.stalkerg/erythro`
