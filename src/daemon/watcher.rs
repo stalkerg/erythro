@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use crate::protocol::ClientContext;
+use crate::protocol::{
+    CheckCommand, CheckLevel, ClientContext, DiagnosticsGetParams, LockfileMode, TargetKindScope,
+};
 use anyhow::Result;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::watch;
@@ -146,13 +148,108 @@ impl Changes {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SpeculativeCheck {
+    pub command: Option<CheckCommand>,
+    pub target_kinds: Option<TargetKindScope>,
+    pub all_targets: bool,
+    pub target_triple: Option<String>,
+    pub features: Vec<String>,
+    pub all_features: bool,
+    pub no_default_features: bool,
+    pub deny_warnings: bool,
+}
+
+struct WatchState {
+    client: ClientContext,
+    speculative_check: SpeculativeCheck,
+    generation: u64,
+}
+
 pub(crate) struct Watching {
     _watcher: RecommendedWatcher,
     task: JoinHandle<()>,
-    pub client: Mutex<ClientContext>,
+    state: Mutex<WatchState>,
 }
 
 impl Watching {
+    pub fn update_client(&self, ctx: &ClientContext) {
+        let mut state = self.state.lock().unwrap();
+        if state.client.env != ctx.env || state.client.cwd != ctx.cwd {
+            state.speculative_check = SpeculativeCheck::default();
+            state.generation = state.generation.wrapping_add(1);
+        }
+        state.client = ctx.clone();
+    }
+
+    /// Run `admit` atomically under the WatchState lock only while `expected` generation still holds.
+    pub fn admit_if_generation<T>(
+        &self,
+        expected: u64,
+        admit: impl FnOnce() -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let state = self.state.lock().unwrap();
+        if state.generation != expected {
+            return Ok(None);
+        }
+        admit()
+    }
+
+    /// Run explicit scheduler admission and update the speculative template atomically under WatchState.
+    pub fn admit_and_record<T>(
+        &self,
+        p: &DiagnosticsGetParams,
+        admit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let mut state = self.state.lock().unwrap();
+        let ticket = admit()?;
+        if p.min_level != Some(CheckLevel::L1)
+            && p.packages.is_empty()
+            && p.workspace != Some(false)
+            && p.lockfile_mode.unwrap_or_default() == LockfileMode::Locked
+            && state.client.env == p.ctx.env
+            && state.client.cwd == p.ctx.cwd
+        {
+            let next = SpeculativeCheck {
+                command: p.command,
+                target_kinds: p.target_kinds,
+                all_targets: p.all_targets,
+                target_triple: p.target_triple.clone(),
+                features: p.features.clone(),
+                all_features: p.all_features,
+                no_default_features: p.no_default_features,
+                deny_warnings: p.deny_warnings,
+            };
+            if state.speculative_check != next {
+                state.speculative_check = next;
+                state.generation = state.generation.wrapping_add(1);
+            }
+        }
+        Ok(ticket)
+    }
+
+    pub fn speculative_params(&self) -> (u64, DiagnosticsGetParams) {
+        let state = self.state.lock().unwrap();
+        let template = &state.speculative_check;
+        (
+            state.generation,
+            DiagnosticsGetParams {
+                ctx: state.client.clone(),
+                command: template.command,
+                workspace: Some(true),
+                target_kinds: template.target_kinds,
+                all_targets: template.all_targets,
+                target_triple: template.target_triple.clone(),
+                features: template.features.clone(),
+                all_features: template.all_features,
+                no_default_features: template.no_default_features,
+                deny_warnings: template.deny_warnings,
+                lockfile_mode: Some(LockfileMode::Locked),
+                ..Default::default()
+            },
+        )
+    }
+
     pub async fn start<F, Fut>(
         root: PathBuf,
         changes: Arc<Changes>,
@@ -203,7 +300,11 @@ impl Watching {
         Ok(Self {
             _watcher: watcher,
             task,
-            client: Mutex::new(client),
+            state: Mutex::new(WatchState {
+                client,
+                speculative_check: SpeculativeCheck::default(),
+                generation: 0,
+            }),
         })
     }
 }
@@ -281,4 +382,76 @@ fn is_directory_hint(path: &Path) -> bool {
 #[cfg(not(target_os = "macos"))]
 fn is_directory_hint(_path: &Path) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn admit_if_generation_never_executes_closure_when_generation_is_stale() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf();
+        let changes = Arc::new(Changes::new());
+        let watch = Watching::start(
+            dir,
+            changes,
+            ClientContext::default(),
+            Duration::from_secs(60),
+            |_| async {},
+        )
+        .await
+        .unwrap();
+        let (gen0, _) = watch.speculative_params();
+
+        // Recording a workspace clippy template bumps generation atomically with admission.
+        let strict = DiagnosticsGetParams {
+            command: Some(CheckCommand::Clippy),
+            deny_warnings: true,
+            ..Default::default()
+        };
+        let admitted = watch.admit_and_record(&strict, || Ok(42)).unwrap();
+        assert_eq!(admitted, 42);
+        let (gen1, params1) = watch.speculative_params();
+        assert_ne!(gen0, gen1);
+        assert_eq!(params1.command, Some(CheckCommand::Clippy));
+        assert!(params1.deny_warnings);
+
+        // Stale gen0 must NOT execute the admission closure at all.
+        let mut ran = false;
+        let dropped = watch
+            .admit_if_generation(gen0, || {
+                ran = true;
+                Ok(Some(()))
+            })
+            .unwrap();
+        assert!(dropped.is_none());
+        assert!(
+            !ran,
+            "stale generation must never execute admission closure"
+        );
+
+        // Changing client env resets template and invalidates gen1.
+        watch.update_client(&ClientContext {
+            env: BTreeMap::from([("RUSTFLAGS".into(), "-C opt-level=1".into())]),
+            ..Default::default()
+        });
+        let (gen2, params2) = watch.speculative_params();
+        assert_ne!(gen1, gen2);
+        assert_eq!(params2.command, None);
+        assert!(!params2.deny_warnings);
+
+        let mut ran_after_env = false;
+        let dropped2 = watch
+            .admit_if_generation(gen1, || {
+                ran_after_env = true;
+                Ok(Some(()))
+            })
+            .unwrap();
+        assert!(dropped2.is_none());
+        assert!(
+            !ran_after_env,
+            "generation invalidated by env change must never execute admission closure"
+        );
+    }
 }

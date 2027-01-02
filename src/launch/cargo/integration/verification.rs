@@ -80,9 +80,17 @@ async fn cargo_tools_and_hooks_do_not_inherit_daemon_secrets() -> Result<()> {
         .await?;
     assert_eq!(verify.status, VerifyStatus::Passed, "{:?}", verify.log);
     let events = s.root.join("events");
+    let lines: Vec<_> = fs::read_to_string(&events)?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    let mut probe = lines[..2].to_vec();
+    probe.sort();
+    assert_eq!(probe, ["--print:unset", "-vV:unset"]);
     assert_eq!(
-        fs::read_to_string(&events)?,
-        "-vV:unset\n--print:unset\ncheck:unset\ncheck:client\nrun:unset\n+nightly:unset\n"
+        lines[2..],
+        ["check:unset", "check:client", "run:unset", "+nightly:unset"]
     );
 
     for (project, client, expected) in [

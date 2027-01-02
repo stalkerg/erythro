@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use crate::backends::BackendError;
+use crate::backends::{BackendError, DocumentGuard};
 use crate::protocol::{
     EffectCompleteness as Flag, EffectSource, EffectTag as Tag, EffectsInspectResponse,
     SemanticState,
@@ -541,16 +541,55 @@ fn select<'d>(
         .ok_or_else(|| BackendError::Execution("no matching item in file".into()))
 }
 
+struct CalleeRecheck {
+    caller_path: PathBuf,
+    caller_generation: Option<u64>,
+    def_params: serde_json::Value,
+}
+
+struct QueueEntry {
+    path: PathBuf,
+    position: Option<LspPosition>,
+    guard: Option<DocumentGuard>,
+    recheck: Option<CalleeRecheck>,
+    depth: usize,
+}
+
+fn validate_doc_guard(doc: &Document, expected: &DocumentGuard) -> Result<(), BackendError> {
+    if let Some(expected_gen) = expected.generation
+        && doc.generation != Some(expected_gen)
+    {
+        return Err(BackendError::Execution(
+            crate::launch::lsp::worker::STALE_DOCUMENT_ERROR.into(),
+        ));
+    }
+    if let Some(expected_digest) = expected.digest.as_deref()
+        && doc.digest.as_deref() != Some(expected_digest)
+    {
+        return Err(BackendError::Execution(
+            crate::launch::lsp::worker::STALE_DOCUMENT_ERROR.into(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Walk {
     seen: HashSet<(PathBuf, Option<LspPosition>)>,
-    queue: VecDeque<(PathBuf, Option<LspPosition>, usize)>,
+    queue: VecDeque<QueueEntry>,
     lookups: usize,
     footprint: Footprint,
 }
 
 impl Walk {
-    fn enqueue(&mut self, path: PathBuf, point: Option<LspPosition>, depth: usize) {
+    fn enqueue(
+        &mut self,
+        path: PathBuf,
+        point: Option<LspPosition>,
+        guard: Option<DocumentGuard>,
+        recheck: Option<CalleeRecheck>,
+        depth: usize,
+    ) {
         let key = (path, point);
         if self.seen.contains(&key) || self.seen.contains(&(key.0.clone(), None)) {
             return;
@@ -560,7 +599,13 @@ impl Walk {
             return;
         }
         self.seen.insert(key.clone());
-        self.queue.push_back((key.0, point, depth));
+        self.queue.push_back(QueueEntry {
+            path: key.0,
+            position: point,
+            guard,
+            recheck,
+            depth,
+        });
     }
 
     fn reserve_lookup(&mut self) -> bool {
@@ -579,6 +624,7 @@ pub async fn inspect(
     line: Option<u32>,
     col: Option<u32>,
     symbol: Option<&str>,
+    guard: Option<&DocumentGuard>,
 ) -> Result<EffectsInspectResponse, BackendError> {
     let ws = Workspace::load(worker).await?;
     let path = ws.member(file).await?.ok_or_else(|| {
@@ -586,16 +632,73 @@ pub async fn inspect(
     })?;
     let mut docs = Documents::new(8 * 1024 * 1024);
     let doc = docs.get(worker, &path).await?;
+    if let Some(expected) = guard {
+        validate_doc_guard(&doc, expected)?;
+    }
     let item = select(&doc, line, col, symbol)?;
     let target = item.map_or_else(|| display_path(worker.root(), &path), |it| it.name.clone());
+    let initial_guard = doc.generation.map(|g| DocumentGuard {
+        digest: doc.digest.clone(),
+        generation: Some(g),
+    });
     let mut walk = Walk::default();
-    walk.enqueue(path, item.map(|i| i.name_at), 0);
-    while let Some((path, position, depth)) = walk.queue.pop_front() {
-        let Ok(doc) = docs.get(worker, &path).await else {
-            // The initial document is already cached. A callee may have disappeared.
-            walk.footprint.flags.insert(Flag::UnresolvedCall);
-            continue;
+    walk.enqueue(path, item.map(|i| i.name_at), initial_guard, None, 0);
+    while let Some(entry) = walk.queue.pop_front() {
+        let QueueEntry {
+            path,
+            position,
+            guard: entry_guard,
+            recheck,
+            depth,
+        } = entry;
+        let doc = match docs.get(worker, &path).await {
+            Ok(doc) => doc,
+            Err(BackendError::Execution(msg))
+                if msg == crate::launch::lsp::worker::STALE_DOCUMENT_ERROR =>
+            {
+                return Err(BackendError::Execution(msg));
+            }
+            Err(_) => {
+                // The initial document is already cached. A callee may have disappeared.
+                walk.footprint.flags.insert(Flag::UnresolvedCall);
+                continue;
+            }
         };
+        if let Some(expected) = entry_guard.as_ref() {
+            validate_doc_guard(&doc, expected)?;
+        }
+        if let (Some(expected_point), Some(recheck)) = (position, recheck) {
+            // Callee file was unopened (or first-opened concurrently) when textDocument/definition
+            // ran. Charge the confirmation against the lookup budget, re-confirm the definition
+            // edge now that docs.get has synchronized the callee, and revalidate the callee
+            // generation after the confirmation returns before consuming its cached body.
+            if !walk.reserve_lookup() {
+                walk.footprint.flags.insert(Flag::UnresolvedCall);
+                continue;
+            }
+            let caller_guard = recheck
+                .caller_generation
+                .map(|g| (recheck.caller_path.as_path(), g));
+            let confirmed = worker
+                .request_for_document("textDocument/definition", recheck.def_params, caller_guard)
+                .await?;
+            let confirmed_target = mapping::targets(worker.root(), &confirmed).next();
+            let matches_edge = if let Some(loc) = confirmed_target {
+                let target_path = Path::new(&loc.file);
+                if target_path.is_absolute() || loc.position != expected_point {
+                    false
+                } else {
+                    matches!(ws.member(target_path).await, Ok(Some(member)) if member == path)
+                }
+            } else {
+                false
+            };
+            if worker.document_generation(&doc.path) != doc.generation || !matches_edge {
+                return Err(BackendError::Execution(
+                    crate::launch::lsp::worker::STALE_DOCUMENT_ERROR.into(),
+                ));
+            }
+        }
         let file = display_path(worker.root(), &path);
         let (body, start) = if let Some(point) = position {
             let Some(item) = doc.items.iter().find(|i| i.name_at == point) else {
@@ -625,11 +728,22 @@ pub async fn inspect(
                 walk.footprint.external(&file, &call, None);
                 continue;
             };
-            let target = worker
-                .request("textDocument/definition", position.params(&doc.uri))
+            let guard = doc.generation.map(|g| (doc.path.as_path(), g));
+            let def_params = position.params(&doc.uri);
+            let def_watermark = worker.session_watermark();
+            let result = match worker
+                .request_for_document("textDocument/definition", def_params.clone(), guard)
                 .await
-                .ok()
-                .and_then(|result| mapping::targets(worker.root(), &result).next());
+            {
+                Ok(result) => Some(result),
+                Err(BackendError::Execution(msg))
+                    if msg == crate::launch::lsp::worker::STALE_DOCUMENT_ERROR =>
+                {
+                    return Err(BackendError::Execution(msg));
+                }
+                Err(_) => None,
+            };
+            let target = result.and_then(|result| mapping::targets(worker.root(), &result).next());
             let Some(loc) = target else {
                 walk.footprint.external(&file, &call, None);
                 continue;
@@ -640,7 +754,27 @@ pub async fn inspect(
                 continue;
             }
             match ws.member(definition).await {
-                Ok(Some(member)) => walk.enqueue(member, Some(loc.position), depth + 1),
+                Ok(Some(member)) => {
+                    let callee_snap = worker.document_snapshot(&member);
+                    let after_watermark = worker.session_watermark();
+                    let newly_opened = callee_snap.as_ref().is_some_and(|snap| {
+                        snap.generation
+                            .is_some_and(|g| g >= def_watermark.open_generation)
+                    });
+                    if newly_opened
+                        && after_watermark.edit_generation != def_watermark.edit_generation
+                    {
+                        return Err(BackendError::Execution(
+                            crate::launch::lsp::worker::STALE_DOCUMENT_ERROR.into(),
+                        ));
+                    }
+                    let recheck = (callee_snap.is_none() || newly_opened).then(|| CalleeRecheck {
+                        caller_path: doc.path.clone(),
+                        caller_generation: doc.generation,
+                        def_params,
+                    });
+                    walk.enqueue(member, Some(loc.position), callee_snap, recheck, depth + 1);
+                }
                 Ok(None) => walk.footprint.external(&file, &call, Some(&loc.file)),
                 Err(_) => walk.footprint.external(&file, &call, None),
             }
@@ -858,9 +992,10 @@ mod tests {
             line: 0,
             character: 3,
         });
-        walk.enqueue(a.into(), name, 0);
+        walk.enqueue(a.into(), name, None, None, 0);
         let mut visits = 0;
-        while let Some((file, _, depth)) = walk.queue.pop_front() {
+        while let Some(entry) = walk.queue.pop_front() {
+            let (file, depth) = (entry.path, entry.depth);
             visits += 1;
             let body = if file == a {
                 "fn start() { helper(); }"
@@ -873,7 +1008,7 @@ mod tests {
                     "start" => a,
                     _ => panic!("unexpected call"),
                 };
-                walk.enqueue(target.into(), name, depth + 1);
+                walk.enqueue(target.into(), name, None, None, depth + 1);
             }
         }
         assert_eq!(visits, 2);
@@ -898,6 +1033,8 @@ mod tests {
                         line: i,
                         character: 0,
                     }),
+                    None,
+                    None,
                     depth,
                 );
             }

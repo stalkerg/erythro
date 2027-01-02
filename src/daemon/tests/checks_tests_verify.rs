@@ -964,3 +964,164 @@ async fn slow_enrichment_times_out_without_losing_the_authoritative_error() {
     assert!(result["diagnostics"][0]["semantic_context"].is_null());
     fixture.stop().await;
 }
+
+#[tokio::test]
+async fn speculative_check_adapts_to_last_explicit_workspace_spec_and_resets_safely() {
+    let mut fixture = Fixture::launch(40).await;
+    let c = &fixture.client;
+    c.trust().await;
+
+    // 1. Explicit workspace-scoped locked strict clippy becomes the speculative template.
+    let strict_params = json!({
+        "command": "clippy",
+        "all_targets": true,
+        "deny_warnings": true,
+        "features": ["extra"],
+    });
+    let explicit = c.check(strict_params.clone()).await;
+    assert_eq!(explicit["status"], "ok");
+    assert_eq!(fixture.mock.checks(), 1);
+
+    // Non-workspace, L1, or Unlocked requests must NOT overwrite the speculative template.
+    c.check(json!({
+        "command": "check",
+        "packages": ["subcrate"],
+        "features": ["pkg_only"],
+    }))
+    .await;
+    c.check(json!({
+        "command": "check",
+        "workspace": false,
+    }))
+    .await;
+    c.check(json!({
+        "command": "check",
+        "lockfile_mode": "unlocked",
+    }))
+    .await;
+    c.check(json!({
+        "command": "check",
+        "min_level": "L1",
+    }))
+    .await;
+    assert_eq!(fixture.mock.checks(), 4);
+
+    // 2. Subsequent edit triggers speculation matching the strict workspace clippy spec.
+    c.edit("fn adapted_speculation() {}");
+    eventually(|| fixture.mock.checks() == 5).await;
+    c.idle().await;
+    let spec_run = fixture.mock.checks.lock().unwrap().last().unwrap().clone();
+    assert_eq!(spec_run.spec.command, CheckCommand::Clippy);
+    assert_eq!(spec_run.spec.target_kinds, TargetKindScope::AllTargets);
+    assert_eq!(spec_run.spec.features, vec!["extra"]);
+    assert_eq!(spec_run.spec.compiler_flags, vec!["-Dwarnings"]);
+    assert!(spec_run.spec.workspace && spec_run.spec.packages.is_empty());
+    assert_eq!(spec_run.spec.lockfile_mode, LockfileMode::Locked);
+
+    // Explicit pull with the same strict clippy params hits the speculative cache!
+    let cached = c.check(strict_params).await;
+    assert_eq!(cached["status"], "ok");
+    assert_eq!(cached["from_cache"], true);
+    assert_eq!(fixture.mock.checks(), 5);
+
+    // 3. Changing client env on a pull resets the speculative template back to default check.
+    let env_changed = c
+        .call(
+            "context.outline",
+            json!({"path": "src/lib.rs", "env": {"RUSTFLAGS": "-C debuginfo=0"}}),
+        )
+        .await;
+    assert!(env_changed["items"].is_array());
+    c.edit("fn reset_after_env_change() {}");
+    eventually(|| fixture.mock.checks() == 6).await;
+    c.idle().await;
+    let reset_run = fixture.mock.checks.lock().unwrap().last().unwrap().clone();
+    assert_eq!(reset_run.spec.command, CheckCommand::Check);
+    assert_eq!(reset_run.spec.target_kinds, TargetKindScope::Default);
+    assert!(reset_run.spec.features.is_empty());
+    assert!(reset_run.spec.compiler_flags.is_empty());
+    assert_eq!(
+        reset_run.env.get("RUSTFLAGS").map(String::as_str),
+        Some("-C debuginfo=0")
+    );
+
+    // 4. Revoking and re-granting trust with the SAME env starts with a clean default template.
+    c.check(json!({
+        "command": "clippy",
+        "deny_warnings": true,
+        "env": {"RUSTFLAGS": "-C debuginfo=0"},
+    }))
+    .await;
+    assert_eq!(fixture.mock.checks(), 7);
+    c.call("workspace.trust", json!({"trusted": false})).await;
+    assert_eq!(
+        c.call(
+            "workspace.trust",
+            json!({"trusted": true, "env": {"RUSTFLAGS": "-C debuginfo=0"}})
+        )
+        .await["trusted"],
+        true
+    );
+    c.edit("fn reset_after_revoke() {}");
+    eventually(|| fixture.mock.checks() == 8).await;
+    c.idle().await;
+    let post_revoke = fixture.mock.checks.lock().unwrap().last().unwrap().clone();
+    assert_eq!(post_revoke.spec.command, CheckCommand::Check);
+    assert!(post_revoke.spec.compiler_flags.is_empty());
+    assert_eq!(
+        post_revoke.env.get("RUSTFLAGS").map(String::as_str),
+        Some("-C debuginfo=0")
+    );
+
+    // 5. Concurrent overview changing env while speculation is paused in resolve_toolchain
+    // must drop the obsolete speculative clippy job before admission.
+    c.check(json!({
+        "command": "clippy",
+        "deny_warnings": true,
+        "env": {"RUSTFLAGS": "-C debuginfo=0"},
+    }))
+    .await;
+    assert_eq!(fixture.mock.checks(), 9);
+    fixture.mock.toolchain_hold.send_replace(true);
+    c.edit("fn paused_speculation() {}");
+    let mut waiting = fixture.mock.toolchain_waiting.subscribe();
+    timeout(DEADLINE, waiting.wait_for(|&n| n >= 1))
+        .await
+        .unwrap()
+        .unwrap();
+    // Change client env via workspace.overview (does not cancel debounce ticket on its own),
+    // bumping WatchState.generation while speculation is paused.
+    let overview = c.start(
+        "workspace.overview",
+        json!({"env": {"RUSTFLAGS": "-C opt-level=1"}}),
+    );
+    // Wait until overview also reaches resolve_toolchain (after update_client ran).
+    timeout(DEADLINE, waiting.wait_for(|&n| n >= 2))
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.mock.toolchain_hold.send_replace(false);
+    let ov = overview.await.unwrap();
+    assert!(ov.error.is_none(), "{:?}", ov.error);
+    // Deterministic barrier: Watching's debounce task runs speculate(ticket1).await
+    // to completion before dequeuing a subsequent edit. Triggering one more edit and
+    // waiting for exactly one new check proves ticket1 was dropped (never admitted)
+    // and only ticket2's post-reset default check with opt-level=1 ran.
+    c.edit("fn after_overview_reset() {}");
+    eventually(|| fixture.mock.checks() == 10).await;
+    c.idle().await;
+    assert_eq!(
+        fixture.mock.checks(),
+        10,
+        "obsolete speculative clippy check must not be submitted after env/generation change"
+    );
+    let after_ov = fixture.mock.checks.lock().unwrap().last().unwrap().clone();
+    assert_eq!(after_ov.spec.command, CheckCommand::Check);
+    assert!(after_ov.spec.compiler_flags.is_empty());
+    assert_eq!(
+        after_ov.env.get("RUSTFLAGS").map(String::as_str),
+        Some("-C opt-level=1")
+    );
+
+    fixture.stop().await;
+}

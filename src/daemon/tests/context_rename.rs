@@ -140,19 +140,32 @@ async fn context_batch_shares_one_barrier_and_matches_single_queries_in_order() 
     let paths = [vec![PathBuf::from(file), PathBuf::from(other)]];
     assert_eq!(*mock.scans.lock().unwrap(), paths);
     assert_eq!(*mock.sync.lock().unwrap(), paths);
-    assert_eq!(
-        mock.take_semantic_calls(),
-        [
-            json!(["outline", file]),
-            json!(["search", "old", true, 3]),
-            json!(["outline", file]),
-            json!(["symbol", file, 1, 4]),
-            json!(["references", file, 1, 4, 3]),
-            json!(["implementations", other, 1, 4, 51]),
-            json!(["expand_macro", file, 1, 4]),
-            json!(["effects", file, null, null, null]),
-        ]
-    );
+    let calls = mock.take_semantic_calls();
+    let expected = [
+        json!(["outline", file]),
+        json!(["search", "old", true, 3]),
+        json!(["outline", file]),
+        json!(["symbol", file, 1, 4]),
+        json!(["references", file, 1, 4, 3]),
+        json!(["implementations", other, 1, 4, 51]),
+        json!(["expand_macro", file, 1, 4]),
+        json!(["effects", file, null, null, null]),
+    ];
+    let mut actual_sorted: Vec<_> = calls.iter().map(Value::to_string).collect();
+    let mut expected_sorted: Vec<_> = expected.iter().map(Value::to_string).collect();
+    actual_sorted.sort();
+    expected_sorted.sort();
+    assert_eq!(actual_sorted, expected_sorted);
+    // Slot 2 resolves `symbol` via `outline` before calling `symbol_info`.
+    let first_outline = calls
+        .iter()
+        .position(|call| call == &json!(["outline", file]))
+        .unwrap();
+    let symbol_call = calls
+        .iter()
+        .position(|call| call == &json!(["symbol", file, 1, 4]))
+        .unwrap();
+    assert!(first_outline < symbol_call);
 
     let targets = [
         alias,
@@ -1678,9 +1691,12 @@ async fn external_dependency_symbols_resolve_for_readonly_navigation_but_never_r
     };
     {
         let mut defs = fixture.mock.definitions.lock().unwrap();
-        defs.insert((re_pbr_str.clone(), 1, 21), canonical_loc.clone());
-        defs.insert((re_light_str.clone(), 1, 21), canonical_loc.clone());
-        defs.insert((def_str.clone(), 1, 12), canonical_loc.clone());
+        defs.insert((re_pbr_str.clone(), 1, 21), Ok(Some(canonical_loc.clone())));
+        defs.insert(
+            (re_light_str.clone(), 1, 21),
+            Ok(Some(canonical_loc.clone())),
+        );
+        defs.insert((def_str.clone(), 1, 12), Ok(Some(canonical_loc.clone())));
     }
 
     // 1. Unqualified external symbol collapses re-exports and resolves references.
@@ -1748,6 +1764,720 @@ async fn external_dependency_symbols_resolve_for_readonly_navigation_but_never_r
         .call("context.references", json!({"symbol": "SpotLight"}))
         .await;
     assert_eq!(ws_refs["resolved"]["file"], "src/lib.rs");
+
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn context_batch_and_dependency_definitions_run_bounded_and_preserve_order() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let mock = &fixture.mock;
+    c.trust().await;
+    for i in 0..6 {
+        let rel = format!("src/mod_{i}.rs");
+        fs::write(c.root.join(&rel), format!("pub fn f{i}() {{}}\n")).unwrap();
+        mock.outline_items.lock().unwrap().push(symbol_item(
+            "function",
+            &format!("f{i}"),
+            &rel,
+            1,
+            8,
+        ));
+    }
+
+    // 1. Batch fan-out runs concurrently, stays bounded at <= 4, preserves slot order
+    // and keeps validation errors isolated in their original slots.
+    mock.semantic_delay_ms.store(40, SeqCst);
+    let queries = json!([
+        {"kind":"outline", "file":"src/mod_0.rs"},
+        {"kind":"outline", "file":"src/mod_1.rs"},
+        {"kind":"outline", "file":"../escape.rs"},
+        {"kind":"outline", "file":"src/mod_2.rs"},
+        {"kind":"outline", "file":"src/mod_3.rs"},
+        {"kind":"outline", "file":"src/mod_4.rs"},
+        {"kind":"outline", "file":"src/mod_5.rs"},
+    ]);
+    let batch: ContextBatchResponse =
+        serde_json::from_value(c.call("context.batch", json!({"queries": queries})).await).unwrap();
+    let peak = mock.semantic_peak.swap(0, SeqCst);
+    assert!(
+        (2..=4).contains(&peak),
+        "expected bounded batch concurrency in 2..=4, got {peak}"
+    );
+    assert_eq!(batch.results.len(), 7);
+    assert!(!batch.results[2].ok);
+    for (slot, i) in [(0, 0), (1, 1), (3, 2), (4, 3), (5, 4), (6, 5)] {
+        assert!(batch.results[slot].ok, "slot {slot} failed");
+        assert_eq!(
+            batch.results[slot].target.as_deref(),
+            Some(format!("src/mod_{i}.rs").as_str())
+        );
+        assert_eq!(
+            batch.results[slot].result.as_ref().unwrap()["items"][0]["name"],
+            format!("f{i}")
+        );
+    }
+
+    // 2. Dependency definition canonicalization runs bounded in parallel, handles
+    // distinct canonical destinations, None, Err, and deliberately reversed completion
+    // order while preserving deterministic candidate order.
+    let reg = fixture.dir.join("registry/crates");
+    fs::create_dir_all(&reg).unwrap();
+    let mut dep_items = Vec::new();
+    let mut expected_files = Vec::new();
+    for i in 0..6 {
+        let reexport = reg.join(format!("reexport_{i}.rs"));
+        let canonical = reg.join(format!("canonical_{i}.rs"));
+        fs::write(&reexport, "pub use inner::Color;\n").unwrap();
+        fs::write(&canonical, "pub struct Color;\n").unwrap();
+        let re_str = reexport.canonicalize().unwrap().display().to_string();
+        let canon_str = canonical.canonicalize().unwrap().display().to_string();
+        dep_items.push(symbol_item("struct", "Color", &re_str, 1, 16));
+        // Reverse completion order: earlier slots sleep longer.
+        mock.definition_delays_ms
+            .lock()
+            .unwrap()
+            .insert((re_str.clone(), 1, 16), ((6 - i) * 15) as u64);
+        let outcome = match i {
+            2 => {
+                expected_files.push(re_str.clone());
+                Err("definition lookup failed".into())
+            }
+            3 => {
+                expected_files.push(re_str.clone());
+                Ok(None)
+            }
+            _ => {
+                expected_files.push(canon_str.clone());
+                Ok(Some(LocationItem {
+                    file: canon_str,
+                    line: 1,
+                    col: 12,
+                    preview: None,
+                }))
+            }
+        };
+        mock.definitions
+            .lock()
+            .unwrap()
+            .insert((re_str, 1, 16), outcome);
+    }
+    mock.search_results
+        .lock()
+        .unwrap()
+        .insert("Color".into(), dep_items);
+    mock.definition_calls.store(0, SeqCst);
+    let err = c
+        .rpc("context.references", json!({"symbol": "Color"}))
+        .await
+        .error
+        .unwrap();
+    let dep_peak = mock.semantic_peak.swap(0, SeqCst);
+    assert!(
+        (2..=4).contains(&dep_peak),
+        "expected bounded definition concurrency in 2..=4, got {dep_peak}"
+    );
+    assert_eq!(mock.definition_calls.load(SeqCst), 6);
+    assert!(err.message.contains("ambiguous symbol 'Color'"), "{err:?}");
+    let candidates: Vec<String> = err.data.as_ref().unwrap()["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["file"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(candidates, expected_files);
+
+    // 3. Nested dependency canonicalization inside context.batch resolves distinct
+    // re-exports concurrently and keeps exact slot results and bounded concurrency.
+    let mut nested_queries = Vec::new();
+    let mut nested_expected = Vec::new();
+    for i in 0..4 {
+        let sym_name = format!("ExtType{i}");
+        let re_a = reg.join(format!("nested_re_a_{i}.rs"));
+        let re_b = reg.join(format!("nested_re_b_{i}.rs"));
+        let real = reg.join(format!("nested_real_{i}.rs"));
+        fs::write(&re_a, format!("pub use real::{sym_name};\n")).unwrap();
+        fs::write(&re_b, format!("pub use real::{sym_name};\n")).unwrap();
+        fs::write(&real, format!("pub struct {sym_name};\n")).unwrap();
+        let re_a_str = re_a.canonicalize().unwrap().display().to_string();
+        let re_b_str = re_b.canonicalize().unwrap().display().to_string();
+        let real_str = real.canonicalize().unwrap().display().to_string();
+        mock.search_results.lock().unwrap().insert(
+            sym_name.clone(),
+            vec![
+                symbol_item("struct", &sym_name, &re_a_str, 1, 15),
+                symbol_item("struct", &sym_name, &re_b_str, 1, 15),
+            ],
+        );
+        let loc = LocationItem {
+            file: real_str.clone(),
+            line: 1,
+            col: 12,
+            preview: None,
+        };
+        mock.definitions
+            .lock()
+            .unwrap()
+            .insert((re_a_str.clone(), 1, 15), Ok(Some(loc.clone())));
+        mock.definitions
+            .lock()
+            .unwrap()
+            .insert((re_b_str.clone(), 1, 15), Ok(Some(loc)));
+        mock.definition_delays_ms
+            .lock()
+            .unwrap()
+            .insert((re_a_str, 1, 15), 25);
+        mock.definition_delays_ms
+            .lock()
+            .unwrap()
+            .insert((re_b_str, 1, 15), 25);
+        nested_queries.push(json!({"kind": "references", "symbol": sym_name}));
+        nested_expected.push(real_str);
+    }
+    mock.semantic_delay_ms.store(0, SeqCst);
+    let nested_batch: ContextBatchResponse = serde_json::from_value(
+        c.call("context.batch", json!({"queries": nested_queries}))
+            .await,
+    )
+    .unwrap();
+    let nested_peak = mock.semantic_peak.swap(0, SeqCst);
+    assert!(
+        (2..=8).contains(&nested_peak),
+        "expected bounded nested definition concurrency in 2..=8, got {nested_peak}"
+    );
+    assert_eq!(nested_batch.results.len(), 4);
+    for (slot, expected_file) in nested_expected.iter().enumerate() {
+        assert!(nested_batch.results[slot].ok, "nested slot {slot} failed");
+        assert_eq!(
+            nested_batch.results[slot].result.as_ref().unwrap()["resolved"]["file"],
+            *expected_file
+        );
+    }
+
+    // 4. Single-query batch with 6 external candidates enforces inner BATCH_DEP_DEF_CONCURRENCY == 2.
+    let mut single_batch_items = Vec::new();
+    for i in 0..6 {
+        let p = reg.join(format!("inner_cap_{i}.rs"));
+        fs::write(&p, "pub struct InnerCap;\n").unwrap();
+        let s = p.canonicalize().unwrap().display().to_string();
+        single_batch_items.push(symbol_item("struct", "InnerCap", &s, 1, 12));
+        mock.definition_delays_ms
+            .lock()
+            .unwrap()
+            .insert((s.clone(), 1, 12), 25);
+        mock.definitions.lock().unwrap().insert(
+            (s.clone(), 1, 12),
+            Ok(Some(LocationItem {
+                file: s,
+                line: 1,
+                col: 12,
+                preview: None,
+            })),
+        );
+    }
+    mock.search_results
+        .lock()
+        .unwrap()
+        .insert("InnerCap".into(), single_batch_items);
+    mock.semantic_peak.store(0, SeqCst);
+    let inner_cap_batch: ContextBatchResponse = serde_json::from_value(
+        c.call(
+            "context.batch",
+            json!({"queries": [{"kind": "references", "symbol": "InnerCap"}]}),
+        )
+        .await,
+    )
+    .unwrap();
+    let inner_peak = mock.semantic_peak.swap(0, SeqCst);
+    assert_eq!(
+        inner_peak, 2,
+        "expected single-query batch definition concurrency == 2, got {inner_peak}"
+    );
+    assert!(!inner_cap_batch.results[0].ok);
+    assert_eq!(inner_cap_batch.results[0].candidates.len(), 6);
+
+    // 5. More than 16 external matches must skip lsp.definition canonicalization.
+    let mut many_items = Vec::new();
+    for i in 0..17 {
+        let p = reg.join(format!("many_{i}.rs"));
+        fs::write(&p, "pub struct Many;\n").unwrap();
+        let s = p.canonicalize().unwrap().display().to_string();
+        many_items.push(symbol_item("struct", "Many", &s, 1, 12));
+    }
+    mock.search_results
+        .lock()
+        .unwrap()
+        .insert("Many".into(), many_items);
+    mock.definition_calls.store(0, SeqCst);
+    let many_err = c
+        .rpc("context.references", json!({"symbol": "Many"}))
+        .await
+        .error
+        .unwrap();
+    assert_eq!(
+        mock.definition_calls.load(SeqCst),
+        0,
+        "17-candidate guard must skip lsp.definition"
+    );
+    assert!(many_err.message.contains("ambiguous symbol 'Many'"));
+    assert_eq!(
+        many_err.data.as_ref().unwrap()["candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        10
+    );
+
+    // 6. Per-item panic isolation: a panicking slot fails in its own slot while siblings succeed.
+    mock.panic_on_outline
+        .lock()
+        .unwrap()
+        .insert("src/mod_1.rs".into());
+    let panic_batch: ContextBatchResponse = serde_json::from_value(
+        c.call(
+            "context.batch",
+            json!({"queries": [
+                {"kind": "outline", "file": "src/mod_0.rs"},
+                {"kind": "outline", "file": "src/mod_1.rs"},
+                {"kind": "outline", "file": "src/mod_2.rs"},
+            ]}),
+        )
+        .await,
+    )
+    .unwrap();
+    mock.panic_on_outline.lock().unwrap().clear();
+    assert_eq!(panic_batch.results.len(), 3);
+    assert!(panic_batch.results[0].ok);
+    assert!(!panic_batch.results[1].ok);
+    assert!(
+        panic_batch.results[1]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("simulated outline panic"),
+        "{:?}",
+        panic_batch.results[1]
+    );
+    assert!(panic_batch.results[2].ok);
+
+    // 7. Resolution-to-execution staleness is rejected across outline, workspace search,
+    // and file+line resolution when the file changes before execution.
+    let stale_rel = "src/stale.rs";
+    let stale_full = c.root.join(stale_rel);
+    fs::write(&stale_full, "pub fn foo() {}\n").unwrap();
+    mock.outline_items
+        .lock()
+        .unwrap()
+        .push(symbol_item("function", "foo", stale_rel, 1, 8));
+    mock.search_results.lock().unwrap().insert(
+        "foo".into(),
+        vec![symbol_item("function", "foo", stale_rel, 1, 8)],
+    );
+
+    // 7a. Outline-based resolution edited before positioned execution.
+    mock.edit_after_outline
+        .lock()
+        .unwrap()
+        .insert(stale_rel.into(), "pub fn bar() {}\n".into());
+    let outline_stale = c
+        .rpc(
+            "context.references",
+            json!({"file": stale_rel, "symbol": "foo"}),
+        )
+        .await
+        .error
+        .unwrap();
+    assert!(
+        outline_stale
+            .message
+            .contains("document changed during semantic query"),
+        "{outline_stale:?}"
+    );
+
+    // 7b. Workspace-search resolution edited before sync/execution.
+    fs::write(&stale_full, "pub fn foo() {}\n").unwrap();
+    // Pre-sync stale.rs into Mock's document snapshot via outline so workspace_position sees a synced digest.
+    c.call("context.outline", json!({"file": stale_rel})).await;
+    mock.edit_after_search
+        .lock()
+        .unwrap()
+        .insert("foo".into(), (stale_rel.into(), "pub fn baz() {}\n".into()));
+    let ws_stale = c
+        .rpc("context.references", json!({"symbol": "foo"}))
+        .await
+        .error
+        .unwrap();
+    assert!(
+        ws_stale
+            .message
+            .contains("document changed during semantic query"),
+        "{ws_stale:?}"
+    );
+
+    // 7b-2. Sibling syncs generation 2 (updating both disk and snapshot) during workspace/symbol:
+    // the watermark captured before search detects the intervening sync even though disk == snapshot.
+    fs::write(&stale_full, "pub fn foo() {}\n").unwrap();
+    c.call("context.outline", json!({"file": stale_rel})).await;
+    mock.sibling_sync_after_search
+        .lock()
+        .unwrap()
+        .insert("foo".into(), (stale_rel.into(), "pub fn bar() {}\n".into()));
+    let sibling_stale = c
+        .rpc("context.references", json!({"symbol": "foo"}))
+        .await
+        .error
+        .unwrap();
+    assert!(
+        sibling_stale
+            .message
+            .contains("document changed during semantic query"),
+        "{sibling_stale:?}"
+    );
+
+    // 7b-3. Moved into `cold_batch_queries_reexports_and_missing_snapshots` so `src/unopened.rs`
+    // is created before trust/watching and `search_api` call count is asserted directly.
+
+    // 7c. File+line resolution edited deterministically after source_line_with_digest
+    // and before positioned execution must reject via the carried content digest guard.
+    fs::write(&stale_full, "pub fn foo() {}\n").unwrap();
+    mock.edit_before_references
+        .lock()
+        .unwrap()
+        .insert(stale_rel.into(), "pub fn qux() {}\n".into());
+    let fl_stale = c
+        .rpc(
+            "context.references",
+            json!({"file": stale_rel, "line": 1, "symbol": "foo"}),
+        )
+        .await
+        .error
+        .unwrap();
+    assert!(
+        fl_stale
+            .message
+            .contains("document changed during semantic query"),
+        "{fl_stale:?}"
+    );
+
+    // 7d. Effects inspection propagates the resolved guard and rejects when A::run is
+    // replaced by B::run at the same coordinates before inspect_effects executes.
+    let fx_rel = "src/fx_target.rs";
+    let fx_full = c.root.join(fx_rel);
+    fs::write(&fx_full, "struct A;\nimpl A { fn run() {} }\n").unwrap();
+    c.call("context.outline", json!({"file": fx_rel})).await;
+    mock.search_results.lock().unwrap().insert(
+        "run".into(),
+        vec![SymbolItem {
+            name: "run".into(),
+            kind: "method".into(),
+            file: fx_rel.into(),
+            line: 2,
+            col: 13,
+            container: Some("impl A".into()),
+            detail: None,
+        }],
+    );
+    mock.edit_before_effects
+        .lock()
+        .unwrap()
+        .insert(fx_rel.into(), "struct B;\nimpl B { fn run() {} }\n".into());
+    let fx_stale = c
+        .rpc("effects.inspect", json!({"symbol": "A::run"}))
+        .await
+        .error
+        .unwrap();
+    assert!(
+        fx_stale
+            .message
+            .contains("document changed during semantic query"),
+        "{fx_stale:?}"
+    );
+
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn cold_batch_queries_reexports_and_missing_snapshots() {
+    let mut fixture = Fixture::launch(NO_SPECULATION).await;
+    let c = &fixture.client;
+    let mock = &fixture.mock;
+
+    // Create all cold workspace files BEFORE granting trust so the watcher never pre-syncs them.
+    for (rel, body) in [
+        ("src/cold_a.rs", "pub fn cold_a() {}\n"),
+        ("src/cold_b.rs", "pub fn cold_b() {}\n"),
+        ("src/cold_c.rs", "pub fn cold_c() {}\n"),
+        ("src/cold_dup.rs", "pub fn cold_dup() {}\n"),
+        ("src/unopened.rs", "pub fn unopened_foo() {}\n"),
+        ("src/color.rs", "pub struct Color;\n"),
+        ("src/moved_color.rs", "pub struct MovedColor;\n"),
+        (
+            "src/split_color.rs",
+            "pub struct SplitColor;\npub struct SplitColor2;\n",
+        ),
+        ("src/vanished.rs", "pub fn vanished() {}\n"),
+    ] {
+        fs::write(c.root.join(rel), body).unwrap();
+    }
+    c.trust().await;
+
+    // 1. Cold batch with distinct unopened files overlapping concurrently (plus another file
+    // opening during cold_a's confirmation search) must succeed with zero source edits.
+    mock.search_results.lock().unwrap().insert(
+        "cold_a".into(),
+        vec![symbol_item("function", "cold_a", "src/cold_a.rs", 1, 8)],
+    );
+    mock.search_results.lock().unwrap().insert(
+        "cold_b".into(),
+        vec![symbol_item("function", "cold_b", "src/cold_b.rs", 1, 8)],
+    );
+    *mock.search_barrier.lock().unwrap() = Some((2, Arc::new(tokio::sync::Barrier::new(2))));
+    mock.first_open_on_second_search
+        .lock()
+        .unwrap()
+        .insert("cold_a".into(), "src/cold_c.rs".into());
+    let cold_distinct: ContextBatchResponse = serde_json::from_value(
+        c.call(
+            "context.batch",
+            json!({"queries": [
+                {"kind": "references", "symbol": "cold_a"},
+                {"kind": "references", "symbol": "cold_b"},
+            ]}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(cold_distinct.results.len(), 2);
+    assert!(
+        cold_distinct.results[0].ok,
+        "{:?}",
+        cold_distinct.results[0]
+    );
+    assert!(
+        cold_distinct.results[1].ok,
+        "{:?}",
+        cold_distinct.results[1]
+    );
+
+    // 2. Cold batch with duplicate symbol queries targeting the SAME unopened file overlapping
+    // concurrently must also succeed with zero source edits.
+    mock.search_results.lock().unwrap().insert(
+        "cold_dup".into(),
+        vec![symbol_item("function", "cold_dup", "src/cold_dup.rs", 1, 8)],
+    );
+    *mock.search_barrier.lock().unwrap() = Some((2, Arc::new(tokio::sync::Barrier::new(2))));
+    let cold_dup: ContextBatchResponse = serde_json::from_value(
+        c.call(
+            "context.batch",
+            json!({"queries": [
+                {"kind": "references", "symbol": "cold_dup"},
+                {"kind": "references", "symbol": "cold_dup"},
+            ]}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(cold_dup.results.len(), 2);
+    assert!(cold_dup.results[0].ok, "{:?}", cold_dup.results[0]);
+    assert!(cold_dup.results[1].ok, "{:?}", cold_dup.results[1]);
+
+    // 3. Previously unopened document edited before sync_files opens it: confirmation lookup
+    // runs a second search_api("unopened_foo") against the synchronized overlay and rejects.
+    mock.search_results.lock().unwrap().insert(
+        "unopened_foo".into(),
+        vec![symbol_item(
+            "function",
+            "unopened_foo",
+            "src/unopened.rs",
+            1,
+            8,
+        )],
+    );
+    mock.edit_after_search.lock().unwrap().insert(
+        "unopened_foo".into(),
+        (
+            "src/unopened.rs".into(),
+            "pub fn unopened_bar() {}\n".into(),
+        ),
+    );
+    mock.drop_search_after_sync
+        .lock()
+        .unwrap()
+        .insert("src/unopened.rs".into(), "unopened_foo".into());
+    mock.search_call_counts.lock().unwrap().clear();
+    let unopened_stale = c
+        .rpc("context.references", json!({"symbol": "unopened_foo"}))
+        .await
+        .error
+        .unwrap();
+    assert!(
+        unopened_stale
+            .message
+            .contains("document changed during semantic query"),
+        "{unopened_stale:?}"
+    );
+    assert_eq!(
+        mock.search_call_counts
+            .lock()
+            .unwrap()
+            .get("unopened_foo")
+            .copied(),
+        Some(2),
+        "unopened target must repeat workspace search once against the synchronized overlay"
+    );
+
+    // 4. External dependency re-export canonicalizing to an unopened workspace file succeeds on
+    // cold lookup by reconfirming through its original dependency definition edge.
+    let dep_dir = fixture.dir.join("registry/dep-0.1.0/src");
+    fs::create_dir_all(&dep_dir).unwrap();
+    let dep_lib = dep_dir.join("lib.rs");
+    fs::write(&dep_lib, "pub use ws::Color;\npub use ws::MovedColor;\n").unwrap();
+    let dep_lib_str = dep_lib.canonicalize().unwrap().display().to_string();
+    mock.search_results.lock().unwrap().insert(
+        "dep::Color".into(),
+        vec![symbol_item("struct", "Color", &dep_lib_str, 1, 13)],
+    );
+    mock.definitions.lock().unwrap().insert(
+        (dep_lib_str.clone(), 1, 13),
+        Ok(Some(LocationItem {
+            file: "src/color.rs".into(),
+            line: 1,
+            col: 12,
+            preview: None,
+        })),
+    );
+    mock.definition_calls.store(0, SeqCst);
+    let cold_reexport = c
+        .call("context.references", json!({"symbol": "dep::Color"}))
+        .await;
+    assert_eq!(cold_reexport["resolved"]["file"], "src/color.rs");
+    assert_eq!(cold_reexport["resolved"]["line"], 1);
+    assert_eq!(cold_reexport["resolved"]["col"], 12);
+    assert_eq!(
+        mock.definition_calls.load(SeqCst),
+        2,
+        "expected initial canonicalization plus cold reconfirmation via dep origin"
+    );
+
+    // 5. External dependency re-export to an unopened workspace file rejects if the reconfirmed
+    // definition edge disappears after sync_files.
+    mock.search_results.lock().unwrap().insert(
+        "dep::MovedColor".into(),
+        vec![symbol_item("struct", "MovedColor", &dep_lib_str, 2, 13)],
+    );
+    mock.definitions.lock().unwrap().insert(
+        (dep_lib_str.clone(), 2, 13),
+        Ok(Some(LocationItem {
+            file: "src/moved_color.rs".into(),
+            line: 1,
+            col: 12,
+            preview: None,
+        })),
+    );
+    mock.drop_definition_after_first
+        .lock()
+        .unwrap()
+        .insert((dep_lib_str, 2, 13));
+    let moved_err = c
+        .rpc("context.references", json!({"symbol": "dep::MovedColor"}))
+        .await
+        .error
+        .unwrap();
+    assert!(
+        moved_err
+            .message
+            .contains("document changed during semantic query"),
+        "{moved_err:?}"
+    );
+
+    // 5b. Multiple external re-exports collapsing onto the same unopened workspace file must ALL
+    // be reconfirmed: if the second origin diverges after sync_files, reject rather than accepting
+    // an ambiguous result based only on the first origin.
+    let dep_a = fixture.dir.join("registry/dep_a-0.1.0/src");
+    let dep_b = fixture.dir.join("registry/dep_b-0.1.0/src");
+    fs::create_dir_all(&dep_a).unwrap();
+    fs::create_dir_all(&dep_b).unwrap();
+    let dep_a_lib = dep_a.join("lib.rs");
+    let dep_b_lib = dep_b.join("lib.rs");
+    fs::write(&dep_a_lib, "pub use ws::SplitColor;\n").unwrap();
+    fs::write(&dep_b_lib, "pub use ws::SplitColor;\n").unwrap();
+    let dep_a_str = dep_a_lib.canonicalize().unwrap().display().to_string();
+    let dep_b_str = dep_b_lib.canonicalize().unwrap().display().to_string();
+    mock.search_results.lock().unwrap().insert(
+        "SplitColor".into(),
+        vec![
+            symbol_item("struct", "SplitColor", &dep_a_str, 1, 13),
+            symbol_item("struct", "SplitColor", &dep_b_str, 1, 13),
+        ],
+    );
+    mock.definitions.lock().unwrap().insert(
+        (dep_a_str.clone(), 1, 13),
+        Ok(Some(LocationItem {
+            file: "src/split_color.rs".into(),
+            line: 1,
+            col: 12,
+            preview: None,
+        })),
+    );
+    mock.definitions.lock().unwrap().insert(
+        (dep_b_str.clone(), 1, 13),
+        Ok(Some(LocationItem {
+            file: "src/split_color.rs".into(),
+            line: 1,
+            col: 12,
+            preview: None,
+        })),
+    );
+    mock.remap_definition_after_first.lock().unwrap().insert(
+        (dep_b_str, 1, 13),
+        LocationItem {
+            file: "src/split_color.rs".into(),
+            line: 2,
+            col: 12,
+            preview: None,
+        },
+    );
+    mock.definition_calls.store(0, SeqCst);
+    let split_err = c
+        .rpc("context.references", json!({"symbol": "SplitColor"}))
+        .await
+        .error
+        .unwrap();
+    assert!(
+        split_err
+            .message
+            .contains("document changed during semantic query"),
+        "{split_err:?}"
+    );
+    assert_eq!(
+        mock.definition_calls.load(SeqCst),
+        4,
+        "expected 2 initial canonicalizations plus 2 cold reconfirmations for both collapsed origins"
+    );
+
+    // 6. When the backend supports watermarks/snapshots yet a file has no synced snapshot after
+    // sync_files (e.g. disappeared during sync), workspace_position must reject rather than
+    // falling back to an unguarded disk digest.
+    mock.search_results.lock().unwrap().insert(
+        "vanished".into(),
+        vec![symbol_item("function", "vanished", "src/vanished.rs", 1, 8)],
+    );
+    mock.drop_snapshot_on_sync
+        .lock()
+        .unwrap()
+        .insert("src/vanished.rs".into());
+    let vanished_err = c
+        .rpc("context.references", json!({"symbol": "vanished"}))
+        .await
+        .error
+        .unwrap();
+    assert!(
+        vanished_err
+            .message
+            .contains("document changed during semantic query"),
+        "{vanished_err:?}"
+    );
 
     fixture.stop().await;
 }

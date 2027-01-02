@@ -175,7 +175,7 @@ async fn real_rust_analyzer_navigation_diagnostics_and_stop() -> Result<()> {
         .context("missing definition for external Vec")?;
     let ext_def_path = PathBuf::from(&ext_def.file);
     let ext_refs = backend
-        .references(id, root, &ext_def_path, ext_def.line, ext_def.col, 50)
+        .references(id, root, &ext_def_path, ext_def.line, ext_def.col, 50, None)
         .await?;
     assert!(
         ext_refs.iter().any(|r| r.file == "crates/core/src/lib.rs"),
@@ -186,13 +186,13 @@ async fn real_rust_analyzer_navigation_diagnostics_and_stop() -> Result<()> {
         "external references should filter to workspace files: {ext_refs:#?}"
     );
     let ext_info = backend
-        .symbol_info(id, root, &ext_def_path, ext_def.line, ext_def.col)
+        .symbol_info(id, root, &ext_def_path, ext_def.line, ext_def.col, None)
         .await?;
     assert!(ext_info.signature.is_some());
     assert_eq!(ext_info.callers_count, ext_refs.len());
 
     let info = backend
-        .symbol_info(id, root, core, function.line, function.col)
+        .symbol_info(id, root, core, function.line, function.col, None)
         .await?;
     assert!(
         info.signature
@@ -208,7 +208,7 @@ async fn real_rust_analyzer_navigation_diagnostics_and_stop() -> Result<()> {
     assert_eq!(definition.file, function.file);
     assert_eq!((definition.line, definition.col), (38, 8));
     let refs = backend
-        .references(id, root, core, function.line, function.col, 50)
+        .references(id, root, core, function.line, function.col, 50, None)
         .await?;
     assert_eq!(info.callers_count, refs.len());
     assert!(refs.iter().any(|r| {
@@ -220,7 +220,7 @@ async fn real_rust_analyzer_navigation_diagnostics_and_stop() -> Result<()> {
     assert!(!refs.contains(&definition));
 
     let impls = backend
-        .implementations(id, root, core, parser.line, parser.col, 10)
+        .implementations(id, root, core, parser.line, parser.col, 10, None)
         .await?;
     assert_eq!(impls.len(), 2);
     assert!(impls.iter().all(|r| {
@@ -230,12 +230,12 @@ async fn real_rust_analyzer_navigation_diagnostics_and_stop() -> Result<()> {
     }));
     assert_eq!(
         backend
-            .implementations(id, root, core, parser.line, parser.col, 1)
+            .implementations(id, root, core, parser.line, parser.col, 1, None)
             .await?
             .len(),
         1
     );
-    let expansion = backend.expand_macro(id, root, leaf, 6, 10).await?;
+    let expansion = backend.expand_macro(id, root, leaf, 6, 10, None).await?;
     assert_eq!(expansion.name.as_deref(), Some("Label"));
     assert!(
         expansion
@@ -294,7 +294,15 @@ async fn rename_validates_the_target_before_contacting_a_worker() {
     let backend = RustAnalyzerBackend::new(LspBackendConfig::default());
     for name in ["", "two words", "trailing\u{2003}", "bad\nname", "\u{7f}"] {
         let result = backend
-            .rename("unstarted", Path::new("."), Path::new("lib.rs"), 1, 1, name)
+            .rename(
+                "unstarted",
+                Path::new("."),
+                Path::new("lib.rs"),
+                1,
+                1,
+                name,
+                None,
+            )
             .await;
         assert!(matches!(
             result,
@@ -339,7 +347,7 @@ async fn real_rust_analyzer_rename_previews_exact_cross_crate_edits() -> Result<
         .ensure_started(id, root, &toolchain, &env("rename.pid"))
         .await?;
     let preview = backend
-        .rename(id, root, core, line, col, "scale_units")
+        .rename(id, root, core, line, col, "scale_units", None)
         .await?;
     assert_eq!(preview.revision_id, 0);
     assert!(!preview.applied);
@@ -378,7 +386,7 @@ async fn real_rust_analyzer_rename_previews_exact_cross_crate_edits() -> Result<
     fs::write(root.join(leaf_a), format!("\n\n{}", originals[leaf_a]))?;
     backend.refresh_open_documents(id, root).await?;
     let refreshed = backend
-        .rename(id, root, core, line, col, "scale_units")
+        .rename(id, root, core, line, col, "scale_units", None)
         .await?;
     let mut expected = preview.edits;
     for edit in &mut expected {
@@ -390,7 +398,7 @@ async fn real_rust_analyzer_rename_previews_exact_cross_crate_edits() -> Result<
     assert_eq!(refreshed.edits, expected);
 
     let error = backend
-        .rename(id, root, core, 1, 9, "nothing")
+        .rename(id, root, core, 1, 9, "nothing", None)
         .await
         .unwrap_err();
     assert!(matches!(error, BackendError::Execution(_)), "{error}");
@@ -737,7 +745,7 @@ pub unsafe fn local_only() {}
     assert_eq!(context("schedule").await_points, [19]);
 
     let effects = backend
-        .inspect_effects(id, root, file, None, None, Some("entry"))
+        .inspect_effects(id, root, file, None, None, Some("entry"), None)
         .await?;
     assert_eq!(effects.target, "entry");
     assert_eq!(
@@ -758,12 +766,20 @@ pub unsafe fn local_only() {}
     assert!(!effects.direct_unsafe);
     let entry = outline.iter().find(|s| s.name == "entry").unwrap();
     let by_position = backend
-        .inspect_effects(id, root, file, Some(entry.line), Some(entry.col), None)
+        .inspect_effects(
+            id,
+            root,
+            file,
+            Some(entry.line),
+            Some(entry.col),
+            None,
+            None,
+        )
         .await?;
     assert_eq!(by_position.effects, effects.effects);
 
     let foreign = backend
-        .inspect_effects(id, root, file, None, None, Some("via_dep"))
+        .inspect_effects(id, root, file, None, None, Some("via_dep"), None)
         .await?;
     assert!(foreign.effects.is_empty() && !foreign.direct_unsafe);
     assert!(
@@ -772,7 +788,7 @@ pub unsafe fn local_only() {}
             .contains(&EffectCompleteness::UnlistedDep)
     );
     let all = backend
-        .inspect_effects(id, root, file, None, None, None)
+        .inspect_effects(id, root, file, None, None, None, None)
         .await?;
     assert!(all.direct_unsafe && all.effects.contains(&EffectTag::Net));
     std::os::unix::fs::symlink(external.join(file), root.join("escape.rs"))?;
@@ -783,7 +799,7 @@ pub unsafe fn local_only() {}
     ] {
         assert!(
             backend
-                .inspect_effects(id, root, Path::new(bad), None, None, None)
+                .inspect_effects(id, root, Path::new(bad), None, None, None, None)
                 .await
                 .is_err()
         );

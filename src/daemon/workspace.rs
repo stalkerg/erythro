@@ -226,7 +226,11 @@ impl Workspace {
             all_features: params.all_features,
             no_default_features: params.no_default_features,
             toolchain_id,
-            compiler_flags: Vec::new(),
+            compiler_flags: if params.deny_warnings {
+                vec!["-Dwarnings".into()]
+            } else {
+                Vec::new()
+            },
             target_args: Vec::new(),
             extra_args: Vec::new(),
             environment_digest: env_digest(&ctx.env),

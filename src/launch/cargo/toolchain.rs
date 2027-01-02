@@ -71,8 +71,11 @@ pub(crate) async fn resolve_toolchain(
     root: &Path,
     env: &Env,
 ) -> Result<ToolchainIdentity, BackendError> {
-    let version = rustc(root, env, &["-vV"]).await?;
-    let sysroot = PathBuf::from(rustc(root, env, &["--print", "sysroot"]).await?.trim_end());
+    let (version, sysroot_raw) = tokio::try_join!(
+        rustc(root, env, &["-vV"]),
+        rustc(root, env, &["--print", "sysroot"]),
+    )?;
+    let sysroot = PathBuf::from(sysroot_raw.trim_end());
     if sysroot.as_os_str().is_empty() {
         return Err(BackendError::Toolchain(
             "rustc returned an empty sysroot".into(),

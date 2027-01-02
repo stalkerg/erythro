@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::backends::{DocumentGuard, SessionWatermark};
 use crate::protocol::{SemanticProgress, SemanticState};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -21,6 +23,8 @@ pub type Outbound = (Value, Option<oneshot::Sender<()>>);
 #[derive(Default)]
 struct Document {
     version: i32,
+    // Session-monotonic generation prevents ABA when a document is closed and reopened at version 1.
+    generation: u64,
     // A diagnostics push can create an entry without a corresponding didOpen.
     synced_digest: Option<String>,
     // Decode positions against the synced text on demand, not on the stdout reader.
@@ -35,6 +39,8 @@ pub struct Session {
     progress: Mutex<Progress>,
     stderr_tail: Mutex<String>,
     documents: Mutex<HashMap<PathBuf, Document>>,
+    next_generation: AtomicU64,
+    edit_generation: AtomicU64,
 }
 
 impl Session {
@@ -47,6 +53,8 @@ impl Session {
             progress: Mutex::default(),
             stderr_tail: Mutex::default(),
             documents: Mutex::default(),
+            next_generation: AtomicU64::new(1),
+            edit_generation: AtomicU64::new(0),
         }
     }
 
@@ -96,7 +104,40 @@ impl Session {
             .collect()
     }
 
-    pub fn update(&self, path: &Path, digest: String) -> Option<i32> {
+    pub fn watermark(&self) -> SessionWatermark {
+        // Read under the documents lock so open_generation and edit_generation are coherent.
+        let _docs = self.documents.lock().unwrap();
+        SessionWatermark {
+            open_generation: self.next_generation.load(Ordering::Relaxed),
+            edit_generation: self.edit_generation.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn document_generation(&self, path: &Path) -> Option<u64> {
+        self.documents
+            .lock()
+            .unwrap()
+            .get(path)
+            .filter(|doc| doc.synced_digest.is_some())
+            .map(|doc| doc.generation)
+    }
+
+    pub fn document_snapshot(&self, path: &Path) -> Option<DocumentGuard> {
+        self.documents.lock().unwrap().get(path).and_then(|doc| {
+            let digest = doc.synced_digest.clone()?;
+            Some(DocumentGuard {
+                digest: Some(digest),
+                generation: Some(doc.generation),
+            })
+        })
+    }
+
+    pub fn update_and_enqueue<R>(
+        &self,
+        path: &Path,
+        digest: String,
+        enqueue: impl FnOnce(i32) -> R,
+    ) -> Option<R> {
         let mut docs = self.documents.lock().unwrap();
         let doc = docs.entry(path.into()).or_default();
         // A navigation request following sync_files is not another edit.
@@ -106,16 +147,37 @@ impl Session {
         }
         doc.synced_digest = Some(digest);
         doc.version += 1;
+        doc.generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        if doc.version > 1 {
+            self.edit_generation.fetch_add(1, Ordering::Relaxed);
+        }
         doc.published.send_replace(None);
-        Some(doc.version)
+        // Commit pre-reserved outbound notifications before releasing `docs`, so no
+        // observer can see the new generation/watermark before didOpen/didChange is queued.
+        Some(enqueue(doc.version))
     }
 
-    pub fn close(&self, path: &Path) -> bool {
-        self.documents
-            .lock()
-            .unwrap()
+    #[cfg(test)]
+    pub fn update(&self, path: &Path, digest: String) -> Option<i32> {
+        self.update_and_enqueue(path, digest, |version| version)
+    }
+
+    pub fn close_and_enqueue<R>(&self, path: &Path, enqueue: impl FnOnce() -> R) -> Option<R> {
+        let mut docs = self.documents.lock().unwrap();
+        let closed = docs
             .remove(path)
-            .is_some_and(|doc| doc.synced_digest.is_some())
+            .is_some_and(|doc| doc.synced_digest.is_some());
+        if closed {
+            self.edit_generation.fetch_add(1, Ordering::Relaxed);
+            Some(enqueue())
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub fn close(&self, path: &Path) -> bool {
+        self.close_and_enqueue(path, || ()).is_some()
     }
 
     pub fn published(&self, path: &Path) -> Option<watch::Receiver<Option<Arc<[Value]>>>> {

@@ -180,9 +180,12 @@ impl Item {
 }
 
 pub struct Document {
+    pub path: PathBuf,
     pub uri: String,
     pub source: Source,
     pub items: Vec<Item>,
+    pub generation: Option<u64>,
+    pub digest: Option<String>,
 }
 
 impl Document {
@@ -224,9 +227,22 @@ impl Documents {
     ) -> Result<Arc<Document>, BackendError> {
         let path = worker.root().join(file);
         if let Some(doc) = self.files.get(&path) {
+            if worker.document_generation(&doc.path) != doc.generation {
+                return Err(BackendError::Execution(
+                    crate::launch::lsp::worker::STALE_DOCUMENT_ERROR.into(),
+                ));
+            }
             return Ok(doc.clone());
         }
         let path = tokio::fs::canonicalize(path).await?;
+        if let Some(doc) = self.files.get(&path) {
+            if worker.document_generation(&doc.path) != doc.generation {
+                return Err(BackendError::Execution(
+                    crate::launch::lsp::worker::STALE_DOCUMENT_ERROR.into(),
+                ));
+            }
+            return Ok(doc.clone());
+        }
         if !path.starts_with(worker.root()) || path.extension().is_none_or(|e| e != "rs") {
             return Err(BackendError::Execution(
                 "expected a workspace Rust source file".into(),
@@ -239,10 +255,20 @@ impl Documents {
             ));
         }
         self.remaining -= meta.len();
-        let (uri, source) = worker.sync_source(&path).await?;
+        let (uri, source, generation, digest) = worker.sync_source_versioned(&path).await?;
         let mut items = vec![];
-        Item::collect(&worker.document_symbols(&uri).await?, &source, &mut items);
-        let doc = Arc::new(Document { uri, source, items });
+        let symbols = worker
+            .document_symbols(&uri, generation.map(|g| (path.as_path(), g)))
+            .await?;
+        Item::collect(&symbols, &source, &mut items);
+        let doc = Arc::new(Document {
+            path: path.clone(),
+            uri,
+            source,
+            items,
+            generation,
+            digest,
+        });
         self.files.insert(path, doc.clone());
         Ok(doc)
     }

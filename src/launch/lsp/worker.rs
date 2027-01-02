@@ -128,6 +128,9 @@ async fn write_loop(
     Ok(())
 }
 
+pub(crate) const STALE_DOCUMENT_ERROR: &str =
+    "document changed during semantic query; retry with current source";
+
 pub struct LspWorker {
     session: Arc<Session>,
     cargo: PathBuf,
@@ -417,18 +420,37 @@ impl LspWorker {
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, BackendError> {
-        self.optional_request(method, params)
+        self.request_for_document(method, params, None).await
+    }
+
+    pub async fn request_for_document(
+        &self,
+        method: &str,
+        params: Value,
+        doc_guard: Option<(&Path, u64)>,
+    ) -> Result<Value, BackendError> {
+        self.optional_request_for_document(method, params, doc_guard)
             .await?
             .ok_or_else(|| BackendError::SemanticUnavailable(format!("{method}: method not found")))
     }
 
-    pub async fn optional_request(
+    pub async fn optional_request_for_document(
         &self,
         method: &str,
         params: Value,
+        doc_guard: Option<(&Path, u64)>,
     ) -> Result<Option<Value>, BackendError> {
+        let stale = || BackendError::Execution(STALE_DOCUMENT_ERROR.into());
+        let document_changed = || {
+            doc_guard.is_some_and(|(path, generation)| {
+                self.session.document_generation(path) != Some(generation)
+            })
+        };
         self.bounded(async {
             loop {
+                if document_changed() {
+                    return Err(stale());
+                }
                 let id = self.seq.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = oneshot::channel();
                 self.session.pending.lock().unwrap().insert(id, tx);
@@ -440,9 +462,16 @@ impl LspWorker {
                     .map_err(|_| self.disconnected())?;
                 let response = rx.await.map_err(|_| self.disconnected())?;
                 // RA can invalidate its analysis snapshot while a query is running.
+                // Never retry stale coordinates if the target document's generation changed.
                 if matches!(response["error"]["code"].as_i64(), Some(-32802..=-32800)) {
+                    if document_changed() {
+                        return Err(stale());
+                    }
                     sleep(Duration::from_millis(10)).await;
                     continue;
+                }
+                if document_changed() {
+                    return Err(stale());
                 }
                 return request_result(method, response);
             }
@@ -450,25 +479,51 @@ impl LspWorker {
         .await
     }
 
-    pub async fn sync_source(&self, file: &Path) -> Result<(String, Source), BackendError> {
+    pub fn session_watermark(&self) -> crate::backends::SessionWatermark {
+        self.session.watermark()
+    }
+
+    pub fn document_generation(&self, path: &Path) -> Option<u64> {
+        self.session.document_generation(path)
+    }
+
+    pub fn document_snapshot(&self, file: &Path) -> Option<crate::backends::DocumentGuard> {
+        self.session.document_snapshot(&self.root().join(file))
+    }
+
+    pub async fn sync_source_versioned(
+        &self,
+        file: &Path,
+    ) -> Result<(String, Source, Option<u64>, Option<String>), BackendError> {
         self.sync_if_present(file)
             .await?
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound).into())
     }
 
-    async fn sync_if_present(&self, file: &Path) -> Result<Option<(String, Source)>, BackendError> {
+    async fn sync_if_present(
+        &self,
+        file: &Path,
+    ) -> Result<Option<(String, Source, Option<u64>, Option<String>)>, BackendError> {
         self.bounded(async {
-            let _guard = self.sync_lock.lock().await;
             let path = self.root().join(file);
             let uri = file_uri(&path)?;
             if !path.starts_with(self.root()) {
                 // External dependency/sysroot files are read-only; read from disk
-                // without registering them in open_documents or sending didSave.
+                // without acquiring sync_lock, hashing, registering open_documents, or didSave.
                 let text = tokio::fs::read_to_string(&path).await?;
-                return Ok(Some((uri, Source::new(text, self.encoding))));
+                return Ok(Some((uri, Source::new(text, self.encoding), None, None)));
             }
-            let text = self.sync_document(&path, &uri, None).await?;
-            Ok(text.map(|text| (uri, Source::new(text, self.encoding))))
+            let _guard = self.sync_lock.lock().await;
+            let synced = self.sync_document(&path, &uri, None).await?;
+            let generation = self.session.document_generation(&path);
+            Ok(synced.map(|(text, digest)| {
+                (
+                    uri,
+                    Source::new(text, self.encoding),
+                    generation,
+                    Some(digest),
+                )
+            }))
         })
         .await
     }
@@ -492,7 +547,7 @@ impl LspWorker {
         path: &Path,
         uri: &str,
         synced_digest: Option<&str>,
-    ) -> Result<Option<String>, BackendError> {
+    ) -> Result<Option<(String, String)>, BackendError> {
         let text = match tokio::fs::read_to_string(path).await {
             Ok(text) => text,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -503,59 +558,74 @@ impl LspWorker {
         };
         let digest = canonical_hash(&text);
         if synced_digest == Some(&digest) {
-            return Ok(Some(text));
+            return Ok(Some((text, digest)));
         }
-        // Reserve the pair together: no cancellation point between updating
-        // the local version and queuing the document and its save.
+        // Reserve the pair together, then update session state and commit both
+        // pre-reserved permits under the documents lock so no caller can observe
+        // the new generation/watermark before didOpen/didChange is queued.
         let mut slots = self
             .outgoing
             .reserve_many(2)
             .await
             .map_err(|_| self.disconnected())?;
-        let Some(version) = self.session.update(path, digest) else {
-            return Ok(Some(text));
+        let Some(rx) = self
+            .session
+            .update_and_enqueue(path, digest.clone(), |version| {
+                let change = if version == 1 {
+                    notification(
+                        "textDocument/didOpen",
+                        json!({"textDocument":{
+                            "uri":uri,"languageId":"rust","version":version,"text":&text
+                        }}),
+                    )
+                } else {
+                    notification(
+                        "textDocument/didChange",
+                        json!({"textDocument":{"uri":uri, "version":version},"contentChanges":[{"text":&text}]}),
+                    )
+                };
+                let save =
+                    notification("textDocument/didSave", json!({"textDocument":{"uri":uri}}));
+                let (tx, rx) = oneshot::channel();
+                slots.next().unwrap().send((change, None));
+                slots.next().unwrap().send((save, Some(tx)));
+                rx
+            })
+        else {
+            return Ok(Some((text, digest)));
         };
-        let change = if version == 1 {
-            notification(
-                "textDocument/didOpen",
-                json!({"textDocument":{
-                    "uri":uri,"languageId":"rust","version":version,"text":text
-                }}),
-            )
-        } else {
-            notification(
-                "textDocument/didChange",
-                json!({"textDocument":{"uri":uri, "version":version},"contentChanges":[{"text":text}]}),
-            )
-        };
-        let save = notification("textDocument/didSave", json!({"textDocument":{"uri":uri}}));
-        let (tx, rx) = oneshot::channel();
-        slots.next().unwrap().send((change, None));
-        slots.next().unwrap().send((save, Some(tx)));
         rx.await.map_err(|_| self.disconnected())?;
-        Ok(Some(text))
+        Ok(Some((text, digest)))
     }
 
     async fn close_document(&self, path: &Path, uri: &str) -> Result<(), BackendError> {
-        // As with edits, reserve a slot before committing the change locally.
+        // Reserve a slot before committing the close and enqueue it under the
+        // documents lock so didClose precedes any request observing the new watermark.
         let slot = self
             .outgoing
             .reserve()
             .await
             .map_err(|_| self.disconnected())?;
-        if self.session.close(path) {
+        if let Some(rx) = self.session.close_and_enqueue(path, || {
             let close = notification("textDocument/didClose", json!({"textDocument":{"uri":uri}}));
             let (tx, rx) = oneshot::channel();
             slot.send((close, Some(tx)));
+            rx
+        }) {
             rx.await.map_err(|_| self.disconnected())?;
         }
         Ok(())
     }
 
-    pub async fn document_symbols(&self, uri: &str) -> Result<Value, BackendError> {
-        self.request(
+    pub async fn document_symbols(
+        &self,
+        uri: &str,
+        doc_guard: Option<(&Path, u64)>,
+    ) -> Result<Value, BackendError> {
+        self.request_for_document(
             "textDocument/documentSymbol",
             json!({"textDocument":{"uri":uri}}),
+            doc_guard,
         )
         .await
     }
@@ -586,7 +656,7 @@ impl LspWorker {
     }
 
     pub async fn diagnostics(&self, file: &Path) -> Result<Vec<Diagnostic>, BackendError> {
-        let Some((uri, source)) = self.sync_if_present(file).await? else {
+        let Some((uri, source, _, _)) = self.sync_if_present(file).await? else {
             return Ok(Vec::new());
         };
         let path = self.root().join(file);

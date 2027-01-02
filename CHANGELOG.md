@@ -2,6 +2,26 @@
 
 All notable changes to `erythro` will be documented in this file.
 
+## [0.9.0] - 2027-01-02
+
+### Added
+
+- **Adaptive speculative L2 checks**: background speculation now remembers the last admitted explicit, locked, workspace-scoped L2 request (`check` or `clippy`, `target_kinds`, `features`, `deny_warnings`, `target_triple`) per active watcher session instead of always pre-running plain `cargo check`. Centralizes `-Dwarnings` into `Workspace::check_spec`, resets the learned template on revoke or client `env`/`cwd` changes, and validates watcher generation atomically against scheduler admission (`admit_if_generation` / `admit_and_record`).
+- **Bounded semantic concurrency for `context.batch` and dependency re-export resolution**: `context.batch` now executes up to 4 read-only queries concurrently (`MAX_BATCH_CONCURRENCY = 4`) and dependency `pub use` canonicalization runs up to 4 `textDocument/definition` lookups concurrently (2 inside a batch) via an in-task scoped bounded poller (`run_bounded`) with deterministic slot ordering, synchronous cancellation before outer guards drop, and per-slot panic isolation.
+- **Parallel cold toolchain & overview probes**: `resolve_toolchain` runs `rustc -vV` and `rustc --print sysroot` concurrently via `tokio::try_join!`, and `workspace.overview` runs `resolve_toolchain` and `load_metadata` concurrently after the causal filesystem scan.
+
+### Changed
+
+- **Switched repository license to MIT**: replaced the dual `MIT OR Apache-2.0` license files with a single standard `LICENSE` (MIT) file so GitHub and MCP directory crawlers detect the SPDX license cleanly.
+- **Reduced unnecessary LSP I/O and hashing**: read-only external dependency/sysroot files are read outside `sync_lock` without hashing or registering in `open_documents`, and `sync_document` hashes each file once per sync instead of twice.
+
+### Fixed
+
+- **End-to-end stale-coordinate, ABA, and notification-ordering protection for concurrent semantic queries**:
+  - Added session-monotonic `Document.generation` and split `SessionWatermark { open_generation, edit_generation }` so concurrent first-opens in cold batches never falsely invalidate each other while real edits and `close -> reopen` ABA are always rejected.
+  - Carried `DocumentGuard` through outline, workspace-search, file+line, and `effects.inspect` paths, reconfirming cold/unopened workspace targets, all collapsed dependency re-export origins, and symlinked callees (`ws.member()`), and rejecting missing post-sync snapshots on watermark-capable backends.
+  - Committed pre-reserved `didOpen`/`didChange`/`didSave`/`didClose` notifications under `Session`'s `documents` mutex (`update_and_enqueue` / `close_and_enqueue`) so no observer can see a new generation before the corresponding LSP notification is queued, and guarded best-effort L2 diagnostic enrichment with `tree.semantic.try_lock()`.
+
 ## [0.8.6] - 2027-01-01
 
 ### Added

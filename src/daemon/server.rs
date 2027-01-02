@@ -295,7 +295,7 @@ impl Coordinator {
         tokio::task::spawn_blocking(move || store.set_trusted(&root, p.trusted)).await??;
         if p.trusted {
             if let Some(active) = &*session {
-                *active.client.lock().unwrap() = p.ctx.clone();
+                active.update_client(&p.ctx);
             } else {
                 *session = watching;
             }
@@ -325,10 +325,7 @@ impl Coordinator {
         if !tree.changes.is_current(ticket) {
             return Ok(());
         }
-        let params = DiagnosticsGetParams {
-            ctx: watch.client.lock().unwrap().clone(),
-            ..Default::default()
-        };
+        let (generation, params) = watch.speculative_params();
         // The package may have joined another workspace since the grant.
         verify_workspace_root(&tree.root).await?;
         let snapshot = tree.scan(self.server.cargo.as_ref(), &[]).await?;
@@ -354,11 +351,16 @@ impl Coordinator {
                 touched: Vec::new(),
             },
         };
-        // Explicit pulls cancel even a timer which fired during preparation.
-        if let Some(_session) = self.background_session(tree).await
-            && tree.changes.is_current(ticket)
-        {
-            self.scheduler.submit(work, Priority::Speculative)?;
+        // Hold WatchState across the generation check and synchronous admission so a
+        // concurrent overview/pull cannot slip an env or template reset in between.
+        if let Some(session) = self.background_session(tree).await {
+            session.admit_if_generation(generation, || {
+                if tree.changes.is_current(ticket) {
+                    self.scheduler.submit(work, Priority::Speculative).map(Some)
+                } else {
+                    Ok(None)
+                }
+            })?;
         }
         Ok(())
     }
@@ -391,11 +393,16 @@ impl Coordinator {
             },
         };
         if let Some(watch) = &*session {
-            *watch.client.lock().unwrap() = p.ctx.clone();
+            watch.update_client(&p.ctx);
             let cargo = &self.server.cargo;
+            // Complete scan first: it drains watcher hints and is not cancellation-safe.
             response.revision_id = tree.scan(cargo.as_ref(), &[]).await?.revision_id;
-            response.toolchain_identity = cargo.resolve_toolchain(&tree.root, &p.ctx.env).await?;
-            response.crates = cargo.load_metadata(&tree.root, &p.ctx.env).await?;
+            let (toolchain_identity, crates) = tokio::try_join!(
+                cargo.resolve_toolchain(&tree.root, &p.ctx.env),
+                cargo.load_metadata(&tree.root, &p.ctx.env),
+            )?;
+            response.toolchain_identity = toolchain_identity;
+            response.crates = crates;
             response.semantic_state = self.server.lsp.state(&tree.id).await;
             response.semantic_progress = self.server.lsp.progress(&tree.id).await;
         }
@@ -485,10 +492,7 @@ impl Coordinator {
             .cargo
             .resolve_toolchain(&tree.root, &p.ctx.env)
             .await?;
-        let mut spec = tree.check_spec(p, toolchain.id());
-        if p.deny_warnings {
-            spec.compiler_flags.push("-Dwarnings".into());
-        }
+        let spec = tree.check_spec(p, toolchain.id());
         if local {
             let lsp = &self.server.lsp;
             let changed = tree.sync_semantic(lsp.as_ref(), &toolchain, &p.ctx).await?;
@@ -530,7 +534,7 @@ impl Coordinator {
                     touched: p.touched_paths.clone(),
                 },
             };
-            let ticket = self.scheduler.submit(work, priority)?;
+            let ticket = session.admit_and_record(p, || self.scheduler.submit(work, priority))?;
             drop(session);
             ticket
                 .diagnostics(wait.saturating_sub(started.elapsed()))
@@ -578,9 +582,11 @@ impl Coordinator {
                 .diagnostics
                 .iter()
                 .any(|d| d.severity == DiagnosticSeverity::Error)
-            // The L2 wait released its lease. Skip enrichment during revocation.
+            // The L2 wait released its lease. Skip enrichment during revocation or
+            // while a semantic request/rename owns the worktree's semantic mutex.
             && let Ok(session) = tree.session.try_read()
             && session.is_some()
+            && let Ok(_semantic) = tree.semantic.try_lock()
             && self.server.lsp.state(&tree.id).await == SemanticState::Ready
         {
             let _ = timeout(
@@ -907,7 +913,7 @@ pub(crate) async fn pull<'a>(
 ) -> Result<RwLockReadGuard<'a, Watching>, Untrusted> {
     let session = trusted(tree).await?;
     tree.changes.cancel_debounce();
-    *session.client.lock().unwrap() = ctx.clone();
+    session.update_client(ctx);
     Ok(session)
 }
 

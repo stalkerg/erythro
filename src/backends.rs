@@ -211,6 +211,21 @@ pub trait CargoBackend: Send + Sync {
     }
 }
 
+/// Expected document identity (content digest and/or session-monotonic generation)
+/// captured when coordinates were resolved, preventing stale execution after an edit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocumentGuard {
+    pub digest: Option<String>,
+    pub generation: Option<u64>,
+}
+
+/// Session-wide monotonic counters distinguishing initial opens from edits/closes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionWatermark {
+    pub open_generation: u64,
+    pub edit_generation: u64,
+}
+
 /// Backend responsible for per-worktree private `rust-analyzer` LSP lifecycle and L1 queries.
 #[async_trait]
 pub trait SemanticBackend: Send + Sync {
@@ -265,6 +280,35 @@ pub trait SemanticBackend: Send + Sync {
         file: &Path,
     ) -> Result<Vec<SymbolItem>, BackendError>;
 
+    /// Document outline along with the synced document guard used to decode positions.
+    async fn outline_guarded(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+    ) -> Result<(Vec<SymbolItem>, Option<DocumentGuard>), BackendError> {
+        Ok((self.outline(worktree_id, root, file).await?, None))
+    }
+
+    /// Current synced document identity (content digest and session-monotonic generation).
+    async fn document_snapshot(
+        &self,
+        _worktree_id: &str,
+        _root: &Path,
+        _file: &Path,
+    ) -> Result<Option<DocumentGuard>, BackendError> {
+        Ok(None)
+    }
+
+    /// Session-monotonic generation watermark across all documents in `worktree_id`.
+    async fn session_generation(
+        &self,
+        _worktree_id: &str,
+        _root: &Path,
+    ) -> Result<Option<SessionWatermark>, BackendError> {
+        Ok(None)
+    }
+
     /// Workspace + dependency symbol search (`workspace/symbol`).
     async fn search_api(
         &self,
@@ -283,6 +327,7 @@ pub trait SemanticBackend: Send + Sync {
         file: &Path,
         line: u32,
         col: u32,
+        guard: Option<&DocumentGuard>,
     ) -> Result<ContextSymbolResponse, BackendError>;
 
     /// Canonical definition location (`textDocument/definition`) without scanning callers.
@@ -298,6 +343,7 @@ pub trait SemanticBackend: Send + Sync {
     }
 
     /// Concrete `file:line` references (`textDocument/references`).
+    #[allow(clippy::too_many_arguments)]
     async fn references(
         &self,
         worktree_id: &str,
@@ -306,9 +352,11 @@ pub trait SemanticBackend: Send + Sync {
         line: u32,
         col: u32,
         limit: usize,
+        guard: Option<&DocumentGuard>,
     ) -> Result<Vec<LocationItem>, BackendError>;
 
     /// Concrete `file:line` trait implementations (`textDocument/implementation`).
+    #[allow(clippy::too_many_arguments)]
     async fn implementations(
         &self,
         worktree_id: &str,
@@ -317,6 +365,7 @@ pub trait SemanticBackend: Send + Sync {
         line: u32,
         col: u32,
         limit: usize,
+        guard: Option<&DocumentGuard>,
     ) -> Result<Vec<LocationItem>, BackendError>;
 
     /// Macro expansion at cursor (`rust-analyzer/expandMacro`).
@@ -327,6 +376,7 @@ pub trait SemanticBackend: Send + Sync {
         file: &Path,
         line: u32,
         col: u32,
+        guard: Option<&DocumentGuard>,
     ) -> Result<ContextExpandMacroResponse, BackendError>;
 
     /// Terminate idle worker processes to reclaim 100% RSS, or stop a specific worktree.
@@ -346,6 +396,7 @@ pub trait SemanticBackend: Send + Sync {
     }
 
     /// Best-effort workspace-scoped Effect Footprint inspection (never used for test caching).
+    #[allow(clippy::too_many_arguments)]
     async fn inspect_effects(
         &self,
         _worktree_id: &str,
@@ -354,6 +405,7 @@ pub trait SemanticBackend: Send + Sync {
         _line: Option<u32>,
         _col: Option<u32>,
         _symbol: Option<&str>,
+        _guard: Option<&DocumentGuard>,
     ) -> Result<EffectsInspectResponse, BackendError> {
         Err(BackendError::SemanticUnavailable(
             "effects inspection not implemented".into(),
@@ -361,6 +413,7 @@ pub trait SemanticBackend: Send + Sync {
     }
 
     /// Semantically rename a symbol via `rust-analyzer` (`textDocument/rename`), returning exact edits.
+    #[allow(clippy::too_many_arguments)]
     async fn rename(
         &self,
         _worktree_id: &str,
@@ -369,6 +422,7 @@ pub trait SemanticBackend: Send + Sync {
         _line: u32,
         _col: u32,
         _new_name: &str,
+        _guard: Option<&DocumentGuard>,
     ) -> Result<ContextRenameResponse, BackendError> {
         Err(BackendError::SemanticUnavailable(
             "semantic rename not implemented".into(),

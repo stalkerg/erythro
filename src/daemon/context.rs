@@ -1,7 +1,10 @@
 //! Semantic navigation, batch read-only context queries, rename, and effects routing.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use crate::protocol::*;
 use anyhow::{Context as _, Result, bail, ensure};
@@ -11,6 +14,81 @@ use crate::daemon::resolve;
 use crate::daemon::server::{Coordinator, pull};
 use crate::daemon::workspace::Workspace;
 
+const MAX_BATCH_CONCURRENCY: usize = 4;
+const STANDALONE_DEP_DEF_CONCURRENCY: usize = 4;
+const BATCH_DEP_DEF_CONCURRENCY: usize = 2;
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_owned()
+    }
+}
+
+/// Poll up to `limit` futures concurrently within the owning task, preserving slot order.
+/// Dropping the returned future drops every active sub-future before releasing outer guards.
+/// Individual future panics are caught per slot so sibling queries still complete cleanly.
+pub(super) async fn run_bounded<T, F>(
+    limit: usize,
+    items: Vec<F>,
+) -> Vec<std::result::Result<T, String>>
+where
+    F: Future<Output = T>,
+{
+    let limit = limit.max(1);
+    let total = items.len();
+    let mut pending = items.into_iter().enumerate();
+    let mut active: Vec<(usize, Pin<Box<F>>)> = Vec::with_capacity(limit.min(total));
+    let mut results: Vec<Option<std::result::Result<T, String>>> =
+        (0..total).map(|_| None).collect();
+
+    std::future::poll_fn(|cx| {
+        while active.len() < limit {
+            let Some((idx, fut)) = pending.next() else {
+                break;
+            };
+            active.push((idx, Box::pin(fut)));
+        }
+        let mut i = 0;
+        while i < active.len() {
+            let poll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                active[i].1.as_mut().poll(cx)
+            }));
+            match poll {
+                Ok(Poll::Ready(value)) => {
+                    let (idx, _) = active.swap_remove(i);
+                    results[idx] = Some(Ok(value));
+                    if let Some((next_idx, next_fut)) = pending.next() {
+                        active.push((next_idx, Box::pin(next_fut)));
+                    }
+                }
+                Ok(Poll::Pending) => i += 1,
+                Err(payload) => {
+                    let (idx, panicked) = active.swap_remove(i);
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(panicked);
+                    }));
+                    results[idx] = Some(Err(panic_message(payload)));
+                    if let Some((next_idx, next_fut)) = pending.next() {
+                        active.push((next_idx, Box::pin(next_fut)));
+                    }
+                }
+            }
+        }
+        if active.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+
+    results.into_iter().map(Option::unwrap).collect()
+}
+
 impl Coordinator {
     pub(crate) async fn context(self: &Arc<Self>, query: Query) -> Result<Value> {
         let (ctx, file, name) = query.inputs()?;
@@ -19,8 +97,15 @@ impl Coordinator {
         let _semantic = tree.semantic.lock().await;
         let file = checked_file(&tree, file).await?;
         let revision_id = self.sync_context(&tree, ctx, file.as_slice()).await?;
-        self.execute_context(&tree, revision_id, &query, file.as_ref(), name)
-            .await
+        self.execute_context(
+            &tree,
+            revision_id,
+            &query,
+            file.as_ref(),
+            name,
+            STANDALONE_DEP_DEF_CONCURRENCY,
+        )
+        .await
     }
 
     pub(crate) async fn context_batch(
@@ -37,16 +122,13 @@ impl Coordinator {
 
         // Keep validation failures in their original slots, but never pass an
         // unchecked path to the shared scan or the semantic worker.
-        let queries: Vec<_> = p
-            .queries
-            .into_iter()
-            .map(|q| (q.kind_name(), Query::from(q)))
-            .collect();
         let mut valid_paths = Vec::new();
-        let mut prepared = Vec::with_capacity(queries.len());
-        for (kind, query) in &queries {
-            let checked = query.batch_inputs(&tree).await;
-            if let Ok((Some(path), _)) = &checked
+        let mut prepared = Vec::with_capacity(p.queries.len());
+        for q in p.queries {
+            let kind = q.kind_name();
+            let query = Query::from(q);
+            let checked = query.batch_file(&tree).await;
+            if let Ok(Some(path)) = &checked
                 && !valid_paths.contains(path)
             {
                 valid_paths.push(path.clone());
@@ -55,42 +137,53 @@ impl Coordinator {
         }
 
         let revision_id = self.sync_context(&tree, &p.ctx, &valid_paths).await?;
-        let mut results = Vec::with_capacity(prepared.len());
-        for (kind, query, checked) in prepared {
-            let outcome = match checked {
-                Ok((file, name)) => {
-                    self.execute_context(&tree, revision_id, query, file.as_ref(), name)
-                        .await
-                }
-                Err(err) => Err(err),
-            };
-            let kind = kind.to_string();
+        let mut results: Vec<Option<ContextBatchEntry>> = vec![None; prepared.len()];
+        let mut run_slots = Vec::with_capacity(prepared.len());
+        let mut futs = Vec::with_capacity(prepared.len());
+        for (idx, (kind, query, checked)) in prepared.into_iter().enumerate() {
             let target = query.target();
-            results.push(match outcome {
-                Ok(value) => ContextBatchEntry {
-                    kind,
-                    target,
-                    ok: true,
-                    result: Some(value),
-                    error: None,
-                    candidates: vec![],
-                },
-                Err(err) => ContextBatchEntry {
-                    kind,
-                    target,
-                    ok: false,
-                    result: None,
-                    error: Some(err.to_string()),
-                    candidates: err
-                        .downcast_ref::<resolve::Ambiguous>()
-                        .map(|a| a.candidates.clone())
-                        .unwrap_or_default(),
-                },
+            let file = match checked {
+                Ok(file) => file,
+                Err(err) => {
+                    results[idx] = Some(batch_entry(kind, target, Err(err)));
+                    continue;
+                }
+            };
+            run_slots.push((idx, kind, target.clone()));
+            let tree = &tree;
+            futs.push(async move {
+                let outcome = match query.inputs() {
+                    Ok((_, _, name)) => {
+                        self.execute_context(
+                            tree,
+                            revision_id,
+                            &query,
+                            file.as_ref(),
+                            name,
+                            BATCH_DEP_DEF_CONCURRENCY,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                };
+                batch_entry(kind, target, outcome)
             });
+        }
+        let completed = run_bounded(MAX_BATCH_CONCURRENCY, futs).await;
+        for ((slot, kind, target), outcome) in run_slots.into_iter().zip(completed) {
+            let entry = match outcome {
+                Ok(entry) => entry,
+                Err(msg) => batch_entry(
+                    kind,
+                    target,
+                    Err(anyhow::anyhow!("context query panicked: {msg}")),
+                ),
+            };
+            results[slot] = Some(entry);
         }
         Ok(ContextBatchResponse {
             revision_id,
-            results,
+            results: results.into_iter().map(Option::unwrap).collect(),
         })
     }
 
@@ -115,13 +208,14 @@ impl Coordinator {
         query: &Query,
         file: Option<&PathBuf>,
         name: Option<resolve::Name<'_>>,
+        dep_concurrency: usize,
     ) -> Result<Value> {
         let lsp = &self.server.lsp;
         let id = &tree.id;
         let root = &tree.root;
         let mode = match query {
             Query::Symbol(_) | Query::References(_) | Query::Implementations(_) => {
-                resolve::ResolveMode::ReadOnlyWithDeps
+                resolve::ResolveMode::ReadOnlyWithDeps(dep_concurrency)
             }
             Query::Rename(_) => resolve::ResolveMode::StrictRename,
             _ => resolve::ResolveMode::WorkspaceOnly,
@@ -143,48 +237,88 @@ impl Coordinator {
                     .await?,
             })?,
             Query::Symbol(p) => {
-                let (at, resolved) = position(p.line, p.col).await?;
-                let mut result = lsp.symbol_info(id, root, &at.file, at.line, at.col).await?;
+                let resolved = position(p.line, p.col).await?;
+                let mut result = lsp
+                    .symbol_info(
+                        id,
+                        root,
+                        &resolved.at.file,
+                        resolved.at.line,
+                        resolved.at.col,
+                        resolved.guard.as_ref(),
+                    )
+                    .await?;
                 result.revision_id = revision_id;
-                result.resolved = resolved;
+                result.resolved = resolved.location;
                 to_value(result)?
             }
             Query::References(p) | Query::Implementations(p) => {
-                let (at, resolved) = position(p.line, p.col).await?;
+                let resolved = position(p.line, p.col).await?;
                 let limit = p.limit.unwrap_or(50);
                 let fetch = limit.saturating_add(1);
                 let mut locations = if matches!(query, Query::References(_)) {
-                    lsp.references(id, root, &at.file, at.line, at.col, fetch)
-                        .await?
+                    lsp.references(
+                        id,
+                        root,
+                        &resolved.at.file,
+                        resolved.at.line,
+                        resolved.at.col,
+                        fetch,
+                        resolved.guard.as_ref(),
+                    )
+                    .await?
                 } else {
-                    lsp.implementations(id, root, &at.file, at.line, at.col, fetch)
-                        .await?
+                    lsp.implementations(
+                        id,
+                        root,
+                        &resolved.at.file,
+                        resolved.at.line,
+                        resolved.at.col,
+                        fetch,
+                        resolved.guard.as_ref(),
+                    )
+                    .await?
                 };
                 let truncated = locations.len() > limit;
                 locations.truncate(limit);
                 to_value(ContextLocationsResponse {
                     revision_id,
-                    resolved,
+                    resolved: resolved.location,
                     locations,
                     truncated,
                 })?
             }
             Query::Expand(p) => {
-                let (at, resolved) = position(p.line, p.col).await?;
+                let resolved = position(p.line, p.col).await?;
                 let mut result = lsp
-                    .expand_macro(id, root, &at.file, at.line, at.col)
+                    .expand_macro(
+                        id,
+                        root,
+                        &resolved.at.file,
+                        resolved.at.line,
+                        resolved.at.col,
+                        resolved.guard.as_ref(),
+                    )
                     .await?;
                 result.revision_id = revision_id;
-                result.resolved = resolved;
+                result.resolved = resolved.location;
                 to_value(result)?
             }
             Query::Rename(p) => {
                 ensure!(!p.new_name.trim().is_empty(), "new_name must not be empty");
-                let (at, resolved) = position(p.line, p.col).await?;
+                let resolved = position(p.line, p.col).await?;
                 // Edits can span open files whose watcher events have not arrived yet.
                 lsp.refresh_open_documents(id, root).await?;
                 let mut result = lsp
-                    .rename(id, root, &at.file, at.line, at.col, &p.new_name)
+                    .rename(
+                        id,
+                        root,
+                        &resolved.at.file,
+                        resolved.at.line,
+                        resolved.at.col,
+                        &p.new_name,
+                        resolved.guard.as_ref(),
+                    )
                     .await?;
                 if let (Some(name), Some(actual)) = (&name, &result.old_name) {
                     ensure!(
@@ -194,7 +328,7 @@ impl Coordinator {
                     );
                 }
                 result.revision_id = revision_id;
-                result.resolved = resolved;
+                result.resolved = resolved.location;
                 result.applied = false;
                 if p.apply {
                     result = crate::daemon::rename::apply(tree, self.server.cargo.as_ref(), result)
@@ -204,10 +338,10 @@ impl Coordinator {
             }
             Query::Effects(p) => {
                 let mut result = if let Some(file) = file {
-                    lsp.inspect_effects(id, root, file, p.line, p.col, p.symbol.as_deref())
+                    lsp.inspect_effects(id, root, file, p.line, p.col, p.symbol.as_deref(), None)
                         .await?
                 } else if let Some(name) = name {
-                    let at = resolve::workspace_position(
+                    let (at, guard) = resolve::workspace_position(
                         lsp.as_ref(),
                         tree,
                         &name,
@@ -221,6 +355,7 @@ impl Coordinator {
                         Some(at.line),
                         Some(at.col),
                         Some(name.leaf),
+                        guard.as_ref(),
                     )
                     .await?
                 } else {
@@ -230,6 +365,31 @@ impl Coordinator {
                 to_value(result)?
             }
         })
+    }
+}
+
+fn batch_entry(kind: &str, target: Option<String>, outcome: Result<Value>) -> ContextBatchEntry {
+    let kind = kind.to_string();
+    match outcome {
+        Ok(value) => ContextBatchEntry {
+            kind,
+            target,
+            ok: true,
+            result: Some(value),
+            error: None,
+            candidates: vec![],
+        },
+        Err(err) => ContextBatchEntry {
+            kind,
+            target,
+            ok: false,
+            result: None,
+            error: Some(err.to_string()),
+            candidates: err
+                .downcast_ref::<resolve::Ambiguous>()
+                .map(|a| a.candidates.clone())
+                .unwrap_or_default(),
+        },
     }
 }
 
@@ -359,12 +519,9 @@ impl Query {
         })
     }
 
-    async fn batch_inputs(
-        &self,
-        tree: &Workspace,
-    ) -> Result<(Option<PathBuf>, Option<resolve::Name<'_>>)> {
-        let (_, file, name) = self.inputs()?;
-        Ok((checked_file(tree, file).await?, name))
+    async fn batch_file(&self, tree: &Workspace) -> Result<Option<PathBuf>> {
+        let (_, file, _) = self.inputs()?;
+        checked_file(tree, file).await
     }
 
     fn inputs(&self) -> Result<(&ClientContext, Option<&Path>, Option<resolve::Name<'_>>)> {

@@ -103,18 +103,38 @@ impl RustAnalyzerBackend {
         file: &Path,
         line: u32,
         col: u32,
-    ) -> Result<(Arc<LspWorker>, Value, Source), BackendError> {
+        expected: Option<&DocumentGuard>,
+    ) -> Result<Positioned, BackendError> {
         if line == 0 || col == 0 {
             return Err(BackendError::Execution(
                 "line and column must be one-based".into(),
             ));
         }
         let worker = self.ready(id, root).await?;
-        let (uri, source) = worker.sync_source(file).await?;
+        let (uri, source, generation, digest) = worker.sync_source_versioned(file).await?;
+        if let Some(expected) = expected {
+            if let Some(expected_gen) = expected.generation
+                && generation != Some(expected_gen)
+            {
+                return Err(BackendError::Execution(worker::STALE_DOCUMENT_ERROR.into()));
+            }
+            if let Some(expected_digest) = expected.digest.as_deref()
+                && digest.as_deref() != Some(expected_digest)
+            {
+                return Err(BackendError::Execution(worker::STALE_DOCUMENT_ERROR.into()));
+            }
+        }
         let position = source
             .to_lsp((line, col))
             .ok_or_else(|| BackendError::Execution("position outside source".into()))?;
-        Ok((worker, position.params(&uri), source))
+        let path = worker.root().join(file);
+        let doc_guard = generation.map(|generation| (path, generation));
+        Ok(Positioned {
+            worker,
+            params: position.params(&uri),
+            source,
+            doc_guard,
+        })
     }
 
     /// Called under `lifecycle`. Evict stopped sessions first, then the least recently used.
@@ -161,6 +181,47 @@ impl RustAnalyzerBackend {
 async fn find_references(worker: &LspWorker, mut params: Value) -> Result<Value, BackendError> {
     params["context"] = json!({"includeDeclaration":false});
     worker.request("textDocument/references", params).await
+}
+
+struct Positioned {
+    worker: Arc<LspWorker>,
+    params: Value,
+    source: Source,
+    doc_guard: Option<(PathBuf, u64)>,
+}
+
+impl Positioned {
+    fn guard(&self) -> Option<(&Path, u64)> {
+        self.doc_guard
+            .as_ref()
+            .map(|(path, generation)| (path.as_path(), *generation))
+    }
+
+    fn workspace_only(&self) -> bool {
+        self.doc_guard.is_none()
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value, BackendError> {
+        self.worker
+            .request_for_document(method, params, self.guard())
+            .await
+    }
+
+    async fn optional_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Option<Value>, BackendError> {
+        self.worker
+            .optional_request_for_document(method, params, self.guard())
+            .await
+    }
+
+    async fn find_references(&self) -> Result<Value, BackendError> {
+        let mut params = self.params.clone();
+        params["context"] = json!({"includeDeclaration":false});
+        self.request("textDocument/references", params).await
+    }
 }
 
 #[async_trait]
@@ -306,14 +367,50 @@ impl SemanticBackend for RustAnalyzerBackend {
         root: &Path,
         file: &Path,
     ) -> Result<Vec<SymbolItem>, BackendError> {
+        Ok(self.outline_guarded(worktree_id, root, file).await?.0)
+    }
+
+    async fn outline_guarded(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+    ) -> Result<(Vec<SymbolItem>, Option<DocumentGuard>), BackendError> {
         let worker = self.ready(worktree_id, root).await?;
-        let (uri, source) = worker.sync_source(file).await?;
-        let result = worker.document_symbols(&uri).await?;
-        Ok(mapping::outline(
-            &uri::display_path(worker.root(), file),
-            &result,
-            &source,
-        ))
+        let (uri, source, generation, digest) = worker.sync_source_versioned(file).await?;
+        let path = worker.root().join(file);
+        let result = worker
+            .document_symbols(&uri, generation.map(|g| (path.as_path(), g)))
+            .await?;
+        let items = mapping::outline(&uri::display_path(worker.root(), file), &result, &source);
+        let guard = generation.map(|g| DocumentGuard {
+            digest,
+            generation: Some(g),
+        });
+        Ok((items, guard))
+    }
+
+    async fn document_snapshot(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+        file: &Path,
+    ) -> Result<Option<DocumentGuard>, BackendError> {
+        let Some(worker) = self.running_worker(worktree_id, root).await? else {
+            return Ok(None);
+        };
+        Ok(worker.document_snapshot(file))
+    }
+
+    async fn session_generation(
+        &self,
+        worktree_id: &str,
+        root: &Path,
+    ) -> Result<Option<SessionWatermark>, BackendError> {
+        let Some(worker) = self.running_worker(worktree_id, root).await? else {
+            return Ok(None);
+        };
+        Ok(Some(worker.session_watermark()))
     }
 
     async fn inspect_effects(
@@ -324,10 +421,11 @@ impl SemanticBackend for RustAnalyzerBackend {
         line: Option<u32>,
         col: Option<u32>,
         symbol: Option<&str>,
+        guard: Option<&DocumentGuard>,
     ) -> Result<EffectsInspectResponse, BackendError> {
         let worker = self.ready(worktree_id, root).await?;
         worker
-            .bounded(effects::inspect(&worker, file, line, col, symbol))
+            .bounded(effects::inspect(&worker, file, line, col, symbol, guard))
             .await
     }
 
@@ -374,17 +472,20 @@ impl SemanticBackend for RustAnalyzerBackend {
         file: &Path,
         line: u32,
         col: u32,
+        guard: Option<&DocumentGuard>,
     ) -> Result<ContextSymbolResponse, BackendError> {
-        let (worker, params, source) = self.at_position(worktree_id, root, file, line, col).await?;
-        let workspace_only = !worker.root().join(file).starts_with(worker.root());
+        let pos = self
+            .at_position(worktree_id, root, file, line, col, guard)
+            .await?;
+        let workspace_only = pos.workspace_only();
         let (hover, definition, references) = tokio::try_join!(
-            worker.request("textDocument/hover", params.clone()),
-            worker.request("textDocument/definition", params.clone()),
-            find_references(&worker, params)
+            pos.request("textDocument/hover", pos.params.clone()),
+            pos.request("textDocument/definition", pos.params.clone()),
+            pos.find_references()
         )?;
         let (signature, docs) = mapping::hover(&hover["contents"]);
         let callers_count = if workspace_only {
-            mapping::targets(worker.root(), &references)
+            mapping::targets(pos.worker.root(), &references)
                 .filter(|target| !Path::new(&target.file).is_absolute())
                 .count()
         } else {
@@ -395,9 +496,16 @@ impl SemanticBackend for RustAnalyzerBackend {
             resolved: None,
             signature,
             docs,
-            definition: mapping::locations(worker.root(), &definition, 1, file, &source, false)
-                .await
-                .pop(),
+            definition: mapping::locations(
+                pos.worker.root(),
+                &definition,
+                1,
+                file,
+                &pos.source,
+                false,
+            )
+            .await
+            .pop(),
             callers_count,
         })
     }
@@ -410,10 +518,14 @@ impl SemanticBackend for RustAnalyzerBackend {
         line: u32,
         col: u32,
     ) -> Result<Option<LocationItem>, BackendError> {
-        let (worker, params, source) = self.at_position(worktree_id, root, file, line, col).await?;
-        let definition = worker.request("textDocument/definition", params).await?;
+        let pos = self
+            .at_position(worktree_id, root, file, line, col, None)
+            .await?;
+        let definition = pos
+            .request("textDocument/definition", pos.params.clone())
+            .await?;
         Ok(
-            mapping::locations(worker.root(), &definition, 1, file, &source, false)
+            mapping::locations(pos.worker.root(), &definition, 1, file, &pos.source, false)
                 .await
                 .pop(),
         )
@@ -427,11 +539,21 @@ impl SemanticBackend for RustAnalyzerBackend {
         line: u32,
         col: u32,
         limit: usize,
+        guard: Option<&DocumentGuard>,
     ) -> Result<Vec<LocationItem>, BackendError> {
-        let (worker, params, source) = self.at_position(worktree_id, root, file, line, col).await?;
-        let workspace_only = !worker.root().join(file).starts_with(worker.root());
-        let result = find_references(&worker, params).await?;
-        Ok(mapping::locations(worker.root(), &result, limit, file, &source, workspace_only).await)
+        let pos = self
+            .at_position(worktree_id, root, file, line, col, guard)
+            .await?;
+        let result = pos.find_references().await?;
+        Ok(mapping::locations(
+            pos.worker.root(),
+            &result,
+            limit,
+            file,
+            &pos.source,
+            pos.workspace_only(),
+        )
+        .await)
     }
 
     async fn implementations(
@@ -442,13 +564,23 @@ impl SemanticBackend for RustAnalyzerBackend {
         line: u32,
         col: u32,
         limit: usize,
+        guard: Option<&DocumentGuard>,
     ) -> Result<Vec<LocationItem>, BackendError> {
-        let (worker, params, source) = self.at_position(worktree_id, root, file, line, col).await?;
-        let workspace_only = !worker.root().join(file).starts_with(worker.root());
-        let result = worker
-            .request("textDocument/implementation", params)
+        let pos = self
+            .at_position(worktree_id, root, file, line, col, guard)
             .await?;
-        Ok(mapping::locations(worker.root(), &result, limit, file, &source, workspace_only).await)
+        let result = pos
+            .request("textDocument/implementation", pos.params.clone())
+            .await?;
+        Ok(mapping::locations(
+            pos.worker.root(),
+            &result,
+            limit,
+            file,
+            &pos.source,
+            pos.workspace_only(),
+        )
+        .await)
     }
 
     async fn expand_macro(
@@ -458,9 +590,14 @@ impl SemanticBackend for RustAnalyzerBackend {
         file: &Path,
         line: u32,
         col: u32,
+        guard: Option<&DocumentGuard>,
     ) -> Result<ContextExpandMacroResponse, BackendError> {
-        let (worker, params, _) = self.at_position(worktree_id, root, file, line, col).await?;
-        let result = worker.request("rust-analyzer/expandMacro", params).await?;
+        let pos = self
+            .at_position(worktree_id, root, file, line, col, guard)
+            .await?;
+        let result = pos
+            .request("rust-analyzer/expandMacro", pos.params.clone())
+            .await?;
         Ok(ContextExpandMacroResponse {
             revision_id: 0,
             resolved: None,
@@ -477,6 +614,7 @@ impl SemanticBackend for RustAnalyzerBackend {
         line: u32,
         col: u32,
         new_name: &str,
+        guard: Option<&DocumentGuard>,
     ) -> Result<ContextRenameResponse, BackendError> {
         if new_name.is_empty()
             || new_name
@@ -485,18 +623,21 @@ impl SemanticBackend for RustAnalyzerBackend {
         {
             return Err(BackendError::Execution("invalid rename target".into()));
         }
-        let (worker, mut params, source) =
-            self.at_position(worktree_id, root, file, line, col).await?;
-        let old_name = match worker
-            .optional_request("textDocument/prepareRename", params.clone())
+        let pos = self
+            .at_position(worktree_id, root, file, line, col, guard)
+            .await?;
+        let old_name = match pos
+            .optional_request("textDocument/prepareRename", pos.params.clone())
             .await?
         {
-            Some(result) => mapping::prepared_name(&result, &source)?,
+            Some(result) => mapping::prepared_name(&result, &pos.source)?,
             None => None,
         };
+        let mut params = pos.params.clone();
         params["newName"] = json!(new_name);
-        let result = worker.request("textDocument/rename", params).await?;
-        let edits = mapping::workspace_edits(worker.root(), &result, worker.encoding).await?;
+        let result = pos.request("textDocument/rename", params).await?;
+        let edits =
+            mapping::workspace_edits(pos.worker.root(), &result, pos.worker.encoding).await?;
         let files_changed = edits.chunk_by(|a, b| a.file == b.file).count();
         Ok(ContextRenameResponse {
             revision_id: 0,

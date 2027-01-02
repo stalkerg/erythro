@@ -1,17 +1,24 @@
 //! Resolve semantic targets without guessing between declarations.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use crate::backends::SemanticBackend;
-use crate::protocol::{LocationItem, PositionTarget, SymbolItem};
+use crate::backends::{DocumentGuard, SemanticBackend};
+use crate::protocol::{LocationItem, PositionTarget, SymbolItem, canonical_hash};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
+use crate::daemon::context::run_bounded;
 use crate::daemon::workspace::Workspace;
+
+pub(super) struct ResolvedTarget {
+    pub at: PositionTarget,
+    pub guard: Option<DocumentGuard>,
+    pub location: Option<LocationItem>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResolveMode {
-    ReadOnlyWithDeps,
+    ReadOnlyWithDeps(usize),
     WorkspaceOnly,
     StrictRename,
 }
@@ -156,6 +163,19 @@ async fn source_line(root: &Path, file: &Path, line: u32) -> Result<String> {
         .with_context(|| format!("line {line} not found in {}", file.display()))
 }
 
+async fn source_line_with_digest(root: &Path, file: &Path, line: u32) -> Result<(String, String)> {
+    let source = tokio::fs::read_to_string(root.join(file))
+        .await
+        .with_context(|| format!("cannot read {}", file.display()))?;
+    let digest = canonical_hash(&source);
+    let text = source
+        .lines()
+        .nth((line - 1) as usize)
+        .map(str::to_owned)
+        .with_context(|| format!("line {line} not found in {}", file.display()))?;
+    Ok((text, digest))
+}
+
 fn on_line(file: &Path, line: u32, text: &str, leaf: &str) -> Result<u32> {
     let is_ident = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
     let mut columns = Vec::new();
@@ -266,13 +286,25 @@ fn workspace_item(item: &SymbolItem) -> bool {
     file.is_relative() && !file.components().any(|part| part == Component::ParentDir)
 }
 
+fn apply_definition(item: &mut SymbolItem, def: LocationItem) {
+    if def.line > 0 && def.col > 0 {
+        item.file = def.file;
+        item.line = def.line;
+        item.col = def.col;
+    }
+}
+
+type DepOrigin = (PathBuf, u32, u32);
+type DepOrigins = HashMap<(String, u32, u32), Vec<DepOrigin>>;
+
 async fn dependency_matches(
     lsp: &dyn SemanticBackend,
     id: &str,
     root: &Path,
     name: &Name<'_>,
     workspace_count: usize,
-) -> Result<(Vec<SymbolItem>, Vec<SymbolItem>)> {
+    dep_concurrency: usize,
+) -> Result<(Vec<SymbolItem>, Vec<SymbolItem>, DepOrigins)> {
     let mut matches = Vec::new();
     let mut suggestions = Vec::new();
 
@@ -305,22 +337,39 @@ async fn dependency_matches(
 
     // Collapse pub-use re-export chains (e.g. bevy_pbr / bevy_light / tokio::net)
     // onto their single canonical declaration so references/impls resolve cleanly.
-    if matches.len() <= 16 {
-        for item in &mut matches {
-            if let Ok(Some(def)) = lsp
-                .definition(id, root, Path::new(&item.file), item.line, item.col)
-                .await
-                && def.line > 0
-                && def.col > 0
-            {
-                item.file = def.file;
-                item.line = def.line;
-                item.col = def.col;
+    // Track original external re-export provenance in case a dependency re-exports a workspace item.
+    let mut dep_origins: DepOrigins = HashMap::new();
+    if matches.len() <= 16 && !matches.is_empty() {
+        let originals: Vec<DepOrigin> = matches
+            .iter()
+            .map(|item| (PathBuf::from(&item.file), item.line, item.col))
+            .collect();
+        let futs: Vec<_> = originals
+            .iter()
+            .map(|(file, line, col)| {
+                let file = file.clone();
+                let (line, col) = (*line, *col);
+                async move {
+                    lsp.definition(id, root, &file, line, col)
+                        .await
+                        .ok()
+                        .flatten()
+                }
+            })
+            .collect();
+        let defs = run_bounded(dep_concurrency, futs).await;
+        for ((item, origin), def) in matches.iter_mut().zip(originals).zip(defs) {
+            if let Ok(Some(def)) = def {
+                apply_definition(item, def);
+                dep_origins
+                    .entry((item.file.clone(), item.line, item.col))
+                    .or_default()
+                    .push(origin);
             }
         }
     }
 
-    Ok((matches, suggestions))
+    Ok((matches, suggestions, dep_origins))
 }
 
 pub(super) async fn workspace_position(
@@ -328,7 +377,7 @@ pub(super) async fn workspace_position(
     tree: &Workspace,
     name: &Name<'_>,
     mode: ResolveMode,
-) -> Result<PositionTarget> {
+) -> Result<(PositionTarget, Option<DocumentGuard>)> {
     let id = &tree.id;
     let root = &tree.root;
     let strict_for_rename = mode == ResolveMode::StrictRename;
@@ -351,6 +400,8 @@ pub(super) async fn workspace_position(
     };
     let mut matches = Vec::new();
     let mut suggestions = Vec::new();
+    let mut outline_guards: HashMap<PathBuf, DocumentGuard> = HashMap::new();
+    let watermark = lsp.session_generation(id, root).await?;
     let (items, mut truncated, workspace_count) = search(name.leaf, 256).await?;
     for item in items {
         if name.matches_leaf(&item.name) && matches_prefix(&item, &name.prefix) {
@@ -388,9 +439,12 @@ pub(super) async fn workspace_position(
                     "too many files declare '{container}'; pass file or a more specific symbol path"
                 );
             }
+            let (outline, guard) = lsp.outline_guarded(id, root, &file).await?;
+            if let Some(guard) = guard {
+                outline_guards.insert(file.clone(), guard);
+            }
             matches.extend(
-                lsp.outline(id, root, &file)
-                    .await?
+                outline
                     .into_iter()
                     .filter(|item| name.in_outline(item) && workspace_item(item)),
             );
@@ -401,32 +455,200 @@ pub(super) async fn workspace_position(
     }
 
     let mut searched_deps = false;
-    if matches.is_empty() && mode == ResolveMode::ReadOnlyWithDeps {
+    let mut dep_origins: DepOrigins = HashMap::new();
+    if matches.is_empty()
+        && let ResolveMode::ReadOnlyWithDeps(dep_concurrency) = mode
+    {
         searched_deps = true;
-        let (dep_matches, dep_suggestions) =
-            dependency_matches(lsp, id, root, name, workspace_count).await?;
+        let (dep_matches, dep_suggestions, origins) =
+            dependency_matches(lsp, id, root, name, workspace_count, dep_concurrency).await?;
         matches = dep_matches;
+        dep_origins = origins;
         if suggestions.is_empty() {
             suggestions = dep_suggestions;
         }
     }
 
-    let item = unique(name.full, matches, &suggestions, searched_deps)?;
-    let file = if workspace_item(&item) {
-        let file = workspace_file(root, Path::new(&item.file)).await?;
-        // The workspace scan already covered Rust sources, but this file
-        // was not an explicit input to the initial LSP sync.
-        lsp.sync_files(id, root, std::slice::from_ref(&file))
-            .await?;
-        file
-    } else {
-        dependency_file(Path::new(&item.file)).await?
+    let mut item = unique(name.full, matches, &suggestions, searched_deps)?;
+    let item_dep_origins = dep_origins
+        .remove(&(item.file.clone(), item.line, item.col))
+        .unwrap_or_default();
+    let dep_concurrency = match mode {
+        ResolveMode::ReadOnlyWithDeps(limit) => limit.max(1),
+        _ => 1,
     };
-    Ok(PositionTarget {
-        file,
-        line: item.line,
-        col: item.col,
-    })
+    let (file, guard) = if workspace_item(&item) {
+        let file = workspace_file(root, Path::new(&item.file)).await?;
+        if let Some(guard) = outline_guards.remove(&file) {
+            // Sync the resolved file, then verify its snapshot still matches the
+            // outline that produced these coordinates.
+            lsp.sync_files(id, root, std::slice::from_ref(&file))
+                .await?;
+            let after = lsp.document_snapshot(id, root, &file).await?;
+            if after.as_ref().is_some_and(|after| after != &guard)
+                || (after.is_none() && (watermark.is_some() || guard.generation.is_some()))
+            {
+                bail!("document changed during semantic query; retry with current source");
+            }
+            (file, Some(guard))
+        } else {
+            let before = lsp.document_snapshot(id, root, &file).await?;
+            let current_watermark = lsp.session_generation(id, root).await?;
+            let edited_during_search = watermark.is_some()
+                && current_watermark
+                    .is_some_and(|cur| cur.edit_generation != watermark.unwrap().edit_generation);
+            if edited_during_search {
+                bail!("document changed during semantic query; retry with current source");
+            }
+            // The workspace scan already covered Rust sources, but this file
+            // was not an explicit input to the initial LSP sync.
+            lsp.sync_files(id, root, std::slice::from_ref(&file))
+                .await?;
+            let after = lsp.document_snapshot(id, root, &file).await?;
+            let after_sync_watermark = lsp.session_generation(id, root).await?;
+            if watermark.is_some()
+                && after_sync_watermark
+                    .is_some_and(|cur| cur.edit_generation != watermark.unwrap().edit_generation)
+            {
+                bail!("document changed during semantic query; retry with current source");
+            }
+
+            let opened_before_search = before.as_ref().is_some_and(|snap| {
+                snap.generation
+                    .is_some_and(|g| watermark.is_none_or(|w| g < w.open_generation))
+            });
+            if opened_before_search {
+                if after != before {
+                    bail!("document changed during semantic query; retry with current source");
+                }
+                (file, after)
+            } else if let Some(after_snap) = after {
+                // The document was unopened (or first-opened concurrently) when lookup ran.
+                // Reconfirm the target against the now-synchronized document.
+                let recheck_watermark = after_sync_watermark;
+                if !item_dep_origins.is_empty() {
+                    let futs: Vec<_> = item_dep_origins
+                        .iter()
+                        .map(|(orig_file, orig_line, orig_col)| {
+                            let orig_file = orig_file.clone();
+                            let (orig_line, orig_col) = (*orig_line, *orig_col);
+                            async move {
+                                lsp.definition(id, root, &orig_file, orig_line, orig_col)
+                                    .await
+                            }
+                        })
+                        .collect();
+                    let reconfirmed = run_bounded(dep_concurrency, futs).await;
+                    let mut agreed: Option<(u32, u32)> = None;
+                    for outcome in reconfirmed {
+                        let confirmed = outcome
+                            .map_err(|_| {
+                                anyhow!(
+                                    "document changed during semantic query; retry with current source"
+                                )
+                            })??
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "document changed during semantic query; retry with current source"
+                                )
+                            })?;
+                        let confirmed_file = workspace_file(root, Path::new(&confirmed.file))
+                            .await
+                            .map_err(|_| {
+                                anyhow!(
+                                    "document changed during semantic query; retry with current source"
+                                )
+                            })?;
+                        if confirmed_file != file || confirmed.line == 0 || confirmed.col == 0 {
+                            bail!(
+                                "document changed during semantic query; retry with current source"
+                            );
+                        }
+                        let pos = (confirmed.line, confirmed.col);
+                        if agreed.is_some_and(|prev| prev != pos) {
+                            bail!(
+                                "document changed during semantic query; retry with current source"
+                            );
+                        }
+                        agreed = Some(pos);
+                    }
+                    let (confirmed_line, confirmed_col) = agreed.ok_or_else(|| {
+                        anyhow!("document changed during semantic query; retry with current source")
+                    })?;
+                    if lsp.document_snapshot(id, root, &file).await?.as_ref() != Some(&after_snap)
+                        || (recheck_watermark.is_some()
+                            && lsp.session_generation(id, root).await?.is_some_and(|cur| {
+                                cur.edit_generation != recheck_watermark.unwrap().edit_generation
+                            }))
+                    {
+                        bail!("document changed during semantic query; retry with current source");
+                    }
+                    item.line = confirmed_line;
+                    item.col = confirmed_col;
+                } else {
+                    let (recheck_items, recheck_truncated, _) = search(name.leaf, 256).await?;
+                    if recheck_truncated && strict_for_rename {
+                        return Err(truncated_error());
+                    }
+                    let recheck_matches: Vec<_> = recheck_items
+                        .filter(|cand| {
+                            name.matches_leaf(&cand.name) && matches_prefix(cand, &name.prefix)
+                        })
+                        .collect();
+                    let confirmed =
+                        unique(name.full, recheck_matches, &[], false).map_err(|_| {
+                            anyhow!(
+                                "document changed during semantic query; retry with current source"
+                            )
+                        })?;
+                    let confirmed_file = workspace_file(root, Path::new(&confirmed.file))
+                        .await
+                        .map_err(|_| {
+                            anyhow!(
+                                "document changed during semantic query; retry with current source"
+                            )
+                        })?;
+                    if confirmed_file != file
+                        || lsp.document_snapshot(id, root, &file).await?.as_ref()
+                            != Some(&after_snap)
+                        || (recheck_watermark.is_some()
+                            && lsp.session_generation(id, root).await?.is_some_and(|cur| {
+                                cur.edit_generation != recheck_watermark.unwrap().edit_generation
+                            }))
+                    {
+                        bail!("document changed during semantic query; retry with current source");
+                    }
+                    item = confirmed;
+                }
+                (file, Some(after_snap))
+            } else if watermark.is_some() {
+                // Backend supports generation/snapshot tracking, yet the file has no synced
+                // snapshot after sync_files (e.g. disappeared during sync): never bind stale coords.
+                bail!("document changed during semantic query; retry with current source");
+            } else {
+                let text = tokio::fs::read_to_string(root.join(&file))
+                    .await
+                    .with_context(|| format!("cannot read {}", file.display()))?;
+                (
+                    file,
+                    Some(DocumentGuard {
+                        digest: Some(canonical_hash(&text)),
+                        generation: None,
+                    }),
+                )
+            }
+        }
+    } else {
+        (dependency_file(Path::new(&item.file)).await?, None)
+    };
+    Ok((
+        PositionTarget {
+            file,
+            line: item.line,
+            col: item.col,
+        },
+        guard,
+    ))
 }
 
 /// Exact coordinates intentionally omit the optional resolution metadata.
@@ -438,24 +660,25 @@ pub(super) async fn resolve_target(
     col: Option<u32>,
     name: Option<&Name<'_>>,
     mode: ResolveMode,
-) -> Result<(PositionTarget, Option<LocationItem>)> {
+) -> Result<ResolvedTarget> {
     let Some(name) = name else {
         let (Some(file), Some(line), Some(col)) = (file, line, col) else {
             bail!("pass file, line and col, or a symbol");
         };
-        return Ok((
-            PositionTarget {
+        return Ok(ResolvedTarget {
+            at: PositionTarget {
                 file: file.clone(),
                 line,
                 col,
             },
-            None,
-        ));
+            guard: None,
+            location: None,
+        });
     };
     let root = &tree.root;
-    let (at, preview) = match (file, line) {
+    let (at, guard, preview) = match (file, line) {
         (Some(file), Some(line)) => {
-            let text = source_line(root, file, line).await?;
+            let (text, digest) = source_line_with_digest(root, file, line).await?;
             let col = on_line(file, line, &text, name.leaf)?;
             (
                 PositionTarget {
@@ -463,13 +686,16 @@ pub(super) async fn resolve_target(
                     line,
                     col,
                 },
+                Some(DocumentGuard {
+                    digest: Some(digest),
+                    generation: None,
+                }),
                 Some(text),
             )
         }
         (Some(file), None) => {
-            let matches: Vec<_> = lsp
-                .outline(&tree.id, root, file)
-                .await?
+            let (outline, guard) = lsp.outline_guarded(&tree.id, root, file).await?;
+            let matches: Vec<_> = outline
                 .into_iter()
                 .filter(|item| name.in_outline(item))
                 .collect();
@@ -486,10 +712,14 @@ pub(super) async fn resolve_target(
                     line: item.line,
                     col: item.col,
                 },
+                guard,
                 None,
             )
         }
-        (None, None) => (workspace_position(lsp, tree, name, mode).await?, None),
+        (None, None) => {
+            let (at, guard) = workspace_position(lsp, tree, name, mode).await?;
+            (at, guard, None)
+        }
         (None, Some(_)) => bail!("line requires file; pass a symbol alone for workspace search"),
     };
     let preview = match preview {
@@ -502,5 +732,9 @@ pub(super) async fn resolve_target(
         col: at.col,
         preview: preview.map(|s| s.trim().to_owned()),
     };
-    Ok((at, Some(location)))
+    Ok(ResolvedTarget {
+        at,
+        guard,
+        location: Some(location),
+    })
 }
